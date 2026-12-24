@@ -16,14 +16,16 @@
 - **媒体分类与相册**：按 MIME 自动投影为相册（`image/*`）、视频（`video/*`）、音乐（`audio/*`）。仅相册保留集合与成员增删，移出集合不影响原文件；视频提供弹窗播放，音乐提供列表与底部播放器。媒体资产仅从默认空间生成，私密文件不会出现在任何媒体列表。
 - **HEIC 与实况照片**：上传后保留原始 Blob 不可变，由后台媒体任务生成 `preview_web`、`thumb_md` JPEG 派生图和实况动态片段。HEIC/HEIF 通过 `heif-convert` 或 macOS `sips` 解码；Apple Live Photo 首版按同目录、同基名的 HEIC/JPG + MOV 自动配对，Android Motion Photo 识别 XMP `MicroVideoOffset` 或尾部内嵌 `ftyp` MP4。动态片段统一转为 H.264/AAC MP4（最长 30 秒），相册显示 `LIVE` 标识并支持悬停、长按和弹窗播放。派生对象不计入逻辑配额，随原文件版本失效并异步回收。
 - **媒体元数据**：Worker 使用纯 Rust 的 `nom-exif` 解析 JPEG/HEIC/AVIF/RAW 等图片 EXIF 与 MOV/MP4/WebM/MKV 轨道标签，并用 `ffprobe` 补充编码、码率、帧率、色彩、采样率、声道等媒体技术参数；音频封面不会被误当作视频流。结果按 `node_version_id` 写入 `media_metadata` 异步缓存，读取只回放当前版本，覆盖文件后旧结果立即不可见并重新抽取。相册/视频/音乐列表返回精简摘要，详情接口返回完整字段；拍摄时间会同步到 `media_assets.capture_time` 参与排序。元数据不计逻辑配额。
-- **文档片段**：文本文件共享 Blob/版本/回收站/同步模型，支持语言识别、不可变新版本和 `If-Match`/ETag 并发保护。
+- **文档片段**：文本文件共享 Blob/版本/回收站/同步模型，支持 Markdown/CSV/代码高亮预览、语言识别、不可变新版本和 `If-Match`/ETag 并发保护。
 - **同步协议**：一次性配对码、设备凭据、单事务 bootstrap 快照、单调 `sync_seq` 增量流、墓碑、过期游标 `resync_required`、离线 mutation 幂等与版本冲突。
 - **可靠性**：所有可见状态写入在同一 SQLite 事务中记录同步变更；过期上传释放预留；零引用 Blob 经 24 小时宽限期和两阶段状态机回收；增量日志保留最近 100,000 条。
 - **任务与迁移工具**：`rdrive-worker` 周期维护与媒体重试；`rdrive-migrate preflight` 只读检查旧库结构。数据库迁移按版本顺序应用：`0002_vault_and_music.sql`（`schema_version < 2`）为历史节点与上传会话补充 `space=default`，`0003_upload_dedup.sql`（`schema_version < 3`）为 Blob 补充 owner/space 归属、上传会话 checksum 缓存与内容去重索引，`0004_media_derivatives.sql`（`schema_version < 4`）增加媒体处理状态、实况关联与派生对象表，`0005_media_metadata.sql`（`schema_version < 5`）增加按版本缓存的元数据表并安排历史媒体重算。
 
 ## 快速开始
 
-环境要求：Rust 1.88+（edition 2024 与 let-chains，当前环境 1.100）、Node.js 22+、pnpm 10+。EXIF 与常见轨道标签由 `nom-exif` 原生解析，不依赖系统库；完整技术参数与媒体预览建议安装 `ffmpeg`/`ffprobe`，HEIC 解码需要 `heif-convert` 或 macOS 自带的 `sips`。缺少工具不会阻断上传，无法生成的预览或字段会标记为 `unsupported` 并保留原文件。
+环境要求：Rust 1.89+（edition 2024 与 let-chains，当前环境 1.100）、Node.js 22+、pnpm 10+。EXIF 与常见轨道标签由 `nom-exif` 原生解析，不依赖系统库；完整技术参数与媒体预览建议安装 `ffmpeg`/`ffprobe`，HEIC 解码需要 `heif-convert` 或 macOS 自带的 `sips`。缺少工具不会阻断上传，无法生成的预览或字段会标记为 `unsupported` 并保留原文件。
+
+也可以直接使用 Docker 部署，镜像已内置前端产物和媒体处理工具。
 
 ```bash
 # 1. 构建前端
@@ -53,6 +55,44 @@ cargo run
 # 终端 2
 cd web && pnpm dev
 ```
+
+## Docker 部署
+
+仓库提供多阶段 `Dockerfile` 和 `docker-compose.yml`。镜像内包含前端静态文件、`ffmpeg`/`ffprobe`、`heif-convert`（Debian `libheif-examples`）、`tini` 和健康检查，无需在宿主机安装 Rust、Node 或媒体工具。
+
+```bash
+# 构建并启动 HTTP 服务与周期维护 worker
+docker compose up -d --build
+
+# 查看状态与日志
+docker compose ps
+docker compose logs -f rdrive
+
+# 停止服务（数据保留在 rdrive-data 卷）
+docker compose down
+```
+
+默认访问 `http://127.0.0.1:7331`，SQLite 数据库与对象文件持久化在 `rdrive-data` 卷的 `/data` 目录。首次启动后按“快速开始”初始化所有者。
+
+不使用 Compose 时也可以单独运行：
+
+```bash
+docker build -t rdrive:0.2.0 .
+docker run -d --name rdrive \
+  --restart unless-stopped \
+  -p 7331:7331 \
+  -v rdrive-data:/data \
+  rdrive:0.2.0
+
+# 可选：启动周期维护进程
+docker run -d --name rdrive-worker \
+  --no-healthcheck \
+  --restart unless-stopped \
+  -v rdrive-data:/data \
+  rdrive:0.2.0 rdrive-worker
+```
+
+容器默认以 UID/GID `10001` 运行；如果改为宿主机目录挂载，需要先执行 `chown -R 10001:10001 ./data`。通过 HTTPS 反向代理部署时设置 `RDRIVE_COOKIE_SECURE=true`。Compose 中的 `rdrive-worker` 负责周期维护和媒体重试，单独运行 `rdrive` 时仍会执行媒体预处理循环，但不会自动执行清理维护任务。
 
 ## 配置
 
@@ -100,6 +140,8 @@ cd web && pnpm dev
 ├── migrations/                # SQLite schema
 ├── tests/                     # 真实 SQLite + 对象目录端到端测试
 ├── web/                       # React 19 + TypeScript + Vite + Tailwind CSS v4 + shadcn/ui
+├── Dockerfile                 # 多阶段构建：前端、Rust 二进制、运行时媒体工具
+├── docker-compose.yml         # HTTP 服务 + 维护 worker + 数据卷
 └── docs/
     ├── rdrive-architecture-design.md
     └── openapi.yaml
@@ -137,7 +179,7 @@ cd web && pnpm build
 
 - 当前只实现本地对象存储与单个 SQLite 实例；端口已隔离，对象存储后端和 PostgreSQL 适配器尚未提供。
 - 实况照片首版支持 Apple 同目录同基名配对与 Android 常见 XMP 内嵌格式；Apple content identifier 精确配对、更多厂商私有 Motion Photo 变体、Live Photo 编辑版本合并尚未实现，无法识别的图片会安全降级为普通照片。HEIC 与动态片段转换依赖本机外部工具，缺少工具时只标记状态而不会修改原始文件。
-- 元数据已覆盖 EXIF 相机/镜头/曝光/GPS/时间、容器创作者/版权/音乐标签和 ffprobe 音视频技术参数；厂商私有 MakerNote 的逐项标准化、反向地理编码、人脸/物体识别不在当前范围，未知容器标签保留在 `extra`。前后端都不会自动请求第三方地图服务，只有用户主动点击时才打开 OpenStreetMap。
+- 元数据已覆盖 EXIF 相机/镜头/曝光/GPS/时间、容器创作者/版权/音乐标签和 ffprobe 音视频技术参数；厂商私有 MakerNote 的逐项标准化、反向地理编码、人脸/物体识别不在当前范围，未知容器标签保留在 `extra`。详情页展开地理位置时会由浏览器直接加载 OpenStreetMap 瓦片，不经过 rdrive 服务端；外部地图需联网访问。
 - 旧数据迁移目前只有只读预检，**不会写入或导入数据**；正式导入需要停止旧服务后按设计文档的迁移阶段执行。
 - 同步已支持 bootstrap、delta、墓碑和离线 mutation；服务器主动唤醒通道（APNs/FCM/WebSocket）尚未接入，客户端先使用前台/周期 delta。
 - Flutter App 不在本仓库内；`docs/openapi.yaml`、独立设备凭据、配对流程、同步接口和移动上传能力已经为它固定边界。

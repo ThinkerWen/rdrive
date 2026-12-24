@@ -5,16 +5,21 @@ import {
   Copy,
   DotsThree,
   DownloadSimple,
+  Eye,
   FolderOpen,
   FolderPlus,
+  ListBullets,
   MagnifyingGlass,
   PencilSimple,
   ShareFat,
+  SquaresFour,
   Trash,
   UploadSimple,
+  WarningCircle,
 } from '@phosphor-icons/react'
 import { useEffect, useRef, useState } from 'react'
-import { api, uploadFile } from '@/api'
+import { api, ApiError, uploadFile } from '@/api'
+import { DocumentPreview } from '@/components/DocumentPreview'
 import { EmptyState } from '@/components/EmptyState'
 import { NodeFileIcon } from '@/components/FileIcon'
 import { IconAction } from '@/components/IconAction'
@@ -24,6 +29,7 @@ import {
   useUploadConflictResolver,
 } from '@/components/UploadConflictDialog'
 import { Surface, ToolbarActions, ToolbarCard, ToolbarRow, ViewShell } from '@/components/Workspace'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
@@ -55,9 +61,17 @@ import {
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Spinner } from '@/components/ui/spinner'
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
+import { inferDocumentFormat, isTextPreviewable } from '@/lib/document-preview'
 import { cn } from '@/lib/utils'
 import type { AccessLink, Node } from '@/types'
-import { errorMessage, formatBytes, formatDate, uploadSuccessMessage } from '@/utils'
+import {
+  errorMessage,
+  formatBytes,
+  formatDate,
+  relativeTime,
+  uploadSuccessMessage,
+} from '@/utils'
 
 interface FilesViewProps {
   notify: (message: string, tone?: 'success' | 'error') => void
@@ -68,11 +82,25 @@ interface Crumb {
   name: string
 }
 
+type FilesViewMode = 'list' | 'grid'
+
+const FILES_VIEW_MODE_KEY = 'rdrive-files-view-mode'
+
+function readFilesViewMode(): FilesViewMode {
+  if (typeof window === 'undefined') return 'list'
+  try {
+    return window.localStorage.getItem(FILES_VIEW_MODE_KEY) === 'grid' ? 'grid' : 'list'
+  } catch {
+    return 'list'
+  }
+}
+
 export function FilesView({ notify }: FilesViewProps) {
   const [crumbs, setCrumbs] = useState<Crumb[]>([{ id: null, name: '我的空间' }])
   const [items, setItems] = useState<Node[]>([])
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
+  const [viewMode, setViewMode] = useState<FilesViewMode>(readFilesViewMode)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [uploading, setUploading] = useState('')
   const [uploadProgress, setUploadProgress] = useState(0)
@@ -85,9 +113,14 @@ export function FilesView({ notify }: FilesViewProps) {
   const [shareHours, setShareHours] = useState('24')
   const [shareLimit, setShareLimit] = useState('')
   const [createdLink, setCreatedLink] = useState<AccessLink | null>(null)
+  const [previewTarget, setPreviewTarget] = useState<Node | null>(null)
+  const [previewContent, setPreviewContent] = useState('')
+  const [previewLoading, setPreviewLoading] = useState(false)
+  const [previewError, setPreviewError] = useState('')
   const [busy, setBusy] = useState(false)
   const [reload, setReload] = useState(0)
   const uploadInput = useRef<HTMLInputElement>(null)
+  const previewRequest = useRef(0)
   const {
     pending: uploadConflict,
     resolveConflict,
@@ -123,6 +156,65 @@ export function FilesView({ notify }: FilesViewProps) {
   function openFolder(node: Node) {
     setSearch('')
     setCrumbs([...crumbs, { id: node.id, name: node.name }])
+  }
+
+  function changeViewMode(value: string) {
+    if (value !== 'list' && value !== 'grid') return
+    setViewMode(value)
+    try {
+      window.localStorage.setItem(FILES_VIEW_MODE_KEY, value)
+    } catch {
+      // Storage can be disabled in private or embedded browser contexts.
+    }
+  }
+
+  function openNode(node: Node) {
+    if (node.kind === 'folder') {
+      openFolder(node)
+    } else if (isTextPreviewable(node.name, node.mime_type)) {
+      void openPreview(node)
+    }
+  }
+
+  async function openPreview(node: Node) {
+    if (!isTextPreviewable(node.name, node.mime_type)) return
+    if (node.size_bytes > 512 * 1024) {
+      notify('文本文件超过 512 KB，请下载后查看', 'error')
+      return
+    }
+    const requestId = previewRequest.current + 1
+    previewRequest.current = requestId
+    setPreviewTarget(node)
+    setPreviewContent('')
+    setPreviewError('')
+    setPreviewLoading(true)
+    try {
+      const response = await fetch(`/api/v1/nodes/${node.id}/content`, {
+        credentials: 'include',
+      })
+      if (!response.ok) {
+        const payload = await response.json().catch(() => null)
+        throw new ApiError(
+          payload?.error?.message ?? '无法读取文件内容',
+          payload?.error?.code,
+          response.status,
+        )
+      }
+      const text = await response.text()
+      if (previewRequest.current === requestId) setPreviewContent(text)
+    } catch (cause) {
+      if (previewRequest.current === requestId) setPreviewError(errorMessage(cause))
+    } finally {
+      if (previewRequest.current === requestId) setPreviewLoading(false)
+    }
+  }
+
+  function closePreview() {
+    previewRequest.current += 1
+    setPreviewTarget(null)
+    setPreviewContent('')
+    setPreviewError('')
+    setPreviewLoading(false)
   }
 
   function beginRename(node: Node) {
@@ -262,9 +354,95 @@ export function FilesView({ notify }: FilesViewProps) {
     setShareHours('24')
   }
 
+  function dropdownMenuItems(node: Node) {
+    return (
+      <>
+        {node.kind === 'file' && isTextPreviewable(node.name, node.mime_type) && (
+          <DropdownMenuItem onSelect={() => void openPreview(node)}>
+            <Eye data-icon="inline-start" />
+            预览
+          </DropdownMenuItem>
+        )}
+        {node.kind === 'file' && (
+          <>
+            <DropdownMenuItem asChild>
+              <a href={`/api/v1/nodes/${node.id}/content`}>
+                <DownloadSimple data-icon="inline-start" />
+                下载
+              </a>
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => beginShare(node)}>
+              <ShareFat data-icon="inline-start" />
+              分享
+            </DropdownMenuItem>
+          </>
+        )}
+        <DropdownMenuItem onSelect={() => beginRename(node)}>
+          <PencilSimple data-icon="inline-start" />
+          重命名
+        </DropdownMenuItem>
+        <DropdownMenuItem variant="destructive" onSelect={() => void moveToTrash(node)}>
+          <Trash data-icon="inline-start" />
+          移入回收站
+        </DropdownMenuItem>
+      </>
+    )
+  }
+
+  function contextMenuItems(node: Node) {
+    return (
+      <>
+        <ContextMenuLabel className="max-w-56 truncate">{node.name}</ContextMenuLabel>
+        <ContextMenuSeparator />
+        <ContextMenuGroup>
+          {node.kind === 'folder' ? (
+            <ContextMenuItem onSelect={() => openFolder(node)}>
+              <FolderOpen data-icon="inline-start" />
+              打开
+            </ContextMenuItem>
+          ) : (
+            <>
+              {isTextPreviewable(node.name, node.mime_type) && (
+                <ContextMenuItem onSelect={() => void openPreview(node)}>
+                  <Eye data-icon="inline-start" />
+                  预览
+                </ContextMenuItem>
+              )}
+              <ContextMenuItem asChild>
+                <a href={`/api/v1/nodes/${node.id}/content`}>
+                  <DownloadSimple data-icon="inline-start" />
+                  下载
+                </a>
+              </ContextMenuItem>
+              <ContextMenuItem onSelect={() => beginShare(node)}>
+                <ShareFat data-icon="inline-start" />
+                分享
+              </ContextMenuItem>
+            </>
+          )}
+          <ContextMenuItem onSelect={() => beginRename(node)}>
+            <PencilSimple data-icon="inline-start" />
+            重命名
+          </ContextMenuItem>
+        </ContextMenuGroup>
+        <ContextMenuSeparator />
+        <ContextMenuItem variant="destructive" onSelect={() => void moveToTrash(node)}>
+          <Trash data-icon="inline-start" />
+          移入回收站
+        </ContextMenuItem>
+      </>
+    )
+  }
+
   const allSelected = items.length > 0 && selected.size === items.length
   const someSelected = selected.size > 0 && selected.size < items.length
   const sharedUrl = createdLink ? `${window.location.origin}/s/${createdLink.token}` : ''
+  const previewFormat = previewTarget
+    ? inferDocumentFormat({
+        name: previewTarget.name,
+        mimeType: previewTarget.mime_type,
+      })
+    : null
 
   return (
     <ViewShell>
@@ -321,6 +499,23 @@ export function FilesView({ notify }: FilesViewProps) {
               className="h-8 w-28 border-0 bg-secondary pl-8 shadow-none focus-visible:ring-1 sm:w-40 md:w-52"
             />
           </div>
+          <ToggleGroup
+            type="single"
+            value={viewMode}
+            onValueChange={changeViewMode}
+            variant="outline"
+            size="sm"
+            spacing={0}
+            className="h-8 shrink-0"
+            aria-label="文件排列方式"
+          >
+            <ToggleGroupItem value="list" aria-label="列表视图" title="列表视图">
+              <ListBullets />
+            </ToggleGroupItem>
+            <ToggleGroupItem value="grid" aria-label="网格视图" title="网格视图">
+              <SquaresFour />
+            </ToggleGroupItem>
+          </ToggleGroup>
           <Button variant="ghost" size="sm" onClick={() => setNewFolderOpen(true)}>
             <FolderPlus data-icon="inline-start" />
             <span className="hidden md:inline">新建文件夹</span>
@@ -353,8 +548,24 @@ export function FilesView({ notify }: FilesViewProps) {
           </div>
         )}
 
-        <div className="flex h-9 shrink-0 items-center gap-3 border-b border-border bg-muted/35 px-4 text-[11px] font-medium text-muted-foreground">
-          <div className="flex w-4 justify-center">
+        {viewMode === 'list' ? (
+          <div className="flex h-9 shrink-0 items-center gap-3 border-b border-border bg-muted/35 px-4 text-[11px] font-medium text-muted-foreground">
+            <div className="flex w-4 justify-center">
+              <Checkbox
+                checked={allSelected ? true : someSelected ? 'indeterminate' : false}
+                onCheckedChange={(checked) => {
+                  setSelected(checked === true ? new Set(items.map((item) => item.id)) : new Set())
+                }}
+                aria-label="选择全部"
+              />
+            </div>
+            <div className="flex-1">名称</div>
+            <div className="hidden w-20 text-right sm:block">大小</div>
+            <div className="hidden w-36 md:block">更新时间</div>
+            <div className="w-24 text-right">操作</div>
+          </div>
+        ) : (
+          <div className="flex h-10 shrink-0 items-center gap-2 px-5 pt-2 text-[11px] font-medium text-muted-foreground">
             <Checkbox
               checked={allSelected ? true : someSelected ? 'indeterminate' : false}
               onCheckedChange={(checked) => {
@@ -362,29 +573,44 @@ export function FilesView({ notify }: FilesViewProps) {
               }}
               aria-label="选择全部"
             />
+            <span>选择全部</span>
+            <span className="ml-auto">
+              {selected.size > 0 ? `已选 ${selected.size} 项` : `${items.length} 个项目`}
+            </span>
           </div>
-          <div className="flex-1">名称</div>
-          <div className="hidden w-20 text-right sm:block">大小</div>
-          <div className="hidden w-36 md:block">更新时间</div>
-          <div className="w-24 text-right">操作</div>
-        </div>
+        )}
 
         <div className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto">
           {loading ? (
-            <div className="flex flex-col">
-              {[0, 1, 2, 3, 4].map((value) => (
-                <div key={value} className="flex h-14 items-center gap-3 border-b border-border/70 px-4">
-                  <Skeleton className="size-4 rounded-[4px]" />
-                  <Skeleton className="size-9 rounded-lg" />
-                  <div className="flex flex-1 flex-col gap-1.5">
-                    <Skeleton className="h-3.5 w-40 max-w-[45%]" />
-                    <Skeleton className="h-2.5 w-24 max-w-[30%]" />
+            viewMode === 'grid' ? (
+              <div className="grid grid-cols-2 gap-x-4 gap-y-6 px-4 pb-6 pt-2 md:grid-cols-3 md:px-5 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
+                {Array.from({ length: 12 }, (_, index) => (
+                  <div
+                    key={index}
+                    className="flex h-44 flex-col items-center justify-center gap-3 rounded-2xl p-3"
+                  >
+                    <Skeleton className="size-14 rounded-2xl" />
+                    <Skeleton className="h-3.5 w-3/4" />
+                    <Skeleton className="h-2.5 w-1/2" />
                   </div>
-                  <Skeleton className="hidden h-3 w-14 sm:block" />
-                  <Skeleton className="hidden h-3 w-24 md:block" />
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            ) : (
+              <div className="flex flex-col">
+                {[0, 1, 2, 3, 4].map((value) => (
+                  <div key={value} className="flex h-14 items-center gap-3 border-b border-border/70 px-4">
+                    <Skeleton className="size-4 rounded-[4px]" />
+                    <Skeleton className="size-9 rounded-lg" />
+                    <div className="flex flex-1 flex-col gap-1.5">
+                      <Skeleton className="h-3.5 w-40 max-w-[45%]" />
+                      <Skeleton className="h-2.5 w-24 max-w-[30%]" />
+                    </div>
+                    <Skeleton className="hidden h-3 w-14 sm:block" />
+                    <Skeleton className="hidden h-3 w-24 md:block" />
+                  </div>
+                ))}
+              </div>
+            )
           ) : items.length === 0 ? (
             <EmptyState
               icon={current.id ? FolderOpen : FolderPlus}
@@ -405,7 +631,7 @@ export function FilesView({ notify }: FilesViewProps) {
                 </Button>
               )}
             />
-          ) : (
+          ) : viewMode === 'list' ? (
             <div className="flex flex-col">
               {items.map((node) => {
                 const isSelected = selected.has(node.id)
@@ -435,7 +661,7 @@ export function FilesView({ notify }: FilesViewProps) {
                               type="button"
                               className="block max-w-full truncate text-left text-sm font-medium transition-colors hover:text-primary"
                               title={node.name}
-                              onClick={() => node.kind === 'folder' && openFolder(node)}
+                              onClick={() => openNode(node)}
                             >
                               {node.name}
                             </button>
@@ -475,14 +701,7 @@ export function FilesView({ notify }: FilesViewProps) {
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align="end" className="w-36">
                               <DropdownMenuGroup>
-                                <DropdownMenuItem onSelect={() => beginRename(node)}>
-                                  <PencilSimple data-icon="inline-start" />
-                                  重命名
-                                </DropdownMenuItem>
-                                <DropdownMenuItem variant="destructive" onSelect={() => void moveToTrash(node)}>
-                                  <Trash data-icon="inline-start" />
-                                  移入回收站
-                                </DropdownMenuItem>
+                                {dropdownMenuItems(node)}
                               </DropdownMenuGroup>
                             </DropdownMenuContent>
                           </DropdownMenu>
@@ -490,38 +709,63 @@ export function FilesView({ notify }: FilesViewProps) {
                       </div>
                     </ContextMenuTrigger>
                     <ContextMenuContent className="w-44">
-                      <ContextMenuLabel className="max-w-56 truncate">{node.name}</ContextMenuLabel>
-                      <ContextMenuSeparator />
-                      <ContextMenuGroup>
-                        {node.kind === 'folder' ? (
-                          <ContextMenuItem onSelect={() => openFolder(node)}>
-                            <FolderOpen data-icon="inline-start" />
-                            打开
-                          </ContextMenuItem>
-                        ) : (
-                          <>
-                            <ContextMenuItem asChild>
-                              <a href={`/api/v1/nodes/${node.id}/content`}>
-                                <DownloadSimple data-icon="inline-start" />
-                                下载
-                              </a>
-                            </ContextMenuItem>
-                            <ContextMenuItem onSelect={() => beginShare(node)}>
-                              <ShareFat data-icon="inline-start" />
-                              分享
-                            </ContextMenuItem>
-                          </>
+                      {contextMenuItems(node)}
+                    </ContextMenuContent>
+                  </ContextMenu>
+                )
+              })}
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-x-4 gap-y-6 px-4 pb-6 pt-2 md:grid-cols-3 md:px-5 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
+              {items.map((node) => {
+                const isSelected = selected.has(node.id)
+                return (
+                  <ContextMenu key={node.id}>
+                    <ContextMenuTrigger asChild>
+                      <div
+                        className={cn(
+                          'group relative h-44 overflow-hidden rounded-2xl transition-colors',
+                          isSelected
+                            ? 'bg-accent/65'
+                            : 'bg-transparent hover:bg-muted/45',
                         )}
-                        <ContextMenuItem onSelect={() => beginRename(node)}>
-                          <PencilSimple data-icon="inline-start" />
-                          重命名
-                        </ContextMenuItem>
-                      </ContextMenuGroup>
-                      <ContextMenuSeparator />
-                      <ContextMenuItem variant="destructive" onSelect={() => void moveToTrash(node)}>
-                        <Trash data-icon="inline-start" />
-                        移入回收站
-                      </ContextMenuItem>
+                      >
+                        <div
+                          className={cn(
+                            'absolute left-3 top-3 z-10 group-hover:opacity-100 group-focus-within:opacity-100',
+                            isSelected ? 'opacity-100' : 'opacity-0',
+                          )}
+                          onClick={(event) => event.stopPropagation()}
+                        >
+                          <Checkbox
+                            checked={isSelected}
+                            onCheckedChange={(checked) => toggleSelected(node.id, checked === true)}
+                            aria-label={`选择 ${node.name}`}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          className="flex h-full w-full flex-col items-center justify-center gap-2.5 rounded-2xl px-4 pb-9 pt-6 text-center outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+                          title={node.name}
+                          onClick={() => openNode(node)}
+                        >
+                          <span className="grid size-14 shrink-0 place-items-center rounded-2xl bg-muted/60 transition-all group-hover:scale-[1.04] group-hover:bg-card">
+                            <NodeFileIcon node={node} size={34} />
+                          </span>
+                          <span className="line-clamp-2 max-w-full break-all text-sm font-medium leading-5 text-foreground">
+                            {node.name}
+                          </span>
+                        </button>
+                        <div className="pointer-events-none absolute inset-x-4 bottom-3 flex items-center justify-between gap-2 text-[10px] text-muted-foreground opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 sm:text-[11px]">
+                          <span className="truncate">
+                            {node.kind === 'folder' ? '文件夹' : formatBytes(node.size_bytes)}
+                          </span>
+                          <span className="shrink-0">{relativeTime(node.updated_at)}</span>
+                        </div>
+                      </div>
+                    </ContextMenuTrigger>
+                    <ContextMenuContent className="w-44">
+                      {contextMenuItems(node)}
                     </ContextMenuContent>
                   </ContextMenu>
                 )
@@ -687,6 +931,43 @@ export function FilesView({ notify }: FilesViewProps) {
             </div>
           </FieldGroup>
         )}
+      </Modal>
+
+      <Modal
+        open={Boolean(previewTarget)}
+        title={previewTarget?.name ?? '文件预览'}
+        description={
+          previewFormat && previewTarget
+            ? `${previewFormat.label} · ${formatBytes(previewTarget.size_bytes)}`
+            : undefined
+        }
+        onClose={closePreview}
+        contentClassName="sm:max-w-4xl"
+        footer={<Button onClick={closePreview}>关闭</Button>}
+      >
+        <div className="h-[62vh] min-h-72 w-full min-w-0 overflow-hidden rounded-xl border border-border bg-card">
+          {previewLoading ? (
+            <div className="flex h-full items-center justify-center gap-2 text-sm text-muted-foreground">
+              <Spinner />
+              正在读取文件…
+            </div>
+          ) : previewError ? (
+            <div className="grid h-full place-items-center p-4">
+              <Alert variant="destructive" className="max-w-md">
+                <WarningCircle />
+                <AlertTitle>无法预览</AlertTitle>
+                <AlertDescription>{previewError}</AlertDescription>
+              </Alert>
+            </div>
+          ) : previewTarget ? (
+            <DocumentPreview
+              content={previewContent}
+              name={previewTarget.name}
+              mimeType={previewTarget.mime_type}
+              className="h-full"
+            />
+          ) : null}
+        </div>
       </Modal>
 
       <UploadConflictDialog pending={uploadConflict} onChoose={chooseUploadConflict} />

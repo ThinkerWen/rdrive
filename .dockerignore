@@ -1,0 +1,9 @@
+.git
+.env
+.DS_Store
+target
+data
+web/node_modules
+web/dist
+web/*.tsbuildinfo
+**/*.log

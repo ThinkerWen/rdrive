@@ -61,6 +61,7 @@ export interface AccessLink {
   target_node_id: string
   target_name: string
   capabilities: string
+  locked: boolean
   expires_at: string | null
   max_views: number | null
   max_downloads: number | null

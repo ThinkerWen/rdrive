@@ -650,7 +650,26 @@ pub fn media_kind(mime: &str) -> Option<&'static str> {
 }
 
 pub fn is_text_mime(mime: &str) -> bool {
-    mime.starts_with("text/") || mime == "application/json" || mime == "application/xml"
+    mime.starts_with("text/")
+        || matches!(
+            mime,
+            "application/json"
+                | "application/xml"
+                | "application/yaml"
+                | "application/x-yaml"
+                | "application/toml"
+                | "application/x-toml"
+                | "application/javascript"
+                | "application/x-javascript"
+                | "application/typescript"
+                | "application/x-typescript"
+                | "application/sql"
+                | "application/x-sh"
+                | "application/x-shellscript"
+                | "application/x-python-code"
+                | "application/x-rust"
+                | "application/x-httpd-php"
+        )
 }
 
 pub fn default_extension(mime: &str) -> &'static str {

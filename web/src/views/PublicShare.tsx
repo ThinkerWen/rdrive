@@ -8,7 +8,9 @@ import {
 } from '@phosphor-icons/react'
 import { useEffect, useState, type FormEvent } from 'react'
 import { api, ApiError } from '@/api'
+import { DocumentPreview } from '@/components/DocumentPreview'
 import { FileTypeIcon } from '@/components/FileIcon'
+import { PlyrMedia } from '@/components/PlyrMedia'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -16,6 +18,7 @@ import { Field, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Separator } from '@/components/ui/separator'
 import { Spinner } from '@/components/ui/spinner'
+import { isTextPreviewable } from '@/lib/document-preview'
 import type { PublicLinkInfo } from '@/types'
 import { errorMessage, formatBytes, formatDate } from '@/utils'
 
@@ -27,7 +30,7 @@ export function PublicShare({ token }: { token: string }) {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [previewUrl, setPreviewUrl] = useState('')
-  const [textPreview, setTextPreview] = useState('')
+  const [textPreview, setTextPreview] = useState<string | null>(null)
 
   useEffect(() => {
     api.get<PublicLinkInfo>(`/public/links/${token}`)
@@ -43,10 +46,13 @@ export function PublicShare({ token }: { token: string }) {
     const canPreview = info.permissions.includes('preview')
     const isImage = info.mime_type.startsWith('image/')
     const isVideo = info.mime_type.startsWith('video/')
-    const isText = info.mime_type.startsWith('text/') || info.mime_type === 'application/json'
+    const isText = isTextPreviewable(info.file_name, info.mime_type)
     if (!canPreview || (!isImage && !isVideo && !isText)) return
+    if (isText && info.size_bytes > 256 * 1024) return
     let active = true
     let objectUrl = ''
+    setPreviewUrl('')
+    setTextPreview(null)
     fetch(`/api/v1/public/links/${token}/content`, {
       credentials: 'include',
       headers: grant ? { 'X-RDrive-Grant': grant } : undefined,
@@ -119,6 +125,7 @@ export function PublicShare({ token }: { token: string }) {
 
   const image = info?.mime_type.startsWith('image/')
   const video = info?.mime_type.startsWith('video/')
+  const text = info ? isTextPreviewable(info.file_name, info.mime_type) : false
 
   return (
     <main className="flex min-h-dvh flex-col bg-shell">
@@ -249,18 +256,25 @@ export function PublicShare({ token }: { token: string }) {
                     </div>
                   )}
                   {video && previewUrl && (
-                    <video
-                      className="max-h-[60vh] w-full rounded-xl border border-border bg-muted"
-                      src={previewUrl}
-                      controls
-                    />
+                    <div className="overflow-hidden rounded-xl border border-border bg-black shadow-sm">
+                      <PlyrMedia
+                        src={previewUrl}
+                        title={info?.file_name}
+                        className="aspect-video max-h-[60vh] w-full"
+                      />
+                    </div>
                   )}
-                  {textPreview && (
-                    <pre className="scrollbar-subtle max-h-[55vh] overflow-auto whitespace-pre-wrap break-words rounded-xl border border-border bg-muted/50 p-4 font-mono text-xs leading-5">
-                      {textPreview}
-                    </pre>
+                  {text && textPreview !== null && (
+                    <div className="h-[55vh] min-h-64 overflow-hidden rounded-xl border border-border bg-card">
+                      <DocumentPreview
+                        content={textPreview}
+                        name={info.file_name}
+                        mimeType={info.mime_type}
+                        className="h-full"
+                      />
+                    </div>
                   )}
-                  {!previewUrl && !textPreview && !video && (
+                  {!previewUrl && textPreview === null && !video && (
                     <div className="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-muted/25 px-4 py-10 text-center">
                       <span className="grid size-11 place-items-center rounded-xl bg-success/15 text-success">
                         <ShieldCheck weight="fill" size={22} />

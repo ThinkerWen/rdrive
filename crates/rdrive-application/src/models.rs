@@ -369,5 +369,19 @@ pub struct MediaPage {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AccessLinksView {
-    pub items: Vec<AccessLink>,
+    pub items: Vec<AccessLinkView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AccessLinkView {
+    #[serde(flatten)]
+    pub link: AccessLink,
+    pub locked: bool,
+}
+
+impl From<AccessLink> for AccessLinkView {
+    fn from(link: AccessLink) -> Self {
+        let locked = link.password_hash.is_some();
+        Self { link, locked }
+    }
 }

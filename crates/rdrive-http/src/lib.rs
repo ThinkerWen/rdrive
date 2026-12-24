@@ -17,13 +17,13 @@ use axum::{
 use chrono::Utc;
 use futures_util::StreamExt;
 use rdrive_application::{
-    ChunkStream, CollectionInput, CreateLink, DeviceSession, DocumentInput, DriveService,
-    InitializeOwner, LoginRequest, NewUpload, PairDeviceInput, SyncMutation, SyncProfileInput,
-    UploadCheck, UploadFinalizeResult,
+    AccessLinkView, ChunkStream, CollectionInput, CreateLink, DeviceSession, DocumentInput,
+    DriveService, InitializeOwner, LoginRequest, NewUpload, PairDeviceInput, SyncMutation,
+    SyncProfileInput, UploadCheck, UploadFinalizeResult,
 };
 use rdrive_domain::{
-    AccessLink, AppError, Collection, Device, Document, MediaAsset, MediaMetadataView, Node,
-    NodeKind, NodeSpace, UploadConflictPolicy,
+    AppError, Collection, Device, Document, MediaAsset, MediaMetadataView, Node, NodeKind,
+    NodeSpace, UploadConflictPolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -95,6 +95,7 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         .route("/uploads/{id}/complete", post(complete_upload))
         .route("/shares", get(list_links).post(create_link))
         .route("/shares/{id}", delete(revoke_link))
+        .route("/shares/{id}/password", put(update_link_password))
         .route("/media", get(list_media))
         .route(
             "/collections",
@@ -699,19 +700,26 @@ async fn create_link(
     State(state): State<HttpState>,
     headers: HeaderMap,
     Json(input): Json<CreateLink>,
-) -> ApiResult<Json<AccessLink>> {
+) -> ApiResult<Json<AccessLinkView>> {
     let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
-    Ok(Json(state.service.create_link(&owner_id, input).await?))
+    Ok(Json(
+        state.service.create_link(&owner_id, input).await?.into(),
+    ))
 }
 
 async fn list_links(
     State(state): State<HttpState>,
     headers: HeaderMap,
-) -> ApiResult<Json<Items<AccessLink>>> {
+) -> ApiResult<Json<Items<AccessLinkView>>> {
     let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
-    Ok(Json(Items {
-        items: state.service.list_links(&owner_id).await?,
-    }))
+    let items = state
+        .service
+        .list_links(&owner_id)
+        .await?
+        .into_iter()
+        .map(AccessLinkView::from)
+        .collect();
+    Ok(Json(Items { items }))
 }
 
 async fn revoke_link(
@@ -722,6 +730,25 @@ async fn revoke_link(
     let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
     state.service.revoke_link(&owner_id, &id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct UpdateLinkPasswordInput {
+    password: Option<String>,
+}
+
+async fn update_link_password(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<UpdateLinkPasswordInput>,
+) -> ApiResult<Json<AccessLinkView>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let link = state
+        .service
+        .update_link_password(&owner_id, &id, input.password)
+        .await?;
+    Ok(Json(link.into()))
 }
 
 async fn public_link_info(
@@ -1548,9 +1575,16 @@ fn file_response(opened: rdrive_application::OpenedFile, attachment: bool) -> Re
         StatusCode::OK
     };
     let stream = ReaderStream::new(opened.reader);
+    let content_type = HeaderValue::from_str(&opened.content_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let content_disposition =
+        HeaderValue::from_str(&content_disposition_value(attachment, &opened.node.name))
+            .unwrap_or_else(|_| {
+                HeaderValue::from_static(if attachment { "attachment" } else { "inline" })
+            });
     let mut response = Response::builder()
         .status(status)
-        .header(CONTENT_TYPE, opened.content_type)
+        .header(CONTENT_TYPE, content_type)
         .header(CONTENT_LENGTH, opened.range_len.to_string())
         .header(ACCEPT_RANGES, "bytes")
         .header(CACHE_CONTROL, "private, no-store")
@@ -1561,15 +1595,7 @@ fn file_response(opened: rdrive_application::OpenedFile, attachment: bool) -> Re
             format!("bytes {}-{}/{}", opened.range_start, end, opened.total_size),
         );
     }
-    let safe_name = opened.node.name.replace(['"', '\r', '\n'], "_");
-    response = response.header(
-        CONTENT_DISPOSITION,
-        format!(
-            "{}; filename=\"{}\"",
-            if attachment { "attachment" } else { "inline" },
-            safe_name
-        ),
-    );
+    response = response.header(CONTENT_DISPOSITION, content_disposition);
     response
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| {
@@ -1579,4 +1605,90 @@ fn file_response(opened: rdrive_application::OpenedFile, attachment: bool) -> Re
             )
                 .into_response()
         })
+}
+
+fn content_disposition_value(attachment: bool, name: &str) -> String {
+    let disposition = if attachment { "attachment" } else { "inline" };
+    let clean = name
+        .chars()
+        .map(|character| {
+            if character == '"' || character == '\\' || character == '/' || character.is_control() {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    if clean.is_ascii() {
+        return format!("{disposition}; filename=\"{clean}\"");
+    }
+    format!(
+        "{disposition}; filename=\"{}\"; filename*=UTF-8''{}",
+        ascii_fallback_filename(&clean),
+        percent_encode_filename(&clean)
+    )
+}
+
+fn ascii_fallback_filename(name: &str) -> String {
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension))
+            if !stem.is_empty()
+                && !extension.is_empty()
+                && extension.len() <= 16
+                && extension
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric()) =>
+        {
+            (stem, Some(extension))
+        }
+        _ => (name, None),
+    };
+    let mut safe_stem = String::new();
+    let mut previous_underscore = false;
+    for character in stem.chars() {
+        let safe = if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+            character
+        } else {
+            '_'
+        };
+        if safe == '_' {
+            if !previous_underscore {
+                safe_stem.push('_');
+            }
+            previous_underscore = true;
+        } else {
+            safe_stem.push(safe);
+            previous_underscore = false;
+        }
+    }
+    let safe_stem = safe_stem.trim_matches('_');
+    let stem = if safe_stem.is_empty() {
+        "download"
+    } else {
+        safe_stem
+    };
+    match extension {
+        Some(extension) => format!("{stem}.{extension}"),
+        None => stem.to_string(),
+    }
+}
+
+fn percent_encode_filename(name: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(name.len() * 3);
+    for &byte in name.as_bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            )
+        {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    encoded
 }

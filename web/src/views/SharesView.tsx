@@ -4,6 +4,7 @@ import {
   Copy,
   Key,
   LinkSimple,
+  LockSimple,
   ShareNetwork,
   ShieldCheck,
   Trash,
@@ -12,9 +13,11 @@ import { useEffect, useState } from 'react'
 import { api } from '@/api'
 import { EmptyState } from '@/components/EmptyState'
 import { IconAction } from '@/components/IconAction'
+import { Modal } from '@/components/Modal'
 import { Surface, ToolbarCard, ToolbarRow, ViewShell } from '@/components/Workspace'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import {
   ContextMenu,
   ContextMenuContent,
@@ -24,7 +27,10 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger,
 } from '@/components/ui/context-menu'
+import { Field, FieldGroup, FieldLabel } from '@/components/ui/field'
+import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
+import { Spinner } from '@/components/ui/spinner'
 import { cn } from '@/lib/utils'
 import type { AccessLink } from '@/types'
 import { errorMessage, formatDate } from '@/utils'
@@ -37,6 +43,9 @@ export function SharesView({ notify }: SharesViewProps) {
   const [links, setLinks] = useState<AccessLink[]>([])
   const [loading, setLoading] = useState(true)
   const [reload, setReload] = useState(0)
+  const [passwordTarget, setPasswordTarget] = useState<AccessLink | null>(null)
+  const [passwordValue, setPasswordValue] = useState('')
+  const [passwordBusy, setPasswordBusy] = useState(false)
 
   useEffect(() => {
     let active = true
@@ -62,6 +71,37 @@ export function SharesView({ notify }: SharesViewProps) {
   function copyLink(link: AccessLink) {
     void navigator.clipboard.writeText(`${window.location.origin}/s/${link.token}`)
     notify('链接已复制')
+  }
+
+  function beginPasswordUpdate(link: AccessLink) {
+    setPasswordTarget(link)
+    setPasswordValue('')
+  }
+
+  function closePasswordDialog() {
+    setPasswordTarget(null)
+    setPasswordValue('')
+  }
+
+  async function updatePassword() {
+    if (!passwordTarget) return
+    setPasswordBusy(true)
+    try {
+      const password = passwordValue.trim().length > 0 ? passwordValue : null
+      const updated = await api.put<AccessLink>(
+        `/shares/${passwordTarget.id}/password`,
+        { password },
+      )
+      setLinks((items) =>
+        items.map((item) => (item.id === updated.id ? updated : item)),
+      )
+      notify(updated.locked ? '访问密码已更新' : '已取消密码保护')
+      closePasswordDialog()
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    } finally {
+      setPasswordBusy(false)
+    }
   }
 
   return (
@@ -124,6 +164,15 @@ export function SharesView({ notify }: SharesViewProps) {
                           <strong className="truncate text-sm font-medium" title={link.target_name}>
                             {link.target_name}
                           </strong>
+                          {link.locked && (
+                            <Badge
+                              variant="secondary"
+                              className="shrink-0 gap-1 bg-warning/15 text-warning"
+                            >
+                              <LockSimple size={11} weight="fill" />
+                              密码保护
+                            </Badge>
+                          )}
                           <Badge
                             variant="secondary"
                             className={cn(
@@ -154,6 +203,13 @@ export function SharesView({ notify }: SharesViewProps) {
                         </div>
                       </div>
                       <div className="flex shrink-0 items-center gap-1 self-end sm:self-center">
+                        <IconAction
+                          label={link.locked ? '重置密码' : '设置密码'}
+                          onClick={() => beginPasswordUpdate(link)}
+                          disabled={link.status !== 'active'}
+                        >
+                          <LockSimple />
+                        </IconAction>
                         <IconAction label="复制链接" onClick={() => copyLink(link)}>
                           <Copy />
                         </IconAction>
@@ -184,6 +240,13 @@ export function SharesView({ notify }: SharesViewProps) {
                         <ArrowSquareOut data-icon="inline-start" />
                         打开分享页
                       </ContextMenuItem>
+                      <ContextMenuItem
+                        disabled={link.status !== 'active'}
+                        onSelect={() => beginPasswordUpdate(link)}
+                      >
+                        <LockSimple data-icon="inline-start" />
+                        {link.locked ? '重置密码' : '设置密码'}
+                      </ContextMenuItem>
                     </ContextMenuGroup>
                     <ContextMenuSeparator />
                     <ContextMenuItem
@@ -201,6 +264,51 @@ export function SharesView({ notify }: SharesViewProps) {
           )}
         </div>
       </Surface>
+
+      <Modal
+        open={Boolean(passwordTarget)}
+        title={passwordTarget?.locked ? '重置访问密码' : '设置访问密码'}
+        description={
+          passwordTarget
+            ? passwordTarget.locked
+              ? `${passwordTarget.target_name} · 新密码保存后，旧的解锁授权会立即失效。`
+              : `${passwordTarget.target_name} · 设置后访问者需输入密码解锁才能预览或下载。`
+            : undefined
+        }
+        onClose={closePasswordDialog}
+        footer={
+          <>
+            <Button variant="ghost" onClick={closePasswordDialog} disabled={passwordBusy}>
+              取消
+            </Button>
+            <Button onClick={() => void updatePassword()} disabled={passwordBusy}>
+              {passwordBusy && <Spinner data-icon="inline-start" />}
+              {passwordTarget?.locked && passwordValue.trim().length === 0
+                ? '取消密码保护'
+                : '保存密码'}
+            </Button>
+          </>
+        }
+      >
+        <FieldGroup>
+          <Field>
+            <FieldLabel htmlFor="share-reset-password">新密码</FieldLabel>
+            <Input
+              id="share-reset-password"
+              type="password"
+              value={passwordValue}
+              onChange={(event) => setPasswordValue(event.target.value)}
+              placeholder={passwordTarget?.locked ? '留空则取消密码保护' : '输入访问密码'}
+              autoFocus
+            />
+            <p className="text-[11px] text-muted-foreground">
+              {passwordTarget?.locked
+                ? '留空保存将取消密码保护；修改后已解锁的访问授权会立即失效。'
+                : '设置密码后，访问者需要输入密码解锁才能预览或下载。'}
+            </p>
+          </Field>
+        </FieldGroup>
+      </Modal>
     </ViewShell>
   )
 }

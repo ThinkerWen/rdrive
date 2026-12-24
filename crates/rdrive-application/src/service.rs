@@ -2,7 +2,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
-use rand::{RngCore, rngs::OsRng};
+use rand::{
+    RngCore,
+    distributions::{Alphanumeric, Distribution},
+    rngs::OsRng,
+};
 use rdrive_domain::{
     AccessLink, AppError, Collection, Device, Document, MediaAsset, MediaMetadataView, Node,
     NodeKind, NodeSpace, SyncProfile, UploadConflictPolicy, UploadPart, UploadSession, User,
@@ -675,13 +679,11 @@ impl DriveService {
             return Err(AppError::BadRequest("访问次数上限必须大于零".to_string()));
         }
         let permissions = normalize_permissions(input.permissions);
-        let password_hash = match input.password.as_deref().filter(|value| !value.is_empty()) {
-            Some(password) => Some(self.hasher.hash(password).await?),
-            None => None,
-        };
+        let password_hash = self.hash_share_password(input.password.as_deref()).await?;
+        let token = self.unique_share_token().await?;
         let link = AccessLink {
             id: new_id(),
-            token: random_token(24),
+            token,
             owner_id: owner_id.to_string(),
             target_node_id: node.id,
             target_name: node.name,
@@ -699,6 +701,20 @@ impl DriveService {
         self.store.insert_access_link(&link).await
     }
 
+    async fn unique_share_token(&self) -> Result<String, AppError> {
+        for _ in 0..8 {
+            let token: String = Alphanumeric
+                .sample_iter(&mut OsRng)
+                .take(10)
+                .map(char::from)
+                .collect();
+            if self.store.access_link(&token).await?.is_none() {
+                return Ok(token);
+            }
+        }
+        Err(AppError::Internal("无法生成唯一分享短链".to_string()))
+    }
+
     pub async fn list_links(&self, owner_id: &str) -> Result<Vec<AccessLink>, AppError> {
         self.store.list_access_links(owner_id).await
     }
@@ -707,6 +723,36 @@ impl DriveService {
         self.store
             .revoke_access_link(owner_id, link_id, self.clock.now())
             .await
+    }
+
+    pub async fn update_link_password(
+        &self,
+        owner_id: &str,
+        link_id: &str,
+        password: Option<String>,
+    ) -> Result<AccessLink, AppError> {
+        let password_hash = self.hash_share_password(password.as_deref()).await?;
+        let now = self.clock.now();
+        self.store
+            .update_access_link_password(owner_id, link_id, password_hash.as_deref(), now)
+            .await
+    }
+
+    async fn hash_share_password(
+        &self,
+        password: Option<&str>,
+    ) -> Result<Option<String>, AppError> {
+        match password.filter(|value| !value.is_empty()) {
+            Some(value) => {
+                if value.chars().count() > 256 {
+                    return Err(AppError::BadRequest(
+                        "访问密码长度不能超过 256 个字符".to_string(),
+                    ));
+                }
+                Ok(Some(self.hasher.hash(value).await?))
+            }
+            None => Ok(None),
+        }
     }
 
     pub async fn public_link_info(&self, token: &str) -> Result<PublicLinkView, AppError> {
@@ -1388,8 +1434,37 @@ fn normalize_upload_mime(name: &str, supplied: &str) -> String {
 }
 
 fn mime_from_filename(name: &str) -> Option<&'static str> {
-    let extension = name.rsplit_once('.')?.1.to_lowercase();
+    let base_name = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name)
+        .to_lowercase();
+    match base_name.as_str() {
+        "dockerfile" | "makefile" | "gnumakefile" | ".gitignore" | ".dockerignore"
+        | ".editorconfig" | ".env" | "license" => return Some("text/plain"),
+        "readme" => return Some("text/markdown"),
+        _ => {}
+    }
+    let extension = base_name.rsplit_once('.')?.1.to_lowercase();
     match extension.as_str() {
+        "md" | "markdown" | "mdx" => Some("text/markdown"),
+        "csv" => Some("text/csv"),
+        "tsv" => Some("text/tab-separated-values"),
+        "txt" | "log" => Some("text/plain"),
+        "json" | "jsonc" => Some("application/json"),
+        "yaml" | "yml" => Some("application/yaml"),
+        "toml" => Some("application/toml"),
+        "xml" => Some("application/xml"),
+        "html" | "htm" | "xhtml" => Some("text/html"),
+        "css" => Some("text/css"),
+        "js" | "jsx" | "mjs" | "cjs" => Some("text/javascript"),
+        "ts" | "tsx" | "mts" | "cts" => Some("text/typescript"),
+        "rs" => Some("text/x-rust"),
+        "py" | "pyw" => Some("text/x-python"),
+        "sql" => Some("application/sql"),
+        "sh" | "bash" | "zsh" => Some("text/x-shellscript"),
+        "go" | "java" | "kt" | "kts" | "swift" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp"
+        | "cs" | "rb" | "php" | "scss" | "less" | "diff" | "patch" => Some("text/plain"),
         "heic" => Some("image/heic"),
         "heif" => Some("image/heif"),
         "jpg" | "jpeg" => Some("image/jpeg"),
@@ -1530,6 +1605,10 @@ fn document_metadata(name: &str, language: Option<&str>) -> (String, String, Str
         ("md", "text/markdown", "markdown")
     } else if lower.ends_with(".json") {
         ("json", "application/json", "json")
+    } else if lower.ends_with(".csv") {
+        ("csv", "text/csv", "csv")
+    } else if lower.ends_with(".tsv") {
+        ("tsv", "text/tab-separated-values", "csv")
     } else if lower.ends_with(".toml") {
         ("toml", "text/plain", "toml")
     } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
@@ -1554,6 +1633,8 @@ fn document_metadata(name: &str, language: Option<&str>) -> (String, String, Str
             "javascript" | "js" => ("js", "text/plain", "javascript"),
             "python" | "py" => ("py", "text/plain", "python"),
             "json" => ("json", "application/json", "json"),
+            "csv" => ("csv", "text/csv", "csv"),
+            "tsv" => ("tsv", "text/tab-separated-values", "csv"),
             "toml" => ("toml", "text/plain", "toml"),
             "yaml" | "yml" => ("yaml", "text/plain", "yaml"),
             "text" | "plaintext" => ("txt", "text/plain", "text"),
@@ -1579,6 +1660,12 @@ fn language_for(name: &str, mime: &str) -> String {
         "markdown".to_string()
     } else if lower.ends_with(".json") || mime == "application/json" {
         "json".to_string()
+    } else if lower.ends_with(".csv")
+        || lower.ends_with(".tsv")
+        || mime == "text/csv"
+        || mime == "text/tab-separated-values"
+    {
+        "csv".to_string()
     } else if lower.ends_with(".rs") {
         "rust".to_string()
     } else if lower.ends_with(".ts") || lower.ends_with(".tsx") {

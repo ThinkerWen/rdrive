@@ -1566,6 +1566,42 @@ impl DriveStore for SqliteStore {
         Ok(())
     }
 
+    async fn update_access_link_password(
+        &self,
+        owner_id: &str,
+        link_id: &str,
+        password_hash: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<AccessLink, AppError> {
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        let row = sqlx::query(
+            "UPDATE access_links SET password_hash = ?
+             WHERE id = ? AND owner_id = ? AND status = 'active'
+               AND (expires_at IS NULL OR expires_at > ?)
+             RETURNING *",
+        )
+        .bind(password_hash)
+        .bind(link_id)
+        .bind(owner_id)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(database_error)?
+        .ok_or_else(|| AppError::NotFound("访问链接不存在或已失效".to_string()))?;
+        sqlx::query(
+            "UPDATE access_grants SET revoked_at = ?
+             WHERE link_id = ? AND revoked_at IS NULL",
+        )
+        .bind(now)
+        .bind(link_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        let link = row_to_link(&row).map_err(database_error)?;
+        tx.commit().await.map_err(database_error)?;
+        Ok(link)
+    }
+
     async fn increment_link_view(
         &self,
         link_id: &str,

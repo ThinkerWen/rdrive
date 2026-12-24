@@ -307,6 +307,39 @@ async fn complete_vertical_flow_preserves_invariants() {
         Err(AppError::PreconditionFailed(_))
     ));
 
+    let csv = service
+        .create_document(
+            &auth.user.id,
+            DocumentInput {
+                parent_id: None,
+                name: "metrics".to_string(),
+                language: Some("csv".to_string()),
+                content: "name,value\napi,42".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(csv.node.name, "metrics.csv");
+    assert_eq!(csv.node.mime_type, "text/csv");
+    assert_eq!(csv.language, "csv");
+    let loaded_csv = service
+        .get_document(&auth.user.id, &csv.node.id)
+        .await
+        .unwrap();
+    assert_eq!(loaded_csv.language, "csv");
+    assert_eq!(loaded_csv.content, "name,value\napi,42");
+
+    let uploaded_markdown = upload(
+        &service,
+        &auth.user.id,
+        None,
+        "uploaded-notes.md",
+        "application/octet-stream",
+        b"# uploaded",
+    )
+    .await;
+    assert_eq!(uploaded_markdown.mime_type, "text/markdown");
+
     let photo = upload(
         &service,
         &auth.user.id,

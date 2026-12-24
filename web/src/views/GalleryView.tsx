@@ -33,6 +33,7 @@ import { EmptyState } from '@/components/EmptyState'
 import { IconAction } from '@/components/IconAction'
 import { Modal } from '@/components/Modal'
 import { OsmMap } from '@/components/OsmMap'
+import { PlyrMedia } from '@/components/PlyrMedia'
 import {
   UploadConflictDialog,
   useUploadConflictResolver,
@@ -1493,19 +1494,78 @@ function MediaStage({ asset }: { asset: MediaAsset }) {
       </div>
       <div className="relative z-10 flex min-h-0 flex-1 items-center justify-center overflow-hidden p-1.5 pt-0">
         {asset.asset_kind === 'video' ? (
-          <video
-            key={asset.id}
-            src={`/api/v1/nodes/${asset.primary_file_id}/content`}
-            controls
-            autoPlay
-            playsInline
-            className="max-h-full max-w-full rounded-xl object-contain shadow-2xl"
-          />
+          <VideoPreview key={asset.id} asset={asset} />
         ) : asset.asset_kind === 'music' ? (
           <MusicPreview asset={asset} />
         ) : (
           <PhotoPreview asset={asset} />
         )}
+      </div>
+    </div>
+  )
+}
+
+function VideoPreview({ asset }: { asset: MediaAsset }) {
+  const stageRef = useRef<HTMLDivElement>(null)
+  const knownWidth = asset.metadata?.width ?? asset.width
+  const knownHeight = asset.metadata?.height ?? asset.height
+  const [sourceSize, setSourceSize] = useState<{ width: number; height: number } | null>(
+    knownWidth && knownHeight ? { width: knownWidth, height: knownHeight } : null,
+  )
+  const [frame, setFrame] = useState<{ width: number; height: number } | null>(null)
+
+  useLayoutEffect(() => {
+    const stage = stageRef.current
+    if (!stage || !sourceSize) {
+      setFrame(null)
+      return
+    }
+    const update = () => {
+      const availableWidth = stage.clientWidth
+      const availableHeight = stage.clientHeight
+      if (!availableWidth || !availableHeight) return
+      const scale = Math.min(
+        availableWidth / sourceSize.width,
+        availableHeight / sourceSize.height,
+      )
+      const next = {
+        width: Math.max(1, Math.round(sourceSize.width * scale)),
+        height: Math.max(1, Math.round(sourceSize.height * scale)),
+      }
+      setFrame((current) =>
+        current && current.width === next.width && current.height === next.height
+          ? current
+          : next,
+      )
+    }
+    update()
+    const observer = new ResizeObserver(update)
+    observer.observe(stage)
+    return () => observer.disconnect()
+  }, [sourceSize, asset.id])
+
+  return (
+    <div
+      ref={stageRef}
+      className="flex size-full min-h-0 min-w-0 items-center justify-center"
+    >
+      <div
+        className={cn('overflow-hidden rounded-xl shadow-2xl', !frame && 'size-full')}
+        style={frame ?? undefined}
+      >
+        <PlyrMedia
+          src={`/api/v1/nodes/${asset.primary_file_id}/content`}
+          title={asset.name}
+          autoPlay
+          className="size-full"
+          onLoadedMetadata={(width, height) => {
+            setSourceSize((current) =>
+              current && current.width === width && current.height === height
+                ? current
+                : { width, height },
+            )
+          }}
+        />
       </div>
     </div>
   )
@@ -1530,12 +1590,12 @@ function MusicPreview({ asset }: { asset: MediaAsset }) {
           {subtitle || asset.mime_type}
         </p>
       </div>
-      <audio
+      <PlyrMedia
         key={asset.id}
-        controls
-        preload="metadata"
+        kind="audio"
         src={`/api/v1/nodes/${asset.primary_file_id}/content`}
-        className="w-full max-w-sm"
+        title={title}
+        className="w-full max-w-lg"
       />
     </div>
   )

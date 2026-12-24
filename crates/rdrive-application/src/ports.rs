@@ -256,6 +256,13 @@ pub trait DriveStore: Send + Sync {
         link_id: &str,
         now: DateTime<Utc>,
     ) -> Result<(), AppError>;
+    async fn update_access_link_password(
+        &self,
+        owner_id: &str,
+        link_id: &str,
+        password_hash: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<AccessLink, AppError>;
     async fn increment_link_view(
         &self,
         link_id: &str,

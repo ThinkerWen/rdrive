@@ -181,7 +181,15 @@ async fn http_transport_supports_stream_range_share_and_etag() {
     assert_eq!(response.status(), StatusCode::OK);
     let share = json(response).await;
     assert!(share.get("password_hash").is_none());
+    assert_eq!(share["locked"], true);
     let share_token = share["token"].as_str().unwrap();
+    let share_id = share["id"].as_str().unwrap().to_string();
+    assert_eq!(share_token.len(), 10);
+    assert!(
+        share_token
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric())
+    );
 
     let response = app
         .clone()
@@ -203,7 +211,7 @@ async fn http_transport_supports_stream_range_share_and_etag() {
         .oneshot(
             Request::builder()
                 .uri(format!("/api/v1/public/links/{share_token}/content"))
-                .header("x-rdrive-grant", grant)
+                .header("x-rdrive-grant", &grant)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -212,6 +220,123 @@ async fn http_transport_supports_stream_range_share_and_etag() {
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
     assert_eq!(&bytes[..], b"hello world");
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/shares")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let shares = json(response).await;
+    assert_eq!(shares["items"][0]["locked"], true);
+    assert!(shares["items"][0].get("password_hash").is_none());
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/v1/shares/{share_id}/password"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"password": "reset-secret"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated = json(response).await;
+    assert_eq!(updated["locked"], true);
+    assert!(updated.get("password_hash").is_none());
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/public/links/{share_token}/content"))
+                .header("x-rdrive-grant", &grant)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/public/links/{share_token}/unlock"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"password": "shared-secret"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/public/links/{share_token}/unlock"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"password": "reset-secret"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let reset_grant = json(response).await["grant"].as_str().unwrap().to_string();
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/public/links/{share_token}/content"))
+                .header("x-rdrive-grant", reset_grant)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/v1/shares/{share_id}/password"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"password": null}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json(response).await["locked"], false);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/public/links/{share_token}/content"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
 
     let response = app
         .clone()
@@ -248,6 +373,52 @@ async fn http_transport_supports_stream_range_share_and_etag() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/documents")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "parent_id": null,
+                        "name": "代码高亮示例",
+                        "language": "typescript",
+                        "content": "export const ok = true"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let unicode_document = json(response).await;
+    let unicode_document_id = unicode_document["node"]["id"].as_str().unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/nodes/{unicode_document_id}/content"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let disposition = response.headers()[header::CONTENT_DISPOSITION]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(disposition.is_ascii());
+    assert!(disposition.contains("filename=\"download.ts\""));
+    assert!(disposition.contains("filename*=UTF-8''%E4%BB%A3%E7%A0%81"));
+    let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+    assert_eq!(&bytes[..], b"export const ok = true");
 
     let response = app
         .oneshot(

@@ -1,0 +1,44 @@
+x-rdrive-environment: &rdrive-environment
+  RDRIVE_BIND: 0.0.0.0:7331
+  RDRIVE_DATA_DIR: /data
+  RDRIVE_WEB_DIR: /app/web/dist
+  RDRIVE_COOKIE_SECURE: ${RDRIVE_COOKIE_SECURE:-false}
+  RDRIVE_CORS_ORIGIN: ${RDRIVE_CORS_ORIGIN:-}
+  RDRIVE_DEFAULT_QUOTA_BYTES: ${RDRIVE_DEFAULT_QUOTA_BYTES:-21474836480}
+  RDRIVE_DEFAULT_CHUNK_BYTES: ${RDRIVE_DEFAULT_CHUNK_BYTES:-4194304}
+  RDRIVE_MAX_PART_BYTES: ${RDRIVE_MAX_PART_BYTES:-33554432}
+  RDRIVE_MAINTENANCE_INTERVAL_SECONDS: ${RDRIVE_MAINTENANCE_INTERVAL_SECONDS:-3600}
+
+services:
+  rdrive:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: rdrive:0.2.0
+    restart: unless-stopped
+    ports:
+      - "${RDRIVE_PORT:-7331}:7331"
+    environment: *rdrive-environment
+    volumes:
+      - rdrive-data:/data
+    stop_grace_period: 30s
+
+  rdrive-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: rdrive:0.2.0
+    command: ["rdrive-worker"]
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+    depends_on:
+      rdrive:
+        condition: service_healthy
+    environment: *rdrive-environment
+    volumes:
+      - rdrive-data:/data
+    stop_grace_period: 30s
+
+volumes:
+  rdrive-data:

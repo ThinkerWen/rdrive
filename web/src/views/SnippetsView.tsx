@@ -2,15 +2,18 @@ import {
   CheckCircle,
   Clock,
   Copy,
+  Eye,
   FileText,
   FloppyDisk,
   MagnifyingGlass,
   Notebook,
+  PencilSimple,
   Plus,
   Trash,
 } from '@phosphor-icons/react'
 import { useEffect, useState, type KeyboardEvent } from 'react'
 import { api } from '@/api'
+import { DocumentPreview } from '@/components/DocumentPreview'
 import { EmptyState } from '@/components/EmptyState'
 import { FileTypeIcon } from '@/components/FileIcon'
 import { Modal } from '@/components/Modal'
@@ -38,7 +41,9 @@ import {
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Spinner } from '@/components/ui/spinner'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
+import { inferDocumentFormat } from '@/lib/document-preview'
 import { cn } from '@/lib/utils'
 import type { Document, Node } from '@/types'
 import { errorMessage, formatDate } from '@/utils'
@@ -59,6 +64,7 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
   const [name, setName] = useState('')
   const [language, setLanguage] = useState('markdown')
   const [reload, setReload] = useState(0)
+  const [mode, setMode] = useState<'edit' | 'preview'>('preview')
 
   useEffect(() => {
     let mounted = true
@@ -87,6 +93,7 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
       setActive(document)
       setContent(document.content)
       setSavedContent(document.content)
+      if (!document.content.trim()) setMode('edit')
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     }
@@ -128,6 +135,7 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
       setActive(document)
       setContent('')
       setSavedContent('')
+      setMode('edit')
       setReload((value) => value + 1)
       notify('文档已创建')
     } catch (cause) {
@@ -165,6 +173,13 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
   const filtered = documents.filter((item) =>
     item.name.toLowerCase().includes(search.toLowerCase()),
   )
+  const activeFormat = active
+    ? inferDocumentFormat({
+        name: active.node.name,
+        language: active.language,
+        mimeType: active.node.mime_type,
+      })
+    : null
 
   return (
     <ViewShell>
@@ -289,12 +304,16 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
 
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
             {active ? (
-              <>
+              <Tabs
+                value={mode}
+                onValueChange={(value) => setMode(value as 'edit' | 'preview')}
+                className="flex min-h-0 min-w-0 flex-1 flex-col gap-0"
+              >
                 <header className="flex h-12 shrink-0 items-center gap-3 border-b border-border px-3 sm:px-4">
                   <div className="min-w-0 flex-1">
                     <div className="flex min-w-0 items-center gap-2">
                       <h2 className="truncate text-sm font-semibold">{active.node.name}</h2>
-                      <Badge variant="secondary">{active.language}</Badge>
+                      <Badge variant="secondary">{activeFormat?.label}</Badge>
                     </div>
                     <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
                       {dirty ? (
@@ -312,24 +331,59 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
                       <span>版本 {active.node.version}</span>
                     </div>
                   </div>
-                  <Button size="sm" onClick={() => void save()} disabled={!dirty || saving}>
-                    {saving ? (
-                      <Spinner data-icon="inline-start" />
-                    ) : (
-                      <FloppyDisk data-icon="inline-start" />
-                    )}
-                    {saving ? '保存中…' : '保存'}
-                  </Button>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <TabsList className="h-7">
+                      <TabsTrigger
+                        value="edit"
+                        className="h-6 px-2 text-xs"
+                        aria-label="编辑文档"
+                      >
+                        <PencilSimple />
+                        <span className="hidden sm:inline">编辑</span>
+                      </TabsTrigger>
+                      <TabsTrigger
+                        value="preview"
+                        className="h-6 px-2 text-xs"
+                        aria-label="预览文档"
+                      >
+                        <Eye />
+                        <span className="hidden sm:inline">预览</span>
+                      </TabsTrigger>
+                    </TabsList>
+                    <Button size="sm" onClick={() => void save()} disabled={!dirty || saving}>
+                      {saving ? (
+                        <Spinner data-icon="inline-start" />
+                      ) : (
+                        <FloppyDisk data-icon="inline-start" />
+                      )}
+                      {saving ? '保存中…' : '保存'}
+                    </Button>
+                  </div>
                 </header>
-                <Textarea
-                  className="scrollbar-subtle min-h-0 flex-1 resize-none rounded-none border-0 bg-transparent p-4 font-mono text-sm leading-6 shadow-none focus-visible:ring-0"
-                  value={content}
-                  onChange={(event) => setContent(event.target.value)}
-                  onKeyDown={handleEditorKey}
-                  spellCheck={false}
-                  placeholder="开始书写…"
-                  aria-label="文档内容"
-                />
+                <TabsContent value="edit" className="mt-0 flex min-h-0 flex-1">
+                  <Textarea
+                    className="scrollbar-subtle h-full min-h-0 flex-1 resize-none rounded-none border-0 bg-transparent p-4 font-mono text-sm leading-6 shadow-none focus-visible:ring-0"
+                    value={content}
+                    onChange={(event) => setContent(event.target.value)}
+                    onKeyDown={handleEditorKey}
+                    spellCheck={false}
+                    placeholder="开始书写…"
+                    aria-label="文档内容"
+                  />
+                </TabsContent>
+                <TabsContent
+                  value="preview"
+                  className="mt-0 flex min-h-0 flex-1 overflow-hidden"
+                >
+                  <DocumentPreview
+                    content={content}
+                    name={active.node.name}
+                    language={active.language}
+                    mimeType={active.node.mime_type}
+                    emptyLabel="切换到编辑模式开始书写。"
+                    className="h-full flex-1"
+                  />
+                </TabsContent>
                 <footer className="flex h-8 shrink-0 items-center gap-4 border-t border-border px-4 text-[11px] text-muted-foreground">
                   <span>{content.length} 字符</span>
                   <span>{content.split('\n').length} 行</span>
@@ -338,7 +392,7 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
                     ETag {active.etag.slice(0, 10)}
                   </span>
                 </footer>
-              </>
+              </Tabs>
             ) : (
               <EmptyState
                 icon={FileText}
@@ -392,6 +446,7 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
               <SelectContent>
                 <SelectGroup>
                   <SelectItem value="markdown">Markdown</SelectItem>
+                  <SelectItem value="csv">CSV</SelectItem>
                   <SelectItem value="text">纯文本</SelectItem>
                   <SelectItem value="rust">Rust</SelectItem>
                   <SelectItem value="typescript">TypeScript</SelectItem>

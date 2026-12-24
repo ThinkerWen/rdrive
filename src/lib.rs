@@ -53,7 +53,10 @@ impl ServerConfig {
             storage_path,
             web_dir,
             cookie_secure: env_bool("RDRIVE_COOKIE_SECURE", false),
-            cors_origin: std::env::var("RDRIVE_CORS_ORIGIN").ok(),
+            cors_origin: std::env::var("RDRIVE_CORS_ORIGIN")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
             maintenance_interval_seconds: std::env::var("RDRIVE_MAINTENANCE_INTERVAL_SECONDS")
                 .ok()
                 .and_then(|value| value.parse().ok())
@@ -106,4 +109,25 @@ fn env_bool(name: &str, default: bool) -> bool {
         .ok()
         .map(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(default)
+}
+
+pub async fn shutdown_signal() {
+    let interrupt = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = interrupt => {}
+        _ = terminate => {}
+    }
+    tracing::info!("正在优雅退出");
 }

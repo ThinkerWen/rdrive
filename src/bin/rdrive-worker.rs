@@ -13,9 +13,7 @@ async fn main() -> anyhow::Result<()> {
     let worker = Arc::new(MaintenanceWorker::new(Arc::clone(&app.service)));
     tracing::info!(?interval, "rdrive 维护任务已启动");
     worker
-        .run_forever(interval, async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .run_forever(interval, rdrive::shutdown_signal())
         .await;
     Ok(())
 }
