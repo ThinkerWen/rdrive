@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import type { ComponentProps, ReactNode } from 'react'
 import {
   Dialog,
   DialogContent,
@@ -16,6 +16,7 @@ interface ModalProps {
   children: ReactNode
   footer?: ReactNode
   contentClassName?: string
+  onOpenAutoFocus?: ComponentProps<typeof DialogContent>['onOpenAutoFocus']
   onClose: () => void
 }
 
@@ -26,11 +27,15 @@ export function Modal({
   children,
   footer,
   contentClassName,
+  onOpenAutoFocus,
   onClose,
 }: ModalProps) {
   return (
     <Dialog open={open} onOpenChange={(nextOpen) => !nextOpen && onClose()}>
-      <DialogContent className={cn('gap-5 sm:max-w-md', contentClassName)}>
+      <DialogContent
+        className={cn('gap-5 sm:max-w-md', contentClassName)}
+        onOpenAutoFocus={onOpenAutoFocus}
+      >
         <DialogHeader className="gap-1.5">
           <DialogTitle className="text-base font-semibold">{title}</DialogTitle>
           {description && <DialogDescription>{description}</DialogDescription>}

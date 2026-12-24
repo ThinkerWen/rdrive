@@ -6,6 +6,7 @@ import {
   Folders,
   GearSix,
   HardDrives,
+  ImageSquare,
   Images,
   LockKey,
   Moon,
@@ -43,12 +44,18 @@ import { Spinner } from '@/components/ui/spinner'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
-import type { StorageBackend, StorageSettingsView, User } from '@/types'
+import type {
+  ImagebedSettingsView,
+  StorageBackend,
+  StorageSettingsView,
+  User,
+} from '@/types'
 import { formatBytes } from '@/utils'
 import { AuthScreen } from '@/views/AuthScreen'
 import { DevicesView } from '@/views/DevicesView'
 import { FilesView } from '@/views/FilesView'
 import { GalleryView } from '@/views/GalleryView'
+import { ImagebedView } from '@/views/ImagebedView'
 import { PublicShare } from '@/views/PublicShare'
 import { SettingsView } from '@/views/SettingsView'
 import { SharesView } from '@/views/SharesView'
@@ -62,6 +69,7 @@ type ViewKey =
   | 'videos'
   | 'music'
   | 'snippets'
+  | 'imagebed'
   | 'vault'
   | 'shares'
   | 'trash'
@@ -82,6 +90,7 @@ const NAV_ITEMS: NavItem[] = [
   { key: 'videos', label: '视频', icon: FilmStrip, group: '空间', nested: true },
   { key: 'music', label: '音乐', icon: MusicNotes, group: '空间', nested: true },
   { key: 'snippets', label: '文档', icon: Notebook, group: '空间', nested: true },
+  { key: 'imagebed', label: '图床', icon: ImageSquare, group: '空间', nested: true },
   { key: 'vault', label: '私密空间', icon: LockKey, group: '空间', nested: true },
   { key: 'shares', label: '分享', icon: ShareNetwork, group: '管理与同步' },
   { key: 'trash', label: '回收站', icon: Trash, group: '管理与同步' },
@@ -95,6 +104,7 @@ const VIEW_TITLES: Record<ViewKey, string> = {
   videos: '视频',
   music: '音乐',
   snippets: '文档',
+  imagebed: '图床',
   vault: '私密空间',
   shares: '分享',
   trash: '回收站',
@@ -125,6 +135,7 @@ function WorkbenchApp() {
   const [active, setActive] = useState<ViewKey>('files')
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [storageBackend, setStorageBackend] = useState<StorageBackend>('local')
+  const [imagebedEnabled, setImagebedEnabled] = useState(false)
   const [theme, setTheme] = useState<'light' | 'dark'>(
     document.documentElement.classList.contains('dark') ? 'dark' : 'light',
   )
@@ -147,7 +158,14 @@ function WorkbenchApp() {
     api.get<StorageSettingsView>('/admin/settings/storage')
       .then((result) => setStorageBackend(result.backend))
       .catch((cause) => console.error(cause))
+    api.get<ImagebedSettingsView>('/admin/settings/imagebed')
+      .then((result) => setImagebedEnabled(result.enabled))
+      .catch((cause) => console.error(cause))
   }, [user])
+
+  useEffect(() => {
+    if (!imagebedEnabled && active === 'imagebed') setActive('files')
+  }, [active, imagebedEnabled])
 
   function toggleTheme() {
     const next = theme === 'light' ? 'dark' : 'light'
@@ -216,7 +234,10 @@ function WorkbenchApp() {
                   {group}
                 </div>
                 <div className="flex flex-col gap-0.5">
-                  {NAV_ITEMS.filter((item) => item.group === group).map((item) => {
+                  {NAV_ITEMS.filter(
+                    (item) =>
+                      item.group === group && (item.key !== 'imagebed' || imagebedEnabled),
+                  ).map((item) => {
                     const ItemIcon = item.icon
                     const selected = active === item.key
                     return (
@@ -340,6 +361,7 @@ function WorkbenchApp() {
             {active === 'videos' && <GalleryView notify={notify} kind="video" />}
             {active === 'music' && <GalleryView notify={notify} kind="music" />}
             {active === 'snippets' && <SnippetsView notify={notify} />}
+            {active === 'imagebed' && imagebedEnabled && <ImagebedView notify={notify} />}
             {active === 'vault' && <VaultView notify={notify} />}
             {active === 'shares' && <SharesView notify={notify} />}
             {active === 'trash' && <TrashView notify={notify} />}
@@ -348,6 +370,7 @@ function WorkbenchApp() {
               <SettingsView
                 notify={notify}
                 onStorageChanged={(next) => setStorageBackend(next.backend)}
+                onImagebedChanged={setImagebedEnabled}
               />
             )}
           </main>

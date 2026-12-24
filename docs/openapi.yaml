@@ -24,6 +24,7 @@ tags:
   - name: documents
   - name: sync
   - name: vault
+  - name: imagebed
 
 paths:
   /health:
@@ -1360,6 +1361,241 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
 
+  /admin/settings/imagebed:
+    get:
+      tags: [imagebed]
+      summary: 获取图床接入状态（仅登录所有者）
+      description: 返回功能开关、公开基地址、上传上限、作用域和 Token 指纹；不返回 Token 明文。
+      responses:
+        "200":
+          description: 图床接入状态
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ImagebedSettingsView" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    put:
+      tags: [imagebed]
+      summary: 开启或关闭图床功能（仅登录所有者）
+      description: 功能默认关闭。关闭后隐藏侧边栏标签，并立即拒绝图床上传、PicGo 入口和公开短链访问。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ImagebedSettingsUpdate" }
+      responses:
+        "200":
+          description: 更新后的图床接入状态
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ImagebedSettingsView" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /admin/settings/imagebed/authorization:
+    post:
+      tags: [imagebed]
+      summary: 生成或重置图床 Token（仅登录所有者）
+      description: 需要图床功能已开启并再次验证当前账号密码。旧 Token 立即失效，新 Token 明文只在本响应中返回一次。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ResetImagebedAuthorization" }
+      responses:
+        "200":
+          description: 新生成的图床 Token
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IssuedImagebedAuthorization" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /imagebed/upload:
+    post:
+      tags: [imagebed]
+      summary: 上传一张图片并生成公开短链
+      description: |
+        接受 `Authorization: Bearer` 的登录访问令牌或 `imagebed:upload` 图床 Token，
+        不接受 Cookie 和同步设备凭据。相同 `Idempotency-Key` 和相同内容的重试返回原结果；
+        相同 key 用于不同内容返回 409。
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: false
+          schema: { type: string, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: PNG、JPEG、GIF、WebP 或 AVIF；SVG 默认禁止
+                expires_at:
+                  type: string
+                  format: date-time
+                  description: 可选，必须晚于当前时间
+      responses:
+        "201":
+          description: 上传成功
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ImagebedUploadResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /imagebed/images:
+    get:
+      tags: [imagebed]
+      summary: 列出图床公开图片（仅登录会话）
+      description: 图床功能关闭时返回 403；只返回未撤销且未过期的公开图片。
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: 图床图片列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/ImagebedImage" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [imagebed]
+      summary: 浏览器会话上传图床图片
+      description: 使用登录会话 Cookie 或 Bearer 登录令牌上传单张图片；外部工具使用 `/imagebed/upload`。
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        "201":
+          description: 上传成功
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ImagebedUploadResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /imagebed/images/{id}:
+    delete:
+      tags: [imagebed]
+      summary: 删除图床图片（仅登录会话）
+      description: 将图片对应文件移入回收站并立即撤销公开短链。
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "204":
+          description: 已移入回收站
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /picgo/upload:
+    post:
+      tags: [imagebed]
+      summary: PicGo HTTP 兼容上传入口
+      description: |
+        接受重复的 `files`（或 `file`）Multipart 文件字段，返回 PicGo 的
+        `{ success, result, items }` 响应。只接受 Bearer 图床 Token 或登录令牌；
+        不支持本机路径 JSON、剪贴板语义和浏览器 Origin。
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                files:
+                  type: array
+                  items: { type: string, format: binary }
+      responses:
+        "200":
+          description: PicGo 兼容结果
+          content:
+            application/json:
+              schema: { type: object }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /picgo/heartbeat:
+    post:
+      tags: [imagebed]
+      summary: PicGo 兼容心跳
+      security: []
+      responses:
+        "200":
+          description: 服务存活
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { const: true }
+                  result: { const: alive }
+
+  /i/{filename}:
+    servers:
+      - url: /
+        description: 公开图片路径不位于 /api/v1 下
+    get:
+      tags: [imagebed]
+      summary: 读取公开图片短链
+      description: |
+        `filename` 必须为 `{slug}.{ext}`。响应使用 inline、ETag 和长期 immutable 缓存；
+        删除文件、移入回收站、到期或图床功能关闭后源站立即失效，已缓存副本无法远程收回。
+      security: []
+      parameters:
+        - in: path
+          name: filename
+          required: true
+          schema: { type: string, pattern: "^[A-Za-z0-9]+\\.[A-Za-z0-9]+$" }
+      responses:
+        "200":
+          description: 图片内容
+          headers:
+            Cache-Control:
+              schema: { type: string }
+              example: public, max-age=31536000, immutable
+            ETag:
+              schema: { type: string }
+          content:
+            image/*: {}
+        "304":
+          description: ETag 未变化
+        "404": { $ref: "#/components/responses/NotFound" }
+        "410": { $ref: "#/components/responses/Gone" }
+
 components:
   securitySchemes:
     cookieAuth:
@@ -1409,6 +1645,16 @@ components:
           schema: { $ref: "#/components/schemas/ErrorEnvelope" }
     Forbidden:
       description: 权限不足
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    NotFound:
+      description: 资源不存在
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    Gone:
+      description: 资源已过期或已撤销
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorEnvelope" }
@@ -1737,6 +1983,107 @@ components:
             - $ref: "#/components/schemas/S3StorageSettingsUpdate"
             - type: "null"
           description: backend=local 时可省略或传 null，服务端保留已有 S3 配置以便读取旧对象
+    ImagebedAuthorizationView:
+      type: object
+      required:
+        - configured
+        - display_prefix
+        - display_suffix
+        - scopes
+        - created_at
+        - last_used_at
+        - expires_at
+      properties:
+        configured: { type: boolean }
+        display_prefix: { type: string }
+        display_suffix: { type: string }
+        scopes:
+          type: array
+          items: { type: string }
+        created_at: { type: [string, "null"], format: date-time }
+        last_used_at: { type: [string, "null"], format: date-time }
+        expires_at: { type: [string, "null"], format: date-time }
+    ImagebedSettingsView:
+      type: object
+      required: [enabled, public_base_url, max_upload_bytes, upload_scope, authorization]
+      properties:
+        enabled: { type: boolean }
+        public_base_url: { type: [string, "null"] }
+        max_upload_bytes: { type: integer, minimum: 1 }
+        upload_scope: { type: string, const: "imagebed:upload" }
+        authorization: { $ref: "#/components/schemas/ImagebedAuthorizationView" }
+    ImagebedSettingsUpdate:
+      type: object
+      required: [enabled]
+      properties:
+        enabled: { type: boolean }
+    ImagebedImage:
+      type: object
+      required:
+        - id
+        - node_id
+        - name
+        - content_type
+        - size_bytes
+        - slug
+        - extension
+        - url
+        - markdown
+        - created_at
+        - expires_at
+      properties:
+        id: { type: string }
+        node_id: { type: string }
+        name: { type: string }
+        content_type: { type: string }
+        size_bytes: { type: integer, minimum: 0 }
+        slug: { type: string }
+        extension: { type: string }
+        url: { type: string, format: uri }
+        markdown: { type: string }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: [string, "null"], format: date-time }
+    ResetImagebedAuthorization:
+      type: object
+      required: [password]
+      properties:
+        password: { type: string, format: password }
+    IssuedImagebedAuthorization:
+      type: object
+      required: [token, authorization]
+      properties:
+        token:
+          type: string
+          description: 仅在本次响应中返回一次，数据库只保存摘要
+        authorization: { $ref: "#/components/schemas/ImagebedAuthorizationView" }
+    ImagebedUploadResponse:
+      type: object
+      required:
+        - id
+        - name
+        - content_type
+        - size_bytes
+        - width
+        - height
+        - slug
+        - extension
+        - url
+        - markdown
+        - expires_at
+        - deduplicated
+      properties:
+        id: { type: string }
+        name: { type: string }
+        content_type: { type: string }
+        size_bytes: { type: integer }
+        width: { type: [integer, "null"] }
+        height: { type: [integer, "null"] }
+        slug: { type: string, example: FSVo48a2Qx }
+        extension: { type: string, enum: [png, jpg, gif, webp, avif] }
+        url: { type: string, format: uri }
+        markdown: { type: string }
+        expires_at: { type: [string, "null"], format: date-time }
+        deduplicated: { type: boolean }
     Document:
       type: object
       required: [node, language, content, etag]

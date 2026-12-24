@@ -1,4 +1,7 @@
-use std::sync::{Arc, RwLock};
+use std::{
+    io::SeekFrom,
+    sync::{Arc, RwLock},
+};
 
 use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
@@ -13,19 +16,26 @@ use rdrive_domain::{
     clean_name, is_text_mime,
 };
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::models::{
-    AppConfig, AuthResult, CleanupReport, CollectionInput, CompletedDerivative,
-    CompletedMediaProcessing, CreateLink, DeviceSession, DocumentInput, InitializeOwner,
-    LoginRequest, MediaProcessInput, MotionSourceInput, NewBlob, NewUpload, OpenedFile,
-    PairDeviceInput, PublicLinkView, S3StorageSettings, S3StorageSettingsUpdate, StorageBackend,
-    StorageSettings, StorageSettingsSource, StorageSettingsUpdate, StorageSettingsView,
-    SyncApplyResult, SyncBootstrap, SyncDelta, SyncMutation, SyncProfileInput, UnlockGrant,
-    UploadCheck, UploadFinalizeResult, VaultGrant, VaultStatus,
+    ApiTokenRecord, AppConfig, AuthResult, CleanupReport, CollectionInput, CompletedDerivative,
+    CompletedMediaProcessing, CreateLink, DeviceSession, DocumentInput, ImagebedAuthorizationView,
+    ImagebedImageView, ImagebedSettingsUpdate, ImagebedSettingsView, ImagebedUploadInput,
+    ImagebedUploadView, InitializeOwner, IssuedImagebedAuthorization, LoginRequest,
+    MediaProcessInput, MotionSourceInput, NewBlob, NewImagePublication, NewUpload, OpenedFile,
+    OpenedPublicImage, PairDeviceInput, PublicLinkView, ResetImagebedAuthorization,
+    S3StorageSettings, S3StorageSettingsUpdate, StorageBackend, StorageSettings,
+    StorageSettingsSource, StorageSettingsUpdate, StorageSettingsView, SyncApplyResult,
+    SyncBootstrap, SyncDelta, SyncMutation, SyncProfileInput, UnlockGrant, UploadCheck,
+    UploadFinalizeResult, VaultGrant, VaultStatus,
 };
 use crate::ports::{BlobStore, Clock, DriveStore, MediaProcessor, PasswordHasher};
+
+const IMAGEBED_PURPOSE: &str = "imagebed";
+const IMAGEBED_UPLOAD_SCOPE: &str = "imagebed:upload";
 
 pub struct DriveService {
     store: Arc<dyn DriveStore>,
@@ -75,6 +85,10 @@ impl DriveService {
 
     pub fn config(&self) -> &AppConfig {
         &self.config
+    }
+
+    pub async fn imagebed_enabled(&self) -> Result<bool, AppError> {
+        self.store.imagebed_enabled().await
     }
 
     pub async fn storage_settings(&self) -> Result<StorageSettingsView, AppError> {
@@ -233,6 +247,124 @@ impl DriveService {
             self.store.revoke_vault_grants(&user.id, now).await?;
         }
         self.store.delete_session(&hash).await
+    }
+
+    pub async fn authenticate_imagebed_token(&self, token: &str) -> Result<String, AppError> {
+        if !self.store.imagebed_enabled().await? {
+            return Err(AppError::Forbidden("图床功能未开启".to_string()));
+        }
+        if let Ok(user) = self.authenticate_session(token).await {
+            return Ok(user.id);
+        }
+        let Some(rest) = token.strip_prefix("rdi_img_") else {
+            return Err(AppError::Unauthorized);
+        };
+        let Some((key_id, secret)) = rest.split_once('_') else {
+            return Err(AppError::Unauthorized);
+        };
+        if key_id.is_empty() || secret.is_empty() {
+            return Err(AppError::Unauthorized);
+        }
+        let now = self.clock.now();
+        let Some(record) = self.store.api_token_by_key_id(key_id).await? else {
+            return Err(AppError::Unauthorized);
+        };
+        if record.purpose != IMAGEBED_PURPOSE
+            || record.revoked_at.is_some()
+            || record
+                .expires_at
+                .is_some_and(|expires_at| expires_at <= now)
+            || record.token_hash != token_hash(token)
+            || !record
+                .scopes
+                .split(',')
+                .any(|scope| scope.trim() == IMAGEBED_UPLOAD_SCOPE)
+        {
+            return Err(AppError::Unauthorized);
+        }
+        self.store.touch_api_token(&record.id, now).await?;
+        Ok(record.owner_id)
+    }
+
+    pub async fn imagebed_settings(
+        &self,
+        owner_id: &str,
+    ) -> Result<ImagebedSettingsView, AppError> {
+        let enabled = self.store.imagebed_enabled().await?;
+        let token = self
+            .store
+            .active_api_token(owner_id, IMAGEBED_PURPOSE, self.clock.now())
+            .await?;
+        Ok(ImagebedSettingsView {
+            enabled,
+            public_base_url: self.config.public_base_url.clone(),
+            max_upload_bytes: self.config.max_imagebed_bytes,
+            upload_scope: IMAGEBED_UPLOAD_SCOPE,
+            authorization: token
+                .as_ref()
+                .map(imagebed_authorization_view)
+                .unwrap_or_else(empty_imagebed_authorization_view),
+        })
+    }
+
+    pub async fn update_imagebed_settings(
+        &self,
+        owner_id: &str,
+        input: ImagebedSettingsUpdate,
+    ) -> Result<ImagebedSettingsView, AppError> {
+        self.store
+            .save_imagebed_enabled(input.enabled, self.clock.now())
+            .await?;
+        self.imagebed_settings(owner_id).await
+    }
+
+    pub async fn reset_imagebed_authorization(
+        &self,
+        owner_id: &str,
+        input: ResetImagebedAuthorization,
+    ) -> Result<IssuedImagebedAuthorization, AppError> {
+        if !self.store.imagebed_enabled().await? {
+            return Err(AppError::Forbidden("图床功能未开启".to_string()));
+        }
+        let user = self
+            .store
+            .user_by_id(owner_id)
+            .await?
+            .ok_or(AppError::Unauthorized)?;
+        if !self
+            .hasher
+            .verify(&input.password, &user.password_hash)
+            .await?
+        {
+            return Err(AppError::Forbidden("当前密码不正确".to_string()));
+        }
+        let now = self.clock.now();
+        let key_id = random_alphanumeric(16);
+        let secret = random_alphanumeric(48);
+        let token = format!("rdi_img_{key_id}_{secret}");
+        let record = ApiTokenRecord {
+            id: new_id(),
+            owner_id: owner_id.to_string(),
+            name: "PicGo 图床".to_string(),
+            purpose: IMAGEBED_PURPOSE.to_string(),
+            key_id,
+            token_hash: token_hash(&token),
+            display_prefix: format!("rdi_img_{}", &token[8..24]),
+            display_suffix: token[token.len().saturating_sub(4)..].to_string(),
+            scopes: IMAGEBED_UPLOAD_SCOPE.to_string(),
+            created_at: now,
+            last_used_at: None,
+            expires_at: None,
+            revoked_at: None,
+        };
+        self.store
+            .revoke_api_tokens(owner_id, IMAGEBED_PURPOSE, now)
+            .await?;
+        self.store.insert_api_token(&record).await?;
+        Ok(IssuedImagebedAuthorization {
+            token,
+            authorization: imagebed_authorization_view(&record),
+        })
     }
 
     pub async fn vault_status(
@@ -671,6 +803,226 @@ impl DriveService {
         }
     }
 
+    pub async fn upload_imagebed(
+        &self,
+        owner_id: &str,
+        input: ImagebedUploadInput,
+        idempotency_key: Option<&str>,
+    ) -> Result<ImagebedUploadView, AppError> {
+        if !self.store.imagebed_enabled().await? {
+            return Err(AppError::Forbidden("图床功能未开启".to_string()));
+        }
+        if input.size_bytes <= 0 {
+            return Err(AppError::BadRequest("图片文件不能为空".to_string()));
+        }
+        if input.size_bytes > self.config.max_imagebed_bytes {
+            return Err(AppError::PayloadTooLarge(format!(
+                "图片超过 {} MiB 的图床上传限制",
+                self.config.max_imagebed_bytes / (1024 * 1024)
+            )));
+        }
+        let now = self.clock.now();
+        if input.expires_at.is_some_and(|expires_at| expires_at <= now) {
+            return Err(AppError::BadRequest(
+                "图片过期时间必须晚于当前时间".to_string(),
+            ));
+        }
+        let extension = input.extension.trim().to_ascii_lowercase();
+        if !matches!(
+            extension.as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif"
+        ) {
+            return Err(AppError::BadRequest("不支持的图床图片格式".to_string()));
+        }
+        if let (Some(key), Some(checksum)) = (
+            idempotency_key.filter(|value| !value.trim().is_empty()),
+            input.checksum_sha256.as_deref(),
+        ) && let Some(previous) = self.store.imagebed_request(owner_id, key, now).await?
+        {
+            if previous.checksum_sha256 != checksum {
+                return Err(AppError::Conflict(
+                    "相同的 Idempotency-Key 不能用于不同图片".to_string(),
+                ));
+            }
+            return serde_json::from_str(&previous.response_json)
+                .map_err(|error| AppError::Internal(format!("解析幂等上传结果失败: {error}")));
+        }
+        let source_size = tokio::fs::metadata(&input.source_path)
+            .await
+            .map_err(|error| AppError::Internal(format!("读取图片暂存文件失败: {error}")))?
+            .len();
+        if source_size != input.size_bytes as u64 {
+            return Err(AppError::BadRequest("图片暂存大小不一致".to_string()));
+        }
+        let folder = self.ensure_imagebed_folder(owner_id, now).await?;
+        let session = self
+            .initialize_upload(
+                owner_id,
+                NodeSpace::Default,
+                NewUpload {
+                    parent_id: Some(folder.id),
+                    name: input.name,
+                    size_bytes: input.size_bytes,
+                    mime_type: input.mime_type,
+                    chunk_size: None,
+                },
+            )
+            .await?;
+        let upload_result = async {
+            for part_no in 1..=session.part_count {
+                let offset = (part_no - 1) * session.chunk_size;
+                let part_len = (input.size_bytes - offset).min(session.chunk_size);
+                let mut file =
+                    tokio::fs::File::open(&input.source_path)
+                        .await
+                        .map_err(|error| {
+                            AppError::Internal(format!("打开图片暂存文件失败: {error}"))
+                        })?;
+                file.seek(SeekFrom::Start(offset as u64))
+                    .await
+                    .map_err(|error| {
+                        AppError::Internal(format!("定位图片暂存文件失败: {error}"))
+                    })?;
+                let stream: crate::ports::ChunkStream =
+                    Box::pin(ReaderStream::new(file.take(part_len as u64)));
+                self.stage_part(owner_id, NodeSpace::Default, &session.id, part_no, stream)
+                    .await?;
+            }
+            self.complete_upload(
+                owner_id,
+                NodeSpace::Default,
+                &session.id,
+                UploadConflictPolicy::KeepBoth,
+            )
+            .await
+        }
+        .await;
+        let completed = match upload_result {
+            Ok(completed) => completed,
+            Err(error) => {
+                let _ = self
+                    .cancel_upload(owner_id, NodeSpace::Default, &session.id)
+                    .await;
+                return Err(error);
+            }
+        };
+        let version_id = completed
+            .node
+            .current_version_id
+            .clone()
+            .ok_or_else(|| AppError::Internal("图片文件缺少版本记录".to_string()))?;
+        let checksum_sha256 = self
+            .store
+            .get_file_info(owner_id, &completed.node.id, false)
+            .await?
+            .ok_or_else(|| AppError::Internal("图片文件内容不可用".to_string()))?
+            .blob
+            .checksum_sha256;
+        for _ in 0..12 {
+            let slug = random_alphanumeric(10);
+            let publication = NewImagePublication {
+                id: new_id(),
+                owner_id: owner_id.to_string(),
+                node_id: completed.node.id.clone(),
+                node_version_id: version_id.clone(),
+                slug: slug.clone(),
+                extension: extension.clone(),
+                representation: "original".to_string(),
+                mime_type: completed.node.mime_type.clone(),
+                size_bytes: completed.node.size_bytes,
+                checksum_sha256: checksum_sha256.clone(),
+                expires_at: input.expires_at,
+                created_at: now,
+            };
+            if self.store.insert_image_publication(&publication).await? {
+                let view = ImagebedUploadView {
+                    id: publication.id,
+                    name: completed.node.name,
+                    content_type: completed.node.mime_type,
+                    size_bytes: completed.node.size_bytes,
+                    width: None,
+                    height: None,
+                    slug,
+                    extension,
+                    expires_at: input.expires_at,
+                    deduplicated: completed.blob_reused,
+                };
+                if let (Some(key), Some(checksum)) = (
+                    idempotency_key.filter(|value| !value.trim().is_empty()),
+                    input.checksum_sha256.as_deref(),
+                ) {
+                    let response_json = serde_json::to_string(&view).map_err(|error| {
+                        AppError::Internal(format!("序列化上传结果失败: {error}"))
+                    })?;
+                    self.store
+                        .save_imagebed_request(
+                            owner_id,
+                            key,
+                            checksum,
+                            &response_json,
+                            now + Duration::hours(24),
+                            now,
+                        )
+                        .await?;
+                }
+                return Ok(view);
+            }
+        }
+        let _ = self
+            .trash_nodes(
+                owner_id,
+                NodeSpace::Default,
+                std::slice::from_ref(&completed.node.id),
+            )
+            .await;
+        let _ = self
+            .purge_nodes(
+                owner_id,
+                NodeSpace::Default,
+                std::slice::from_ref(&completed.node.id),
+            )
+            .await;
+        Err(AppError::Internal("无法生成唯一图片短链".to_string()))
+    }
+
+    async fn ensure_imagebed_folder(
+        &self,
+        owner_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Node, AppError> {
+        if let Some(folder) = self.find_root_folder(owner_id, "图床").await? {
+            return Ok(folder);
+        }
+        match self
+            .store
+            .create_folder(owner_id, NodeSpace::Default, &new_id(), None, "图床", now)
+            .await
+        {
+            Ok(folder) => Ok(folder),
+            Err(AppError::Conflict(_)) => self
+                .find_root_folder(owner_id, "图床")
+                .await?
+                .ok_or_else(|| AppError::Conflict("无法创建图床目录".to_string())),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn find_root_folder(&self, owner_id: &str, name: &str) -> Result<Option<Node>, AppError> {
+        Ok(self
+            .store
+            .list_nodes(
+                owner_id,
+                NodeSpace::Default,
+                None,
+                Some(NodeKind::Folder),
+                Some(name),
+                false,
+            )
+            .await?
+            .into_iter()
+            .find(|node| node.parent_id.is_none() && node.name == name))
+    }
+
     pub async fn cancel_upload(
         &self,
         owner_id: &str,
@@ -775,6 +1127,94 @@ impl DriveService {
             total_size: size,
             reader,
         })
+    }
+
+    pub async fn open_public_image(
+        &self,
+        slug: &str,
+        extension: &str,
+        range: Option<(u64, Option<u64>)>,
+    ) -> Result<OpenedPublicImage, AppError> {
+        if !self.store.imagebed_enabled().await? {
+            return Err(AppError::NotFound("图片不存在".to_string()));
+        }
+        let now = self.clock.now();
+        let publication = self
+            .store
+            .image_publication_by_slug(slug, extension, now)
+            .await?
+            .ok_or_else(|| AppError::NotFound("图片不存在".to_string()))?;
+        if publication.status != "active"
+            || publication
+                .expires_at
+                .is_some_and(|expires_at| expires_at <= now)
+        {
+            return Err(AppError::Gone("图片已失效".to_string()));
+        }
+        let size = u64::try_from(publication.size_bytes)
+            .map_err(|_| AppError::Internal("图片大小无效".to_string()))?;
+        let (start, end) = resolve_range(range, size)?;
+        let len = end.saturating_sub(start);
+        let locator = BlobLocator::new(publication.storage_id, publication.storage_key);
+        let reader = self.blobs.open(&locator, start, len).await?;
+        Ok(OpenedPublicImage {
+            content_type: publication.mime_type,
+            name: format!("{}.{}", publication.slug, publication.extension),
+            range_start: start,
+            range_len: len,
+            total_size: size,
+            etag: publication.checksum_sha256,
+            reader,
+        })
+    }
+
+    pub async fn list_imagebed_images(
+        &self,
+        owner_id: &str,
+    ) -> Result<Vec<ImagebedImageView>, AppError> {
+        if !self.store.imagebed_enabled().await? {
+            return Err(AppError::Forbidden("图床功能未开启".to_string()));
+        }
+        let now = self.clock.now();
+        Ok(self
+            .store
+            .list_image_publications(owner_id, now)
+            .await?
+            .into_iter()
+            .map(|publication| ImagebedImageView {
+                id: publication.id,
+                node_id: publication.node_id,
+                name: publication.node_name,
+                content_type: publication.mime_type,
+                size_bytes: publication.size_bytes,
+                slug: publication.slug,
+                extension: publication.extension,
+                created_at: publication.created_at,
+                expires_at: publication.expires_at,
+            })
+            .collect())
+    }
+
+    pub async fn delete_imagebed_image(
+        &self,
+        owner_id: &str,
+        publication_id: &str,
+    ) -> Result<(), AppError> {
+        if !self.store.imagebed_enabled().await? {
+            return Err(AppError::Forbidden("图床功能未开启".to_string()));
+        }
+        let publication = self
+            .store
+            .image_publication_by_id(owner_id, publication_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("图片不存在".to_string()))?;
+        self.trash_nodes(
+            owner_id,
+            NodeSpace::Default,
+            std::slice::from_ref(&publication.node_id),
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn create_link(
@@ -1908,6 +2348,44 @@ fn random_token(bytes: usize) -> String {
     let mut buffer = vec![0_u8; bytes];
     OsRng.fill_bytes(&mut buffer);
     hex::encode(buffer)
+}
+
+fn random_alphanumeric(length: usize) -> String {
+    Alphanumeric
+        .sample_iter(&mut OsRng)
+        .take(length)
+        .map(char::from)
+        .collect()
+}
+
+fn imagebed_authorization_view(record: &ApiTokenRecord) -> ImagebedAuthorizationView {
+    ImagebedAuthorizationView {
+        configured: true,
+        display_prefix: record.display_prefix.clone(),
+        display_suffix: record.display_suffix.clone(),
+        scopes: record
+            .scopes
+            .split(',')
+            .map(str::trim)
+            .filter(|scope| !scope.is_empty())
+            .map(ToOwned::to_owned)
+            .collect(),
+        created_at: Some(record.created_at),
+        last_used_at: record.last_used_at,
+        expires_at: record.expires_at,
+    }
+}
+
+fn empty_imagebed_authorization_view() -> ImagebedAuthorizationView {
+    ImagebedAuthorizationView {
+        configured: false,
+        display_prefix: String::new(),
+        display_suffix: String::new(),
+        scopes: vec![IMAGEBED_UPLOAD_SCOPE.to_string()],
+        created_at: None,
+        last_used_at: None,
+        expires_at: None,
+    }
 }
 
 fn random_code(length: usize) -> String {

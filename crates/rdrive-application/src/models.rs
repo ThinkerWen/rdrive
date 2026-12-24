@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub struct AppConfig {
     pub default_chunk_size: i64,
     pub max_part_size: i64,
+    pub max_imagebed_bytes: i64,
     pub default_quota_bytes: i64,
     pub session_ttl_hours: i64,
     pub upload_ttl_hours: i64,
@@ -18,6 +19,7 @@ pub struct AppConfig {
     pub vault_grant_ttl_minutes: i64,
     pub max_document_bytes: i64,
     pub sync_tombstone_retention: i64,
+    pub public_base_url: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -25,6 +27,7 @@ impl Default for AppConfig {
         Self {
             default_chunk_size: 4 * 1024 * 1024,
             max_part_size: 32 * 1024 * 1024,
+            max_imagebed_bytes: 50 * 1024 * 1024,
             default_quota_bytes: 20 * 1024 * 1024 * 1024,
             session_ttl_hours: 24 * 30,
             upload_ttl_hours: 24,
@@ -33,8 +36,150 @@ impl Default for AppConfig {
             vault_grant_ttl_minutes: 30,
             max_document_bytes: 2 * 1024 * 1024,
             sync_tombstone_retention: 100_000,
+            public_base_url: None,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ApiTokenRecord {
+    pub id: String,
+    pub owner_id: String,
+    pub name: String,
+    pub purpose: String,
+    pub key_id: String,
+    pub token_hash: String,
+    pub display_prefix: String,
+    pub display_suffix: String,
+    pub scopes: String,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImagebedAuthorizationView {
+    pub configured: bool,
+    pub display_prefix: String,
+    pub display_suffix: String,
+    pub scopes: Vec<String>,
+    pub created_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImagebedSettingsView {
+    pub enabled: bool,
+    pub public_base_url: Option<String>,
+    pub max_upload_bytes: i64,
+    pub upload_scope: &'static str,
+    pub authorization: ImagebedAuthorizationView,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ImagebedSettingsUpdate {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResetImagebedAuthorization {
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IssuedImagebedAuthorization {
+    pub token: String,
+    pub authorization: ImagebedAuthorizationView,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewImagePublication {
+    pub id: String,
+    pub owner_id: String,
+    pub node_id: String,
+    pub node_version_id: String,
+    pub slug: String,
+    pub extension: String,
+    pub representation: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub checksum_sha256: String,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImagebedUploadInput {
+    pub name: String,
+    pub mime_type: String,
+    pub extension: String,
+    pub size_bytes: i64,
+    pub checksum_sha256: Option<String>,
+    pub source_path: PathBuf,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImagebedUploadView {
+    pub id: String,
+    pub name: String,
+    pub content_type: String,
+    pub size_bytes: i64,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub slug: String,
+    pub extension: String,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub deduplicated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImagebedImageView {
+    pub id: String,
+    pub node_id: String,
+    pub name: String,
+    pub content_type: String,
+    pub size_bytes: i64,
+    pub slug: String,
+    pub extension: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredImagebedRequest {
+    pub checksum_sha256: String,
+    pub response_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredImagePublication {
+    pub id: String,
+    pub owner_id: String,
+    pub node_id: String,
+    pub node_name: String,
+    pub slug: String,
+    pub extension: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub checksum_sha256: String,
+    pub storage_id: String,
+    pub storage_key: String,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub status: String,
+    pub created_at: DateTime<Utc>,
+}
+
+pub struct OpenedPublicImage {
+    pub content_type: String,
+    pub name: String,
+    pub range_start: u64,
+    pub range_len: u64,
+    pub total_size: u64,
+    pub etag: String,
+    pub reader: crate::ports::ByteReader,
 }
 
 #[derive(Debug, Clone)]

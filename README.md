@@ -122,6 +122,42 @@ RDRIVE_S3_SECRET_KEY=minioadmin
 - 读取通过 `GetObject` + Range 流式返回，由服务端反代给浏览器或 Flutter 客户端。
 - 在本地与 S3 之间切换不会搬移旧对象；对象按 `storage_id` 继续走原适配器读取，新对象写入当前选择的默认后端。暂不提供预签名直传、WebDAV 和自动迁移对象。
 
+## 图床与 PicGo
+
+图床功能默认关闭。“设置 / 图床”可以开启或关闭该功能，开启后侧边栏显示“图床”标签，可在页面中上传、复制短链或 Markdown、移入回收站；关闭后隐藏标签，并立即拒绝图床上传、PicGo 请求与 `/i/` 短链访问。设置页还可以为 PicGo 生成独立的 `imagebed:upload` Token。Token 只在创建或重置后显示一次，数据库只保存摘要和指纹；重置需要再次输入当前账号密码，并立即撤销旧 Token。图床外部上传不接受 Cookie 或同步设备凭据，只接受 `Authorization: Bearer` 的登录令牌或图床 Token。
+
+原生上传入口：
+
+```bash
+curl https://drive.example.com/api/v1/imagebed/upload \
+  -H "Authorization: Bearer rdi_img_..." \
+  -H "Idempotency-Key: 8b8e5a47-..." \
+  -F "file=@screenshot.png"
+```
+
+上传完成后返回随机短码和规范扩展名组成的不可变公开地址，例如：
+
+```text
+https://drive.example.com/i/FSVo48a2.png
+```
+
+`/i/{slug}.{ext}` 使用 `inline` 和一年期 `immutable` 缓存。删除文件或移入回收站会立即撤销源站访问，但已经进入浏览器或 CDN 的缓存不会被远程清除。短码不使用文件名或内容哈希，也不做大小写归一化，以便按原值迁移旧 zdrive 图片链接。
+
+PicGo 用户安装仓库内的上传器插件：
+
+```bash
+picgo add ./integrations/picgo
+picgo use uploader rdrive
+```
+
+然后在插件配置里填写服务地址和设置页生成的图床 Token。插件没有第三方运行时依赖，不保存账号密码。
+
+图床文件同时保存在“我的空间”根目录下的“图床”文件夹，首次上传时自动创建；浏览器中的“图床”标签用于管理公开图片。
+
+能够自定义完整远端地址、Bearer Token 且直接发送文件字节的工具，可以填写 `https://drive.example.com/api/v1/picgo`。该远程兼容入口支持 `files` Multipart 请求，不支持本机路径列表或空请求剪贴板。
+
+反向代理需要把 `/i/` 直接转给 rdrive，并保留 `Content-Type`、`ETag` 与缓存头。公网部署建议设置 `RDRIVE_PUBLIC_BASE_URL`，避免上传响应依赖请求的 `Host` 头临时拼接域名。
+
 ## 配置
 
 支持项目根目录 `.env` 或环境变量：
@@ -143,6 +179,8 @@ RDRIVE_S3_SECRET_KEY=minioadmin
 | `RDRIVE_DEFAULT_QUOTA_BYTES` | 20 GiB | 初始所有者配额 |
 | `RDRIVE_DEFAULT_CHUNK_BYTES` | 4 MiB | 默认分片大小 |
 | `RDRIVE_MAX_PART_BYTES` | 32 MiB | 单分片上限 |
+| `RDRIVE_MAX_IMAGEBED_BYTES` | 50 MiB | 单张图床图片上限 |
+| `RDRIVE_PUBLIC_BASE_URL` | 未设置 | 图床返回的规范公网基地址，例如 `https://drive.example.com` |
 | `RDRIVE_COOKIE_SECURE` | `false` | HTTPS 部署时必须设为 `true` |
 | `RDRIVE_CORS_ORIGIN` | 未设置 | 跨源部署时允许的精确 Origin |
 | `RDRIVE_MAINTENANCE_INTERVAL_SECONDS` | `3600` | worker 维护周期 |
@@ -206,13 +244,14 @@ cargo test --workspace
 cd web && pnpm build
 ```
 
-当前测试使用真实 SQLite 与临时对象目录，覆盖完整服务链路和 HTTP 传输，包括：所有者初始化、同级重名、分片上传与幂等完成、内容重复检测与物理 Blob 复用、逻辑配额、跳过/保留副本/覆盖策略、覆盖版本与文件夹保护、跨空间去重隔离、Range、回收站、密码分享与 grant、ETag、相册成员语义、设备配对/吊销、增量同步、幂等 mutation、流式 HTTP 上传和 `206` 响应，以及音乐分类、EXIF/GPS/拍摄参数抽取、元数据版本化回放与覆盖失效、音乐/位置容器标签映射和私密空间隔离/独立密码流程。`rdrive-infra/tests/s3_storage.rs` 在提供 `RDRIVE_TEST_S3_*` 环境变量时会连接真实 S3 兼容服务，验证上传、Range、合并、派生对象、空对象与幂等删除。
+当前测试使用真实 SQLite 与临时对象目录，覆盖完整服务链路和 HTTP 传输，包括：所有者初始化、同级重名、分片上传与幂等完成、内容重复检测与物理 Blob 复用、逻辑配额、跳过/保留副本/覆盖策略、覆盖版本与文件夹保护、跨空间去重隔离、Range、回收站、密码分享与 grant、ETag、相册成员语义、设备配对/吊销、增量同步、幂等 mutation、流式 HTTP 上传和 `206` 响应，以及音乐分类、EXIF/GPS/拍摄参数抽取、元数据版本化回放与覆盖失效、音乐/位置容器标签映射、私密空间隔离/独立密码流程、图床 Token 重置、上传幂等、`/i` 不可变短链和 PicGo 兼容响应。`rdrive-infra/tests/s3_storage.rs` 在提供 `RDRIVE_TEST_S3_*` 环境变量时会连接真实 S3 兼容服务，验证上传、Range、合并、派生对象、空对象与幂等删除。
 
 ## v0.2 边界
 
 这是可运行、可验证的初版，不宣称已经完成生产级 M6：
 
 - 对象存储已支持本地与 S3 兼容服务，数据库当前仍为单个 SQLite 实例；S3 暂未提供预签名直传、WebDAV 和本地对象自动迁移，PostgreSQL 适配器尚未提供。
+- 图床初版支持 PNG、JPEG、GIF、WebP 与 AVIF，默认拒绝 SVG 和 HEIC；它直接发布上传的原始字节，尚未自动移除 EXIF/GPS 等元数据，也没有 WebP/AVIF 动态转换。公开上传前应自行确认图片元数据。
 - 实况照片首版支持 Apple 同目录同基名配对与 Android 常见 XMP 内嵌格式；Apple content identifier 精确配对、更多厂商私有 Motion Photo 变体、Live Photo 编辑版本合并尚未实现，无法识别的图片会安全降级为普通照片。HEIC 与动态片段转换依赖本机外部工具，缺少工具时只标记状态而不会修改原始文件。
 - 元数据已覆盖 EXIF 相机/镜头/曝光/GPS/时间、容器创作者/版权/音乐标签和 ffprobe 音视频技术参数；厂商私有 MakerNote 的逐项标准化、反向地理编码、人脸/物体识别不在当前范围，未知容器标签保留在 `extra`。详情页展开地理位置时会由浏览器直接加载 OpenStreetMap 瓦片，不经过 rdrive 服务端；外部地图需联网访问。
 - 旧数据迁移目前只有只读预检，**不会写入或导入数据**；正式导入需要停止旧服务后按设计文档的迁移阶段执行。

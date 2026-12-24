@@ -1,0 +1,19 @@
+{
+  "name": "picgo-plugin-rdrive",
+  "version": "0.1.0",
+  "description": "Upload images to rdrive from PicGo",
+  "main": "index.js",
+  "private": true,
+  "engines": {
+    "node": ">=16"
+  },
+  "keywords": [
+    "picgo",
+    "picgo-plugin",
+    "rdrive",
+    "imagebed"
+  ],
+  "scripts": {
+    "test": "node --test"
+  }
+}

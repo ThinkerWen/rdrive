@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::Arc};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{
         HeaderMap, HeaderValue, StatusCode,
         header::{
@@ -11,6 +11,7 @@ use axum::{
             CONTENT_RANGE, CONTENT_TYPE, COOKIE, IF_MATCH, RANGE, SET_COOKIE, WWW_AUTHENTICATE,
         },
     },
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
@@ -33,6 +34,8 @@ use tower_http::{
     services::{ServeDir, ServeFile},
     trace::TraceLayer,
 };
+
+mod imagebed;
 
 #[derive(Clone)]
 pub struct HttpOptions {
@@ -65,8 +68,12 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         service: Arc::clone(&service),
         cookie_secure: options.cookie_secure,
     };
-    let body_limit = usize::try_from(service.config().max_part_size)
-        .unwrap_or(32 * 1024 * 1024)
+    let max_body = service
+        .config()
+        .max_part_size
+        .max(service.config().max_imagebed_bytes);
+    let body_limit = usize::try_from(max_body)
+        .unwrap_or(50 * 1024 * 1024)
         .saturating_add(1024 * 1024);
     let api = Router::new()
         .route("/health", get(health))
@@ -158,15 +165,36 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
             "/admin/settings/storage",
             get(get_storage_settings).put(update_storage_settings),
         )
+        .route(
+            "/admin/settings/imagebed",
+            get(imagebed::get_imagebed_settings).put(imagebed::update_imagebed_settings),
+        )
+        .route(
+            "/admin/settings/imagebed/authorization",
+            post(imagebed::reset_imagebed_authorization),
+        )
+        .route("/imagebed/upload", post(imagebed::imagebed_upload))
+        .route(
+            "/imagebed/images",
+            get(imagebed::list_images).post(imagebed::browser_upload),
+        )
+        .route("/imagebed/images/{id}", delete(imagebed::delete_image))
+        .route("/picgo/upload", post(imagebed::picgo_upload))
+        .route("/picgo/heartbeat", post(imagebed::picgo_heartbeat))
         .route("/admin/maintenance/cleanup", post(run_cleanup))
         .layer(DefaultBodyLimit::max(body_limit))
-        .with_state(state);
+        .with_state(state.clone());
 
     let index = options.web_dir.join("index.html");
     let static_files = ServeDir::new(&options.web_dir).not_found_service(ServeFile::new(index));
+    let public_images = Router::new()
+        .route("/i/{filename}", get(imagebed::public_image))
+        .with_state(state);
     let router = Router::new()
         .nest("/api/v1", api)
+        .merge(public_images)
         .fallback_service(static_files)
+        .layer(middleware::from_fn(web_cache_headers))
         .layer(TraceLayer::new_for_http());
 
     let cors = if let Some(origin) = options.cors_origin {
@@ -183,6 +211,23 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         CorsLayer::new().allow_methods(Any).allow_headers(Any)
     };
     router.layer(cors)
+}
+
+async fn web_cache_headers(request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_string();
+    let mut response = next.run(request).await;
+    if path.starts_with("/api/") || path.starts_with("/i/") {
+        return response;
+    }
+    let cache_control = if path.starts_with("/assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache, no-store, must-revalidate"
+    };
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    response
 }
 
 pub struct ApiError(pub AppError);
@@ -261,11 +306,20 @@ async fn capabilities(State(state): State<HttpState>) -> Json<Value> {
             "documents": ["text", "etag"],
             "sync": ["device_pairing", "bootstrap", "delta", "offline_mutations"],
             "workspace": ["files", "gallery", "videos", "music", "snippets"],
-            "vault": ["independent_password", "session_grants", "isolated_space"]
+            "vault": ["independent_password", "session_grants", "isolated_space"],
+            "imagebed": [
+                "feature_toggle",
+                "scoped_api_token",
+                "multipart_upload",
+                "idempotency",
+                "immutable_short_links",
+                "picgo_compatibility"
+            ]
         },
         "limits": {
             "default_chunk_size": config.default_chunk_size,
             "max_part_size": config.max_part_size,
+            "max_imagebed_bytes": config.max_imagebed_bytes,
             "default_quota_bytes": config.default_quota_bytes,
             "max_document_bytes": config.max_document_bytes
         }

@@ -11,8 +11,9 @@ use rdrive_domain::{
 };
 
 use crate::models::{
-    CleanupReport, CompletedMediaProcessing, MediaProcessInput, MediaProcessOutput,
-    MediaProcessingJob, NewBlob, StorageBackend, StorageSettings, StoredDerivative, StoredObject,
+    ApiTokenRecord, CleanupReport, CompletedMediaProcessing, MediaProcessInput, MediaProcessOutput,
+    MediaProcessingJob, NewBlob, NewImagePublication, StorageBackend, StorageSettings,
+    StoredDerivative, StoredImagePublication, StoredImagebedRequest, StoredObject,
     StoredStorageSettings, SyncApplyResult, SyncMutation, UploadCheck, UploadFinalizeResult,
 };
 
@@ -103,7 +104,15 @@ pub trait DriveStore: Send + Sync {
     ) -> Result<StoredStorageSettings, AppError>;
     async fn storage_has_objects(&self, storage_id: &str) -> Result<bool, AppError>;
 
+    async fn imagebed_enabled(&self) -> Result<bool, AppError>;
+    async fn save_imagebed_enabled(
+        &self,
+        enabled: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+
     async fn user_by_username(&self, username: &str) -> Result<Option<User>, AppError>;
+    async fn user_by_id(&self, user_id: &str) -> Result<Option<User>, AppError>;
     async fn insert_session(
         &self,
         session_id: &str,
@@ -118,6 +127,58 @@ pub trait DriveStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<Option<User>, AppError>;
     async fn delete_session(&self, token_hash: &str) -> Result<(), AppError>;
+
+    async fn insert_api_token(&self, token: &ApiTokenRecord) -> Result<(), AppError>;
+    async fn revoke_api_tokens(
+        &self,
+        owner_id: &str,
+        purpose: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn active_api_token(
+        &self,
+        owner_id: &str,
+        purpose: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ApiTokenRecord>, AppError>;
+    async fn api_token_by_key_id(&self, key_id: &str) -> Result<Option<ApiTokenRecord>, AppError>;
+    async fn touch_api_token(&self, token_id: &str, now: DateTime<Utc>) -> Result<(), AppError>;
+
+    async fn insert_image_publication(
+        &self,
+        publication: &NewImagePublication,
+    ) -> Result<bool, AppError>;
+    async fn image_publication_by_slug(
+        &self,
+        slug: &str,
+        extension: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<StoredImagePublication>, AppError>;
+    async fn image_publication_by_id(
+        &self,
+        owner_id: &str,
+        id: &str,
+    ) -> Result<Option<StoredImagePublication>, AppError>;
+    async fn list_image_publications(
+        &self,
+        owner_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<StoredImagePublication>, AppError>;
+    async fn imagebed_request(
+        &self,
+        owner_id: &str,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<StoredImagebedRequest>, AppError>;
+    async fn save_imagebed_request(
+        &self,
+        owner_id: &str,
+        idempotency_key: &str,
+        checksum_sha256: &str,
+        response_json: &str,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AppError>;
 
     async fn vault_password_hash(&self, owner_id: &str) -> Result<Option<String>, AppError>;
     async fn create_vault_password(

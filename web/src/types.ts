@@ -256,3 +256,55 @@ export interface StorageSettingsView {
   updated_at: string | null
   has_s3_objects: boolean
 }
+
+export interface ImagebedAuthorizationView {
+  configured: boolean
+  display_prefix: string
+  display_suffix: string
+  scopes: string[]
+  created_at: string | null
+  last_used_at: string | null
+  expires_at: string | null
+}
+
+export interface ImagebedSettingsView {
+  enabled: boolean
+  public_base_url: string | null
+  max_upload_bytes: number
+  upload_scope: string
+  authorization: ImagebedAuthorizationView
+}
+
+export interface IssuedImagebedAuthorization {
+  token: string
+  authorization: ImagebedAuthorizationView
+}
+
+export interface ImagebedImageView {
+  id: string
+  node_id: string
+  name: string
+  content_type: string
+  size_bytes: number
+  slug: string
+  extension: string
+  url: string
+  markdown: string
+  created_at: string
+  expires_at: string | null
+}
+
+export interface ImagebedUploadResponse {
+  id: string
+  name: string
+  content_type: string
+  size_bytes: number
+  width: number | null
+  height: number | null
+  slug: string
+  extension: string
+  url: string
+  markdown: string
+  expires_at: string | null
+  deduplicated: boolean
+}

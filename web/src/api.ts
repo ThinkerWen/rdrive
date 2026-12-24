@@ -1,4 +1,5 @@
 import type {
+  ImagebedUploadResponse,
   UploadCheck,
   UploadConflictPolicy,
   UploadFinalizeResult,
@@ -62,6 +63,15 @@ export const api = {
   patch: <T>(path: string, body: unknown) =>
     request<T>(path, { method: 'PATCH', body: JSON.stringify(body) }),
   delete: <T>(path: string) => request<T>(path, { method: 'DELETE' }),
+}
+
+export function uploadImagebedImage(file: File): Promise<ImagebedUploadResponse> {
+  const form = new FormData()
+  form.set('file', file)
+  return request<ImagebedUploadResponse>('/imagebed/images', {
+    method: 'POST',
+    body: form,
+  })
 }
 
 export async function uploadFile(

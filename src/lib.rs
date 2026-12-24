@@ -88,6 +88,13 @@ impl ServerConfig {
         if let Ok(value) = std::env::var("RDRIVE_DEFAULT_CHUNK_BYTES") {
             app.default_chunk_size = value.parse()?;
         }
+        if let Ok(value) = std::env::var("RDRIVE_MAX_IMAGEBED_BYTES") {
+            app.max_imagebed_bytes = value.parse()?;
+        }
+        app.public_base_url = std::env::var("RDRIVE_PUBLIC_BASE_URL")
+            .ok()
+            .map(|value| value.trim().trim_end_matches('/').to_string())
+            .filter(|value| !value.is_empty());
         Ok(Self {
             bind,
             database_path,

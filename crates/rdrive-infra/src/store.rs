@@ -3,9 +3,10 @@ use std::{collections::HashSet, path::Path, str::FromStr, time::Duration};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rdrive_application::{
-    CleanupReport, CompletedMediaProcessing, DriveStore, MediaProcessingJob, NewBlob,
-    StorageSettings, StoredDerivative, StoredStorageSettings, SyncApplyResult, SyncMutation,
-    UploadCheck, UploadFinalizeResult,
+    ApiTokenRecord, CleanupReport, CompletedMediaProcessing, DriveStore, MediaProcessingJob,
+    NewBlob, NewImagePublication, StorageSettings, StoredDerivative, StoredImagePublication,
+    StoredImagebedRequest, StoredStorageSettings, SyncApplyResult, SyncMutation, UploadCheck,
+    UploadFinalizeResult,
 };
 use rdrive_domain::{
     AccessLink, AppError, Blob, BlobLocator, Collection, Device, FileInfo, MediaAsset,
@@ -109,6 +110,14 @@ impl SqliteStore {
                 .map_err(database_error)?;
             tx.commit().await.map_err(database_error)?;
         }
+        if schema_version < 8 {
+            let mut tx = pool.begin().await.map_err(database_error)?;
+            sqlx::raw_sql(include_str!("../../../migrations/0008_imagebed.sql"))
+                .execute(&mut *tx)
+                .await
+                .map_err(database_error)?;
+            tx.commit().await.map_err(database_error)?;
+        }
         Ok(Self { pool })
     }
 
@@ -185,6 +194,45 @@ impl DriveStore for SqliteStore {
         Ok(exists > 0)
     }
 
+    async fn imagebed_enabled(&self) -> Result<bool, AppError> {
+        let value: Option<String> =
+            sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'imagebed'")
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(database_error)?;
+        let Some(value) = value else {
+            return Ok(false);
+        };
+        let value = serde_json::from_str::<serde_json::Value>(&value)
+            .map_err(|error| AppError::Internal(format!("解析图床设置失败: {error}")))?;
+        Ok(value
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)
+            .or_else(|| value.as_bool())
+            .unwrap_or(false))
+    }
+
+    async fn save_imagebed_enabled(
+        &self,
+        enabled: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let value = serde_json::json!({ "enabled": enabled }).to_string();
+        sqlx::query(
+            "INSERT INTO app_settings(key, value, updated_at)
+             VALUES ('imagebed', ?, ?)
+             ON CONFLICT(key) DO UPDATE SET
+                 value = excluded.value,
+                 updated_at = excluded.updated_at",
+        )
+        .bind(value)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(database_error)?;
+        Ok(())
+    }
+
     async fn create_initial_user(&self, user: &User) -> Result<User, AppError> {
         let mut tx = self.pool.begin().await.map_err(database_error)?;
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
@@ -222,6 +270,18 @@ impl DriveStore for SqliteStore {
     async fn user_by_username(&self, username: &str) -> Result<Option<User>, AppError> {
         let row = sqlx::query("SELECT * FROM users WHERE username = ?")
             .bind(username)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(database_error)?;
+        row.as_ref()
+            .map(row_to_user)
+            .transpose()
+            .map_err(database_error)
+    }
+
+    async fn user_by_id(&self, user_id: &str) -> Result<Option<User>, AppError> {
+        let row = sqlx::query("SELECT * FROM users WHERE id = ?")
+            .bind(user_id)
             .fetch_optional(&self.pool)
             .await
             .map_err(database_error)?;
@@ -290,6 +350,270 @@ impl DriveStore for SqliteStore {
             .await
             .map_err(database_error)?;
         Ok(())
+    }
+
+    async fn insert_api_token(&self, token: &ApiTokenRecord) -> Result<(), AppError> {
+        sqlx::query(
+            "INSERT INTO api_tokens(
+                id, owner_id, name, purpose, key_id, token_hash, display_prefix,
+                display_suffix, scopes, created_at, last_used_at, expires_at, revoked_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&token.id)
+        .bind(&token.owner_id)
+        .bind(&token.name)
+        .bind(&token.purpose)
+        .bind(&token.key_id)
+        .bind(&token.token_hash)
+        .bind(&token.display_prefix)
+        .bind(&token.display_suffix)
+        .bind(&token.scopes)
+        .bind(token.created_at)
+        .bind(token.last_used_at)
+        .bind(token.expires_at)
+        .bind(token.revoked_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| map_write_error(error, "访问令牌标识冲突"))?;
+        Ok(())
+    }
+
+    async fn revoke_api_tokens(
+        &self,
+        owner_id: &str,
+        purpose: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            "UPDATE api_tokens SET revoked_at = ?
+             WHERE owner_id = ? AND purpose = ? AND revoked_at IS NULL",
+        )
+        .bind(now)
+        .bind(owner_id)
+        .bind(purpose)
+        .execute(&self.pool)
+        .await
+        .map_err(database_error)?;
+        Ok(())
+    }
+
+    async fn active_api_token(
+        &self,
+        owner_id: &str,
+        purpose: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ApiTokenRecord>, AppError> {
+        let row = sqlx::query(
+            "SELECT * FROM api_tokens
+             WHERE owner_id = ? AND purpose = ? AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > ?)
+             ORDER BY created_at DESC, id DESC
+             LIMIT 1",
+        )
+        .bind(owner_id)
+        .bind(purpose)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(database_error)?;
+        row.as_ref()
+            .map(row_to_api_token)
+            .transpose()
+            .map_err(database_error)
+    }
+
+    async fn api_token_by_key_id(&self, key_id: &str) -> Result<Option<ApiTokenRecord>, AppError> {
+        let row = sqlx::query("SELECT * FROM api_tokens WHERE key_id = ?")
+            .bind(key_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(database_error)?;
+        row.as_ref()
+            .map(row_to_api_token)
+            .transpose()
+            .map_err(database_error)
+    }
+
+    async fn touch_api_token(&self, token_id: &str, now: DateTime<Utc>) -> Result<(), AppError> {
+        let threshold = now - chrono::Duration::minutes(1);
+        sqlx::query(
+            "UPDATE api_tokens SET last_used_at = ?
+             WHERE id = ? AND (last_used_at IS NULL OR last_used_at <= ?)",
+        )
+        .bind(now)
+        .bind(token_id)
+        .bind(threshold)
+        .execute(&self.pool)
+        .await
+        .map_err(database_error)?;
+        Ok(())
+    }
+
+    async fn insert_image_publication(
+        &self,
+        publication: &NewImagePublication,
+    ) -> Result<bool, AppError> {
+        let result = sqlx::query(
+            "INSERT INTO image_publications(
+                id, owner_id, node_id, node_version_id, slug, extension, representation,
+                mime_type, size_bytes, checksum_sha256, status, expires_at, revoked_at, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, NULL, ?)
+             ON CONFLICT(slug) DO NOTHING",
+        )
+        .bind(&publication.id)
+        .bind(&publication.owner_id)
+        .bind(&publication.node_id)
+        .bind(&publication.node_version_id)
+        .bind(&publication.slug)
+        .bind(&publication.extension)
+        .bind(&publication.representation)
+        .bind(&publication.mime_type)
+        .bind(publication.size_bytes)
+        .bind(&publication.checksum_sha256)
+        .bind(publication.expires_at)
+        .bind(publication.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(database_error)?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn image_publication_by_slug(
+        &self,
+        slug: &str,
+        extension: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<StoredImagePublication>, AppError> {
+        let _ = now;
+        let row = sqlx::query(
+            "SELECT p.id, p.owner_id, p.node_id, n.name AS node_name, p.slug, p.extension,
+                    p.mime_type, p.size_bytes, p.checksum_sha256, b.storage_id, b.storage_key,
+                    p.expires_at, p.status, p.created_at
+             FROM image_publications p
+             JOIN nodes n ON n.id = p.node_id AND n.owner_id = p.owner_id
+             JOIN node_versions v ON v.id = p.node_version_id AND v.node_id = p.node_id
+             JOIN blobs b ON b.id = v.blob_id
+             WHERE p.slug = ? AND p.extension = ? AND n.in_trash = 0",
+        )
+        .bind(slug)
+        .bind(extension)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(database_error)?;
+        row.as_ref()
+            .map(row_to_image_publication)
+            .transpose()
+            .map_err(database_error)
+    }
+
+    async fn image_publication_by_id(
+        &self,
+        owner_id: &str,
+        id: &str,
+    ) -> Result<Option<StoredImagePublication>, AppError> {
+        let row = sqlx::query(
+            "SELECT p.id, p.owner_id, p.node_id, n.name AS node_name, p.slug, p.extension,
+                    p.mime_type, p.size_bytes, p.checksum_sha256, b.storage_id, b.storage_key,
+                    p.expires_at, p.status, p.created_at
+             FROM image_publications p
+             JOIN nodes n ON n.id = p.node_id AND n.owner_id = p.owner_id
+             JOIN node_versions v ON v.id = p.node_version_id AND v.node_id = p.node_id
+             JOIN blobs b ON b.id = v.blob_id
+             WHERE p.id = ? AND p.owner_id = ?",
+        )
+        .bind(id)
+        .bind(owner_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(database_error)?;
+        row.as_ref()
+            .map(row_to_image_publication)
+            .transpose()
+            .map_err(database_error)
+    }
+
+    async fn list_image_publications(
+        &self,
+        owner_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<StoredImagePublication>, AppError> {
+        let rows = sqlx::query(
+            "SELECT p.id, p.owner_id, p.node_id, n.name AS node_name, p.slug, p.extension,
+                    p.mime_type, p.size_bytes, p.checksum_sha256, b.storage_id, b.storage_key,
+                    p.expires_at, p.status, p.created_at
+             FROM image_publications p
+             JOIN nodes n ON n.id = p.node_id AND n.owner_id = p.owner_id
+             JOIN node_versions v ON v.id = p.node_version_id AND v.node_id = p.node_id
+             JOIN blobs b ON b.id = v.blob_id
+             WHERE p.owner_id = ?
+               AND p.status = 'active'
+               AND p.revoked_at IS NULL
+               AND n.in_trash = 0
+               AND (p.expires_at IS NULL OR p.expires_at > ?)
+             ORDER BY p.created_at DESC",
+        )
+        .bind(owner_id)
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(database_error)?;
+        rows.iter()
+            .map(row_to_image_publication)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)
+    }
+
+    async fn imagebed_request(
+        &self,
+        owner_id: &str,
+        idempotency_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<StoredImagebedRequest>, AppError> {
+        let row = sqlx::query(
+            "SELECT checksum_sha256, response_json
+             FROM imagebed_requests
+             WHERE owner_id = ? AND idempotency_key = ? AND expires_at > ?",
+        )
+        .bind(owner_id)
+        .bind(idempotency_key)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(database_error)?;
+        row.map(|row| {
+            Ok(StoredImagebedRequest {
+                checksum_sha256: row.try_get("checksum_sha256").map_err(database_error)?,
+                response_json: row.try_get("response_json").map_err(database_error)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn save_imagebed_request(
+        &self,
+        owner_id: &str,
+        idempotency_key: &str,
+        checksum_sha256: &str,
+        response_json: &str,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        let result = sqlx::query(
+            "INSERT INTO imagebed_requests(
+                owner_id, idempotency_key, checksum_sha256, response_json, expires_at, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(owner_id, idempotency_key) DO NOTHING",
+        )
+        .bind(owner_id)
+        .bind(idempotency_key)
+        .bind(checksum_sha256)
+        .bind(response_json)
+        .bind(expires_at)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(database_error)?;
+        Ok(result.rows_affected() == 1)
     }
 
     async fn vault_password_hash(&self, owner_id: &str) -> Result<Option<String>, AppError> {
@@ -658,6 +982,17 @@ impl DriveStore for SqliteStore {
                 .bind(&id)
                 .bind(owner_id)
                 .bind(space.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(database_error)?;
+                sqlx::query(
+                    "UPDATE image_publications
+                     SET status = 'revoked', revoked_at = ?
+                     WHERE node_id = ? AND owner_id = ? AND revoked_at IS NULL",
+                )
+                .bind(now)
+                .bind(&id)
+                .bind(owner_id)
                 .execute(&mut *tx)
                 .await
                 .map_err(database_error)?;
@@ -2893,6 +3228,11 @@ impl DriveStore for SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(database_error)?;
+        sqlx::query("DELETE FROM imagebed_requests WHERE expires_at <= ?")
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
         sqlx::query("DELETE FROM device_pairings WHERE expires_at <= ? OR consumed_at IS NOT NULL")
             .bind(now)
             .execute(&mut *tx)
@@ -3008,6 +3348,45 @@ fn row_to_user(row: &sqlx::sqlite::SqliteRow) -> Result<User, sqlx::Error> {
         quota_bytes: row.try_get("quota_bytes")?,
         used_bytes: row.try_get("used_bytes")?,
         reserved_bytes: row.try_get("reserved_bytes")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+fn row_to_api_token(row: &sqlx::sqlite::SqliteRow) -> Result<ApiTokenRecord, sqlx::Error> {
+    Ok(ApiTokenRecord {
+        id: row.try_get("id")?,
+        owner_id: row.try_get("owner_id")?,
+        name: row.try_get("name")?,
+        purpose: row.try_get("purpose")?,
+        key_id: row.try_get("key_id")?,
+        token_hash: row.try_get("token_hash")?,
+        display_prefix: row.try_get("display_prefix")?,
+        display_suffix: row.try_get("display_suffix")?,
+        scopes: row.try_get("scopes")?,
+        created_at: row.try_get("created_at")?,
+        last_used_at: row.try_get("last_used_at")?,
+        expires_at: row.try_get("expires_at")?,
+        revoked_at: row.try_get("revoked_at")?,
+    })
+}
+
+fn row_to_image_publication(
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<StoredImagePublication, sqlx::Error> {
+    Ok(StoredImagePublication {
+        id: row.try_get("id")?,
+        owner_id: row.try_get("owner_id")?,
+        node_id: row.try_get("node_id")?,
+        node_name: row.try_get("node_name")?,
+        slug: row.try_get("slug")?,
+        extension: row.try_get("extension")?,
+        mime_type: row.try_get("mime_type")?,
+        size_bytes: row.try_get("size_bytes")?,
+        checksum_sha256: row.try_get("checksum_sha256")?,
+        storage_id: row.try_get("storage_id")?,
+        storage_key: row.try_get("storage_key")?,
+        expires_at: row.try_get("expires_at")?,
+        status: row.try_get("status")?,
         created_at: row.try_get("created_at")?,
     })
 }
@@ -4181,7 +4560,7 @@ mod tests {
                 .fetch_one(store.pool())
                 .await
                 .unwrap();
-        assert_eq!(version, "7");
+        assert_eq!(version, "8");
         let storage_id: String =
             sqlx::query_scalar("SELECT storage_id FROM blobs WHERE id = 'legacy-blob'")
                 .fetch_one(store.pool())

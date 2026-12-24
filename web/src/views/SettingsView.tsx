@@ -2,10 +2,14 @@ import {
   ArrowsClockwise,
   CheckCircle,
   CloudArrowUp,
+  Copy,
   FloppyDisk,
   GearSix,
   HardDrives,
+  ImageSquare,
+  Key,
   LockKey,
+  ShieldCheck,
   WarningCircle,
 } from '@phosphor-icons/react'
 import { useEffect, useState } from 'react'
@@ -27,14 +31,21 @@ import { Input } from '@/components/ui/input'
 import { Separator } from '@/components/ui/separator'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Spinner } from '@/components/ui/spinner'
+import { Switch } from '@/components/ui/switch'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { cn } from '@/lib/utils'
-import type { StorageBackend, StorageSettingsView } from '@/types'
+import type {
+  ImagebedSettingsView,
+  IssuedImagebedAuthorization,
+  StorageBackend,
+  StorageSettingsView,
+} from '@/types'
 import { errorMessage, formatDate } from '@/utils'
 
 interface SettingsViewProps {
   notify: (message: string, tone?: 'success' | 'error') => void
   onStorageChanged?: (settings: StorageSettingsView) => void
+  onImagebedChanged?: (enabled: boolean) => void
 }
 
 interface S3Draft {
@@ -61,12 +72,23 @@ const SOURCE_LABEL: Record<StorageSettingsView['source'], string> = {
   default: '默认配置',
 }
 
-export function SettingsView({ notify, onStorageChanged }: SettingsViewProps) {
+export function SettingsView({
+  notify,
+  onStorageChanged,
+  onImagebedChanged,
+}: SettingsViewProps) {
   const [settings, setSettings] = useState<StorageSettingsView | null>(null)
   const [backend, setBackend] = useState<StorageBackend>('local')
   const [s3, setS3] = useState<S3Draft>(EMPTY_S3)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [imagebed, setImagebed] = useState<ImagebedSettingsView | null>(null)
+  const [imagebedPassword, setImagebedPassword] = useState('')
+  const [resetImagebed, setResetImagebed] = useState(false)
+  const [resettingImagebed, setResettingImagebed] = useState(false)
+  const [togglingImagebed, setTogglingImagebed] = useState(false)
+  const [issuedAuthorization, setIssuedAuthorization] =
+    useState<IssuedImagebedAuthorization | null>(null)
 
   function applySettings(result: StorageSettingsView) {
     setSettings(result)
@@ -94,8 +116,19 @@ export function SettingsView({ notify, onStorageChanged }: SettingsViewProps) {
     }
   }
 
+  async function loadImagebed() {
+    try {
+      const result = await api.get<ImagebedSettingsView>('/admin/settings/imagebed')
+      setImagebed(result)
+      onImagebedChanged?.(result.enabled)
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    }
+  }
+
   useEffect(() => {
     void loadSettings()
+    void loadImagebed()
   }, [])
 
   function updateS3(field: keyof S3Draft, value: string) {
@@ -127,6 +160,56 @@ export function SettingsView({ notify, onStorageChanged }: SettingsViewProps) {
     }
   }
 
+  async function resetImagebedAuthorization() {
+    if (!imagebedPassword.trim()) return
+    setResettingImagebed(true)
+    try {
+      const result = await api.post<IssuedImagebedAuthorization>(
+        '/admin/settings/imagebed/authorization',
+        { password: imagebedPassword },
+      )
+      setIssuedAuthorization(result)
+      setImagebed((current) =>
+        current ? { ...current, authorization: result.authorization } : current,
+      )
+      setImagebedPassword('')
+      setResetImagebed(false)
+      notify('图床授权已更新，旧 Token 已立即失效')
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    } finally {
+      setResettingImagebed(false)
+    }
+  }
+
+  async function toggleImagebed(enabled: boolean) {
+    setTogglingImagebed(true)
+    try {
+      const result = await api.put<ImagebedSettingsView>('/admin/settings/imagebed', { enabled })
+      setImagebed(result)
+      onImagebedChanged?.(result.enabled)
+      if (!result.enabled) {
+        setIssuedAuthorization(null)
+        setResetImagebed(false)
+        setImagebedPassword('')
+      }
+      notify(result.enabled ? '图床功能已开启' : '图床功能已关闭')
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    } finally {
+      setTogglingImagebed(false)
+    }
+  }
+
+  async function copyText(value: string, label: string) {
+    try {
+      await navigator.clipboard.writeText(value)
+      notify(`${label}已复制`)
+    } catch {
+      notify('浏览器不允许访问剪贴板，请手动复制', 'error')
+    }
+  }
+
   const locationLocked = Boolean(settings?.has_s3_objects && settings.s3)
   const needsSecret = !settings?.s3?.secret_key_configured
   const s3Ready =
@@ -135,6 +218,9 @@ export function SettingsView({ notify, onStorageChanged }: SettingsViewProps) {
     s3.access_key.trim() !== '' &&
     (!needsSecret || s3.secret_key.trim() !== '')
   const canSave = !loading && !saving && (backend === 'local' || s3Ready)
+  const imagebedBaseUrl = imagebed?.public_base_url ?? window.location.origin
+  const imagebedUploadUrl = `${imagebedBaseUrl.replace(/\/$/, '')}/api/v1/imagebed/upload`
+  const imagebedCompatibilityUrl = `${imagebedBaseUrl.replace(/\/$/, '')}/api/v1/picgo`
 
   return (
     <ViewShell>
@@ -144,7 +230,7 @@ export function SettingsView({ notify, onStorageChanged }: SettingsViewProps) {
             <GearSix weight="fill" size={18} />
           </span>
           <h1 className="shrink-0 text-sm font-semibold">设置</h1>
-          <span className="truncate text-xs text-muted-foreground">存储后端与实例配置</span>
+          <span className="truncate text-xs text-muted-foreground">存储后端、图床与实例配置</span>
         </ToolbarCard>
         <ToolbarActions>
           <Button
@@ -360,6 +446,220 @@ export function SettingsView({ notify, onStorageChanged }: SettingsViewProps) {
                     </div>
                   </CardFooter>
                 </Card>
+
+                {imagebed && (
+                  <Card>
+                    <CardHeader>
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <CardTitle className="flex items-center gap-2">
+                          <ImageSquare weight="duotone" />
+                          图床
+                        </CardTitle>
+                        <div className="flex items-center gap-2">
+                          <span id="imagebed-switch-label" className="text-sm text-muted-foreground">
+                            启用图床功能
+                          </span>
+                          {togglingImagebed && <Spinner />}
+                          <Switch
+                            checked={imagebed.enabled}
+                            disabled={togglingImagebed}
+                            aria-labelledby="imagebed-switch-label"
+                            onCheckedChange={(checked) => void toggleImagebed(checked)}
+                          />
+                        </div>
+                      </div>
+                    </CardHeader>
+                    {imagebed.enabled && (
+                      <CardContent className="flex flex-col gap-5">
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <div className="rounded-lg border bg-muted/20 p-3">
+                          <div className="mb-1.5 text-xs font-medium text-muted-foreground">
+                            原生上传 API
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <code className="min-w-0 flex-1 break-all text-xs">
+                              {imagebedUploadUrl}
+                            </code>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-sm"
+                              aria-label="复制原生上传地址"
+                              onClick={() => void copyText(imagebedUploadUrl, '上传地址')}
+                            >
+                              <Copy />
+                            </Button>
+                          </div>
+                        </div>
+                        <div className="rounded-lg border bg-muted/20 p-3">
+                          <div className="mb-1.5 text-xs font-medium text-muted-foreground">
+                            远程 PicGo 客户端地址
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <code className="min-w-0 flex-1 break-all text-xs">
+                              {imagebedCompatibilityUrl}
+                            </code>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-sm"
+                              aria-label="复制远程 PicGo 客户端地址"
+                              onClick={() =>
+                                void copyText(imagebedCompatibilityUrl, '远程 PicGo 客户端地址')
+                              }
+                            >
+                              <Copy />
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl border p-4">
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="flex items-start gap-3">
+                            <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-accent text-accent-foreground">
+                              <Key weight="fill" />
+                            </span>
+                            <div>
+                              <div className="font-medium">图床 API Token</div>
+                              <div className="mt-0.5 text-xs text-muted-foreground">
+                                仅允许上传图片，不能浏览、删除或分享网盘中的其他文件。
+                              </div>
+                            </div>
+                          </div>
+                          <Badge variant="outline">{imagebed.upload_scope}</Badge>
+                        </div>
+                        <div className="mt-4 grid gap-3 text-sm sm:grid-cols-2">
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="text-muted-foreground">Token 指纹</span>
+                            <code className="truncate text-xs">
+                              {imagebed.authorization.configured
+                                ? `${imagebed.authorization.display_prefix}••••••••${imagebed.authorization.display_suffix}`
+                                : '未生成'}
+                            </code>
+                          </div>
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="text-muted-foreground">最近使用</span>
+                            <span className="text-xs text-muted-foreground">
+                              {formatDate(imagebed.authorization.last_used_at)}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="text-muted-foreground">单张上限</span>
+                            <span className="text-xs text-muted-foreground">
+                              {Math.floor(imagebed.max_upload_bytes / (1024 * 1024))} MiB
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="text-muted-foreground">创建时间</span>
+                            <span className="text-xs text-muted-foreground">
+                              {formatDate(imagebed.authorization.created_at)}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {issuedAuthorization && (
+                        <Alert>
+                          <ShieldCheck />
+                          <AlertTitle>新 Token 只显示这一次</AlertTitle>
+                          <AlertDescription>
+                            <p>复制并配置到 PicGo。刷新页面后只能查看指纹，丢失后需要再次重置。</p>
+                            <div className="mt-2 flex items-start gap-2 rounded-lg bg-background/70 p-2">
+                              <code className="min-w-0 flex-1 break-all text-xs">
+                                {issuedAuthorization.token}
+                              </code>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={() =>
+                                  void copyText(issuedAuthorization.token, '图床 Token')
+                                }
+                              >
+                                <Copy data-icon="inline-start" />
+                                复制
+                              </Button>
+                            </div>
+                          </AlertDescription>
+                        </Alert>
+                      )}
+
+                      {resetImagebed ? (
+                        <form
+                          className="flex flex-col gap-3 rounded-xl border p-4"
+                          onSubmit={(event) => {
+                            event.preventDefault()
+                            if (!resettingImagebed) void resetImagebedAuthorization()
+                          }}
+                        >
+                          <div>
+                            <div className="text-sm font-medium">确认当前账号密码</div>
+                            <div className="mt-0.5 text-xs text-muted-foreground">
+                              重置会立即撤销旧 Token，正在使用它的 PicGo 和笔记工具需要更新配置。
+                            </div>
+                          </div>
+                          <Field>
+                            <FieldLabel htmlFor="imagebed-current-password">当前密码</FieldLabel>
+                            <Input
+                              id="imagebed-current-password"
+                              type="password"
+                              value={imagebedPassword}
+                              autoComplete="current-password"
+                              onChange={(event) => setImagebedPassword(event.target.value)}
+                            />
+                          </Field>
+                          <div className="flex justify-end gap-2">
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              disabled={resettingImagebed}
+                              onClick={() => {
+                                setResetImagebed(false)
+                                setImagebedPassword('')
+                              }}
+                            >
+                              取消
+                            </Button>
+                            <Button
+                              type="submit"
+                              size="sm"
+                              disabled={resettingImagebed || !imagebedPassword.trim()}
+                            >
+                              {resettingImagebed ? (
+                                <Spinner data-icon="inline-start" />
+                              ) : (
+                                <Key data-icon="inline-start" />
+                              )}
+                              确认重置
+                            </Button>
+                          </div>
+                        </form>
+                      ) : (
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <span className="text-xs text-muted-foreground">
+                            Token 明文不保存在数据库中；忘记后只能重置。
+                          </span>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => {
+                              setIssuedAuthorization(null)
+                              setResetImagebed(true)
+                            }}
+                          >
+                            <Key data-icon="inline-start" />
+                            {imagebed.authorization.configured ? '重置 Token' : '生成 Token'}
+                          </Button>
+                        </div>
+                      )}
+
+                      </CardContent>
+                    )}
+                  </Card>
+                )}
 
                 <div className="grid gap-4 md:grid-cols-2">
                   <Card>
