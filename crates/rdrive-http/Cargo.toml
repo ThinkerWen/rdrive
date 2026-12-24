@@ -1,0 +1,22 @@
+[package]
+name = "rdrive-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum = "0.8"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+mime_guess = "2"
+rdrive-application = { path = "../rdrive-application" }
+rdrive-domain = { path = "../rdrive-domain" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "io-util"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tower-http = { version = "0.6", features = ["trace", "cors", "fs"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["serde", "v7"] }
+

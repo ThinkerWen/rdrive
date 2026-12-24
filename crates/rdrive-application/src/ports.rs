@@ -1,0 +1,409 @@
+use std::{path::Path, pin::Pin};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use futures_util::Stream;
+use rdrive_domain::{
+    AccessLink, AppError, Collection, Device, FileInfo, MediaAsset, MediaMetadataView, Node,
+    NodeKind, NodeSpace, SyncChange, SyncProfile, UploadConflictPolicy, UploadPart, UploadSession,
+    User,
+};
+
+use crate::models::{
+    CleanupReport, CompletedMediaProcessing, MediaProcessInput, MediaProcessOutput,
+    MediaProcessingJob, NewBlob, StoredDerivative, StoredObject, SyncApplyResult, SyncMutation,
+    UploadCheck, UploadFinalizeResult,
+};
+
+pub type ChunkStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static>>;
+pub type ByteReader = Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin + 'static>>;
+
+#[async_trait]
+pub trait Clock: Send + Sync {
+    fn now(&self) -> DateTime<Utc>;
+}
+
+#[async_trait]
+pub trait PasswordHasher: Send + Sync {
+    async fn hash(&self, password: &str) -> Result<String, AppError>;
+    async fn verify(&self, password: &str, hash: &str) -> Result<bool, AppError>;
+}
+
+#[async_trait]
+pub trait BlobStore: Send + Sync {
+    async fn write_part(
+        &self,
+        session_id: &str,
+        part_no: i64,
+        stream: ChunkStream,
+        max_bytes: u64,
+    ) -> Result<StoredObject, AppError>;
+
+    async fn assemble_upload(
+        &self,
+        session_id: &str,
+        part_numbers: &[i64],
+        target_key: &str,
+    ) -> Result<StoredObject, AppError>;
+
+    async fn checksum_upload(
+        &self,
+        session_id: &str,
+        part_numbers: &[i64],
+    ) -> Result<StoredObject, AppError>;
+
+    async fn put_bytes(&self, target_key: &str, bytes: Bytes) -> Result<StoredObject, AppError>;
+
+    async fn copy_to_path(&self, storage_key: &str, target: &Path) -> Result<(), AppError>;
+
+    async fn put_file(&self, target_key: &str, source: &Path) -> Result<StoredObject, AppError>;
+
+    async fn open(
+        &self,
+        storage_key: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<ByteReader, AppError>;
+
+    async fn delete(&self, storage_key: &str) -> Result<(), AppError>;
+
+    async fn discard_upload(&self, session_id: &str) -> Result<(), AppError>;
+}
+
+#[async_trait]
+pub trait MediaProcessor: Send + Sync {
+    async fn process(&self, input: MediaProcessInput) -> Result<MediaProcessOutput, AppError>;
+}
+
+#[async_trait]
+pub trait DriveStore: Send + Sync {
+    async fn has_users(&self) -> Result<bool, AppError>;
+    async fn create_initial_user(&self, user: &User) -> Result<User, AppError>;
+    async fn user_by_username(&self, username: &str) -> Result<Option<User>, AppError>;
+    async fn insert_session(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        token_hash: &str,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn user_by_session(
+        &self,
+        token_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<User>, AppError>;
+    async fn delete_session(&self, token_hash: &str) -> Result<(), AppError>;
+
+    async fn vault_password_hash(&self, owner_id: &str) -> Result<Option<String>, AppError>;
+    async fn create_vault_password(
+        &self,
+        owner_id: &str,
+        password_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn insert_vault_grant(
+        &self,
+        grant_id: &str,
+        owner_id: &str,
+        token_hash: &str,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn vault_grant_expiry(
+        &self,
+        owner_id: &str,
+        token_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>, AppError>;
+    async fn revoke_vault_grants(&self, owner_id: &str, now: DateTime<Utc>)
+    -> Result<(), AppError>;
+
+    async fn list_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        parent_id: Option<&str>,
+        kind: Option<NodeKind>,
+        query: Option<&str>,
+        text_only: bool,
+    ) -> Result<Vec<Node>, AppError>;
+    async fn list_all_nodes(&self, owner_id: &str) -> Result<Vec<Node>, AppError>;
+    async fn get_node(
+        &self,
+        owner_id: &str,
+        node_id: &str,
+        include_trash: bool,
+    ) -> Result<Option<Node>, AppError>;
+    async fn create_folder(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        parent_id: Option<&str>,
+        name: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Node, AppError>;
+    async fn rename_node(
+        &self,
+        owner_id: &str,
+        node_id: &str,
+        name: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Node, AppError>;
+    async fn move_node(
+        &self,
+        owner_id: &str,
+        node_id: &str,
+        parent_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Node, AppError>;
+    async fn trash_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_ids: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Node>, AppError>;
+    async fn list_trash(&self, owner_id: &str, space: NodeSpace) -> Result<Vec<Node>, AppError>;
+    async fn restore_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_ids: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Node>, AppError>;
+    async fn purge_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_ids: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<String>, AppError>;
+
+    async fn create_upload(&self, upload: &UploadSession) -> Result<UploadSession, AppError>;
+    async fn get_upload(
+        &self,
+        owner_id: &str,
+        session_id: &str,
+    ) -> Result<Option<UploadSession>, AppError>;
+    async fn save_upload_part(&self, part: &UploadPart) -> Result<(), AppError>;
+    async fn list_upload_parts(&self, session_id: &str) -> Result<Vec<UploadPart>, AppError>;
+    async fn set_upload_checksum(
+        &self,
+        owner_id: &str,
+        session_id: &str,
+        checksum_sha256: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn check_upload_conflicts(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        parent_id: Option<&str>,
+        name: &str,
+        size_bytes: i64,
+        checksum_sha256: &str,
+    ) -> Result<UploadCheck, AppError>;
+    async fn finalize_upload(
+        &self,
+        owner_id: &str,
+        session_id: &str,
+        blob: &NewBlob,
+        policy: UploadConflictPolicy,
+        now: DateTime<Utc>,
+    ) -> Result<UploadFinalizeResult, AppError>;
+    async fn cancel_upload(
+        &self,
+        owner_id: &str,
+        session_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<UploadSession>, AppError>;
+
+    async fn get_file_info(
+        &self,
+        owner_id: &str,
+        node_id: &str,
+        include_trash: bool,
+    ) -> Result<Option<FileInfo>, AppError>;
+    #[allow(clippy::too_many_arguments)]
+    async fn create_document_file(
+        &self,
+        owner_id: &str,
+        node_id: &str,
+        parent_id: Option<&str>,
+        name: &str,
+        mime_type: &str,
+        blob: &NewBlob,
+        now: DateTime<Utc>,
+    ) -> Result<Node, AppError>;
+    async fn replace_file_version(
+        &self,
+        owner_id: &str,
+        node_id: &str,
+        mime_type: &str,
+        blob: &NewBlob,
+        now: DateTime<Utc>,
+    ) -> Result<Node, AppError>;
+
+    async fn insert_access_link(&self, link: &AccessLink) -> Result<AccessLink, AppError>;
+    async fn list_access_links(&self, owner_id: &str) -> Result<Vec<AccessLink>, AppError>;
+    async fn access_link(&self, token: &str) -> Result<Option<AccessLink>, AppError>;
+    async fn revoke_access_link(
+        &self,
+        owner_id: &str,
+        link_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn increment_link_view(
+        &self,
+        link_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AppError>;
+    async fn increment_link_download(
+        &self,
+        link_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AppError>;
+    async fn create_access_grant(
+        &self,
+        grant_id: &str,
+        link_id: &str,
+        token_hash: &str,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn validate_access_grant(
+        &self,
+        link_id: &str,
+        token_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AppError>;
+
+    async fn list_media(
+        &self,
+        owner_id: &str,
+        asset_kind: Option<&str>,
+    ) -> Result<Vec<MediaAsset>, AppError>;
+    async fn get_media_metadata(
+        &self,
+        owner_id: &str,
+        node_id: &str,
+    ) -> Result<Option<MediaMetadataView>, AppError>;
+    async fn claim_media_jobs(
+        &self,
+        limit: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<MediaProcessingJob>, AppError>;
+    async fn find_live_photo_motion(
+        &self,
+        owner_id: &str,
+        node_id: &str,
+        name: &str,
+    ) -> Result<Option<Node>, AppError>;
+    async fn complete_media_processing(
+        &self,
+        completed: &CompletedMediaProcessing,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AppError>;
+    async fn fail_media_processing(
+        &self,
+        asset_id: &str,
+        node_version_id: &str,
+        attempt: i64,
+        status: &str,
+        error: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn get_derivative(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        profile: &str,
+    ) -> Result<Option<StoredDerivative>, AppError>;
+    async fn list_collections(&self, owner_id: &str) -> Result<Vec<Collection>, AppError>;
+    async fn create_collection(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+        name: &str,
+        description: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Collection, AppError>;
+    async fn add_collection_item(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+        node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn remove_collection_item(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+        node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn list_collection_items(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+    ) -> Result<Vec<MediaAsset>, AppError>;
+
+    async fn create_pairing(
+        &self,
+        owner_id: &str,
+        code_hash: &str,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn list_devices(&self, owner_id: &str) -> Result<Vec<Device>, AppError>;
+    async fn exchange_pairing(
+        &self,
+        code_hash: &str,
+        device: &Device,
+        credential_id: &str,
+        credential_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<String>, AppError>;
+    async fn device_by_credential(
+        &self,
+        credential_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Device>, AppError>;
+    async fn create_sync_profile(&self, profile: &SyncProfile) -> Result<SyncProfile, AppError>;
+    async fn list_sync_profiles(
+        &self,
+        owner_id: &str,
+        device_id: &str,
+    ) -> Result<Vec<SyncProfile>, AppError>;
+    async fn revoke_device(
+        &self,
+        owner_id: &str,
+        device_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn sync_high_water(&self, owner_id: &str) -> Result<(i64, i64), AppError>;
+    async fn sync_bootstrap_snapshot(
+        &self,
+        owner_id: &str,
+    ) -> Result<(i64, Vec<Node>, Vec<Collection>), AppError>;
+    async fn sync_changes(
+        &self,
+        owner_id: &str,
+        after: i64,
+        limit: i64,
+    ) -> Result<Option<Vec<SyncChange>>, AppError>;
+    async fn apply_sync_mutation(
+        &self,
+        owner_id: &str,
+        device_id: &str,
+        mutation: &SyncMutation,
+        now: DateTime<Utc>,
+    ) -> Result<SyncApplyResult, AppError>;
+
+    async fn cleanup(&self, now: DateTime<Utc>) -> Result<CleanupReport, AppError>;
+    async fn confirm_blob_deletions(&self, storage_keys: &[String]) -> Result<u64, AppError>;
+}

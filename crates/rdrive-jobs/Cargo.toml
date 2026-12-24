@@ -1,0 +1,12 @@
+[package]
+name = "rdrive-jobs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rdrive-application = { path = "../rdrive-application" }
+rdrive-domain = { path = "../rdrive-domain" }
+tokio = { version = "1", features = ["time", "rt"] }
+tracing = "0.1"
+

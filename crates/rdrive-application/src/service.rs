@@ -1,0 +1,1624 @@
+use std::sync::Arc;
+
+use bytes::Bytes;
+use chrono::{DateTime, Duration, Utc};
+use rand::{RngCore, rngs::OsRng};
+use rdrive_domain::{
+    AccessLink, AppError, Collection, Device, Document, MediaAsset, MediaMetadataView, Node,
+    NodeKind, NodeSpace, SyncProfile, UploadConflictPolicy, UploadPart, UploadSession, User,
+    clean_name, is_text_mime,
+};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
+use uuid::Uuid;
+
+use crate::models::{
+    AppConfig, AuthResult, CleanupReport, CollectionInput, CompletedDerivative,
+    CompletedMediaProcessing, CreateLink, DeviceSession, DocumentInput, InitializeOwner,
+    LoginRequest, MediaProcessInput, MotionSourceInput, NewBlob, NewUpload, OpenedFile,
+    PairDeviceInput, PublicLinkView, SyncApplyResult, SyncBootstrap, SyncDelta, SyncMutation,
+    SyncProfileInput, UnlockGrant, UploadCheck, UploadFinalizeResult, VaultGrant, VaultStatus,
+};
+use crate::ports::{BlobStore, Clock, DriveStore, MediaProcessor, PasswordHasher};
+
+pub struct DriveService {
+    store: Arc<dyn DriveStore>,
+    blobs: Arc<dyn BlobStore>,
+    hasher: Arc<dyn PasswordHasher>,
+    clock: Arc<dyn Clock>,
+    media: Arc<dyn MediaProcessor>,
+    config: AppConfig,
+}
+
+impl DriveService {
+    pub fn new(
+        store: Arc<dyn DriveStore>,
+        blobs: Arc<dyn BlobStore>,
+        hasher: Arc<dyn PasswordHasher>,
+        clock: Arc<dyn Clock>,
+        media: Arc<dyn MediaProcessor>,
+        config: AppConfig,
+    ) -> Self {
+        Self {
+            store,
+            blobs,
+            hasher,
+            clock,
+            media,
+            config,
+        }
+    }
+
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    pub async fn initialize_owner(&self, input: InitializeOwner) -> Result<AuthResult, AppError> {
+        if self.store.has_users().await? {
+            return Err(AppError::Conflict("系统已经初始化".to_string()));
+        }
+        let username = validate_username(&input.username)?;
+        validate_password(&input.password)?;
+        let now = self.clock.now();
+        let user = User {
+            id: new_id(),
+            username,
+            password_hash: self.hasher.hash(&input.password).await?,
+            quota_bytes: self.config.default_quota_bytes,
+            used_bytes: 0,
+            reserved_bytes: 0,
+            created_at: now,
+        };
+        let user = self.store.create_initial_user(&user).await?;
+        self.issue_session(&user, now).await
+    }
+
+    pub async fn login(&self, input: LoginRequest) -> Result<AuthResult, AppError> {
+        let user = self
+            .store
+            .user_by_username(input.username.trim())
+            .await?
+            .ok_or(AppError::Unauthorized)?;
+        if !self
+            .hasher
+            .verify(&input.password, &user.password_hash)
+            .await?
+        {
+            return Err(AppError::Unauthorized);
+        }
+        self.issue_session(&user, self.clock.now()).await
+    }
+
+    async fn issue_session(&self, user: &User, now: DateTime<Utc>) -> Result<AuthResult, AppError> {
+        let token = random_token(32);
+        let token_hash = token_hash(&token);
+        let expires_at = now + Duration::hours(self.config.session_ttl_hours);
+        self.store
+            .insert_session(&new_id(), &user.id, &token_hash, expires_at, now)
+            .await?;
+        Ok(AuthResult {
+            token,
+            user: user.clone(),
+            expires_at,
+        })
+    }
+
+    pub async fn authenticate_session(&self, token: &str) -> Result<User, AppError> {
+        self.store
+            .user_by_session(&token_hash(token), self.clock.now())
+            .await?
+            .ok_or(AppError::Unauthorized)
+    }
+
+    pub async fn logout(&self, token: &str) -> Result<(), AppError> {
+        let hash = token_hash(token);
+        let now = self.clock.now();
+        if let Some(user) = self.store.user_by_session(&hash, now).await? {
+            self.store.revoke_vault_grants(&user.id, now).await?;
+        }
+        self.store.delete_session(&hash).await
+    }
+
+    pub async fn vault_status(
+        &self,
+        owner_id: &str,
+        token: Option<&str>,
+    ) -> Result<VaultStatus, AppError> {
+        let configured = self.store.vault_password_hash(owner_id).await?.is_some();
+        let expires_at = match token.filter(|value| !value.is_empty()) {
+            Some(token) => {
+                self.store
+                    .vault_grant_expiry(owner_id, &token_hash(token), self.clock.now())
+                    .await?
+            }
+            None => None,
+        };
+        Ok(VaultStatus {
+            configured,
+            unlocked: expires_at.is_some(),
+            expires_at,
+        })
+    }
+
+    pub async fn setup_vault(
+        &self,
+        owner_id: &str,
+        password: &str,
+    ) -> Result<VaultGrant, AppError> {
+        if self.store.vault_password_hash(owner_id).await?.is_some() {
+            return Err(AppError::Conflict("私密空间已经初始化".to_string()));
+        }
+        validate_password(password)?;
+        let now = self.clock.now();
+        let password_hash = self.hasher.hash(password).await?;
+        self.store
+            .create_vault_password(owner_id, &password_hash, now)
+            .await?;
+        self.issue_vault_grant(owner_id, now).await
+    }
+
+    pub async fn unlock_vault(
+        &self,
+        owner_id: &str,
+        password: &str,
+    ) -> Result<VaultGrant, AppError> {
+        let hash = self
+            .store
+            .vault_password_hash(owner_id)
+            .await?
+            .ok_or_else(|| AppError::Conflict("私密空间尚未初始化".to_string()))?;
+        if !self.hasher.verify(password, &hash).await? {
+            return Err(AppError::Forbidden("私密空间密码错误".to_string()));
+        }
+        self.issue_vault_grant(owner_id, self.clock.now()).await
+    }
+
+    pub async fn lock_vault(&self, owner_id: &str) -> Result<(), AppError> {
+        self.store
+            .revoke_vault_grants(owner_id, self.clock.now())
+            .await
+    }
+
+    async fn issue_vault_grant(
+        &self,
+        owner_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<VaultGrant, AppError> {
+        let token = random_token(32);
+        let expires_at = now + Duration::minutes(self.config.vault_grant_ttl_minutes);
+        self.store
+            .insert_vault_grant(&new_id(), owner_id, &token_hash(&token), expires_at, now)
+            .await?;
+        Ok(VaultGrant { token, expires_at })
+    }
+
+    pub async fn authenticate_vault(&self, owner_id: &str, token: &str) -> Result<(), AppError> {
+        self.store
+            .vault_grant_expiry(owner_id, &token_hash(token), self.clock.now())
+            .await?
+            .map(|_| ())
+            .ok_or(AppError::Unauthorized)
+    }
+
+    pub async fn list_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        parent_id: Option<&str>,
+        kind: Option<NodeKind>,
+        query: Option<&str>,
+    ) -> Result<Vec<Node>, AppError> {
+        self.store
+            .list_nodes(owner_id, space, parent_id, kind, query, false)
+            .await
+    }
+
+    pub async fn list_snippets(&self, owner_id: &str) -> Result<Vec<Node>, AppError> {
+        self.store
+            .list_nodes(
+                owner_id,
+                NodeSpace::Default,
+                None,
+                Some(NodeKind::File),
+                None,
+                true,
+            )
+            .await
+    }
+
+    pub async fn get_node(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+    ) -> Result<Node, AppError> {
+        let node = self
+            .store
+            .get_node(owner_id, node_id, false)
+            .await?
+            .ok_or_else(|| AppError::NotFound("节点不存在".to_string()))?;
+        if node.space != space {
+            return Err(AppError::NotFound("节点不存在".to_string()));
+        }
+        Ok(node)
+    }
+
+    pub async fn create_folder(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        parent_id: Option<&str>,
+        name: &str,
+    ) -> Result<Node, AppError> {
+        self.store
+            .create_folder(
+                owner_id,
+                space,
+                &new_id(),
+                parent_id,
+                &clean_name(name),
+                self.clock.now(),
+            )
+            .await
+    }
+
+    pub async fn rename_node(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        name: &str,
+    ) -> Result<Node, AppError> {
+        let _ = self.get_node(owner_id, space, node_id).await?;
+        self.store
+            .rename_node(owner_id, node_id, &clean_name(name), self.clock.now())
+            .await
+    }
+
+    pub async fn move_node(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        parent_id: Option<&str>,
+    ) -> Result<Node, AppError> {
+        let _ = self.get_node(owner_id, space, node_id).await?;
+        self.store
+            .move_node(owner_id, node_id, parent_id, self.clock.now())
+            .await
+    }
+
+    pub async fn trash_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_ids: &[String],
+    ) -> Result<Vec<Node>, AppError> {
+        if node_ids.is_empty() {
+            return Err(AppError::BadRequest("至少选择一个节点".to_string()));
+        }
+        self.store
+            .trash_nodes(owner_id, space, node_ids, self.clock.now())
+            .await
+    }
+
+    pub async fn list_trash(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+    ) -> Result<Vec<Node>, AppError> {
+        self.store.list_trash(owner_id, space).await
+    }
+
+    pub async fn restore_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_ids: &[String],
+    ) -> Result<Vec<Node>, AppError> {
+        if node_ids.is_empty() {
+            return Err(AppError::BadRequest("至少选择一个节点".to_string()));
+        }
+        self.store
+            .restore_nodes(owner_id, space, node_ids, self.clock.now())
+            .await
+    }
+
+    pub async fn purge_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_ids: &[String],
+    ) -> Result<Vec<String>, AppError> {
+        if node_ids.is_empty() {
+            return Err(AppError::BadRequest("至少选择一个节点".to_string()));
+        }
+        self.store
+            .purge_nodes(owner_id, space, node_ids, self.clock.now())
+            .await
+    }
+
+    pub async fn initialize_upload(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        input: NewUpload,
+    ) -> Result<UploadSession, AppError> {
+        if input.size_bytes < 0 {
+            return Err(AppError::BadRequest("文件大小不能为负数".to_string()));
+        }
+        let chunk_size = input
+            .chunk_size
+            .unwrap_or(self.config.default_chunk_size)
+            .clamp(64 * 1024, self.config.max_part_size);
+        let part_count = if input.size_bytes == 0 {
+            1
+        } else {
+            (input.size_bytes + chunk_size - 1) / chunk_size
+        };
+        if part_count > 100_000 {
+            return Err(AppError::BadRequest("分片数量过多".to_string()));
+        }
+        let now = self.clock.now();
+        let mime_type = normalize_upload_mime(&input.name, &input.mime_type);
+        let upload = UploadSession {
+            id: new_id(),
+            owner_id: owner_id.to_string(),
+            parent_id: input.parent_id,
+            space,
+            name: clean_name(&input.name),
+            size_bytes: input.size_bytes,
+            mime_type,
+            chunk_size,
+            part_count,
+            state: "initialized".to_string(),
+            reserved_bytes: input.size_bytes,
+            result_node_id: None,
+            checksum_sha256: None,
+            expires_at: now + Duration::hours(self.config.upload_ttl_hours),
+            created_at: now,
+            updated_at: now,
+        };
+        self.store.create_upload(&upload).await
+    }
+
+    pub async fn upload_session(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        session_id: &str,
+    ) -> Result<UploadSession, AppError> {
+        let upload = self
+            .store
+            .get_upload(owner_id, session_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("上传会话不存在".to_string()))?;
+        if upload.space != space {
+            return Err(AppError::NotFound("上传会话不存在".to_string()));
+        }
+        Ok(upload)
+    }
+
+    pub async fn stage_part(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        session_id: &str,
+        part_no: i64,
+        stream: crate::ports::ChunkStream,
+    ) -> Result<UploadPart, AppError> {
+        let upload = self.upload_session(owner_id, space, session_id).await?;
+        if upload.state != "initialized" {
+            return Err(AppError::Conflict("上传会话当前不可写".to_string()));
+        }
+        let now = self.clock.now();
+        if upload.expires_at <= now {
+            return Err(AppError::Gone("上传会话已过期".to_string()));
+        }
+        if part_no < 1 || part_no > upload.part_count {
+            return Err(AppError::BadRequest("分片编号超出范围".to_string()));
+        }
+        let max = u64::try_from(self.config.max_part_size)
+            .map_err(|_| AppError::Internal("分片大小配置无效".to_string()))?;
+        let stored = self
+            .blobs
+            .write_part(session_id, part_no, stream, max)
+            .await?;
+        if stored.size_bytes > upload.chunk_size {
+            self.blobs.discard_upload(session_id).await?;
+            return Err(AppError::PayloadTooLarge(
+                "分片超过会话分片大小".to_string(),
+            ));
+        }
+        let part = UploadPart {
+            session_id: session_id.to_string(),
+            part_no,
+            size_bytes: stored.size_bytes,
+            checksum_sha256: stored.checksum_sha256,
+            received_at: now,
+        };
+        if let Err(error) = self.store.save_upload_part(&part).await {
+            let _ = self.blobs.discard_upload(session_id).await;
+            return Err(error);
+        }
+        Ok(part)
+    }
+
+    pub async fn check_upload(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        session_id: &str,
+    ) -> Result<UploadCheck, AppError> {
+        let upload = self.upload_session(owner_id, space, session_id).await?;
+        if upload.state != "initialized" {
+            return Err(AppError::Conflict("上传会话当前不可检测".to_string()));
+        }
+        let now = self.clock.now();
+        if upload.expires_at <= now {
+            return Err(AppError::Gone("上传会话已过期".to_string()));
+        }
+        let parts = self.store.list_upload_parts(session_id).await?;
+        let numbers = validate_upload_parts(&upload, &parts)?;
+        let stored = self.blobs.checksum_upload(session_id, &numbers).await?;
+        if stored.size_bytes != upload.size_bytes {
+            return Err(AppError::BadRequest("分片总大小与声明不一致".to_string()));
+        }
+        self.store
+            .set_upload_checksum(owner_id, session_id, &stored.checksum_sha256, now)
+            .await?;
+        self.store
+            .check_upload_conflicts(
+                owner_id,
+                space,
+                upload.parent_id.as_deref(),
+                &upload.name,
+                upload.size_bytes,
+                &stored.checksum_sha256,
+            )
+            .await
+    }
+
+    pub async fn complete_upload(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        session_id: &str,
+        policy: UploadConflictPolicy,
+    ) -> Result<UploadFinalizeResult, AppError> {
+        let upload = self.upload_session(owner_id, space, session_id).await?;
+        if upload.state == "completed" {
+            if let Some(node_id) = upload.result_node_id
+                && let Some(node) = self.store.get_node(owner_id, &node_id, false).await?
+                && node.space == space
+            {
+                return Ok(UploadFinalizeResult {
+                    renamed: node.name != upload.name,
+                    node,
+                    blob_reused: false,
+                    overwritten: false,
+                });
+            }
+            return Err(AppError::Conflict("上传已完成但结果不可用".to_string()));
+        }
+        if upload.state != "initialized" {
+            return Err(AppError::Conflict("上传会话当前不可完成".to_string()));
+        }
+        if upload.expires_at <= self.clock.now() {
+            return Err(AppError::Gone("上传会话已过期".to_string()));
+        }
+
+        let parts = self.store.list_upload_parts(session_id).await?;
+        let numbers = validate_upload_parts(&upload, &parts)?;
+
+        let blob_id = new_id();
+        let storage_key = format!("blobs/{blob_id}");
+        let stored = self
+            .blobs
+            .assemble_upload(session_id, &numbers, &storage_key)
+            .await?;
+        if stored.size_bytes != upload.size_bytes {
+            let _ = self.blobs.delete(&storage_key).await;
+            return Err(AppError::Internal("合并后的对象大小不一致".to_string()));
+        }
+        let blob = NewBlob {
+            id: blob_id,
+            storage_key,
+            size_bytes: stored.size_bytes,
+            checksum_sha256: stored.checksum_sha256,
+        };
+        let result = self
+            .store
+            .finalize_upload(owner_id, session_id, &blob, policy, self.clock.now())
+            .await;
+        match result {
+            Ok(result) => {
+                if result.blob_reused
+                    && let Err(error) = self.blobs.delete(&blob.storage_key).await
+                {
+                    tracing::warn!(%error, key = %blob.storage_key, "删除重复合并对象失败");
+                }
+                if let Err(error) = self.blobs.discard_upload(session_id).await {
+                    tracing::warn!(%error, %session_id, "清理已完成上传暂存失败");
+                }
+                Ok(result)
+            }
+            Err(error) => {
+                let _ = self.blobs.delete(&blob.storage_key).await;
+                Err(error)
+            }
+        }
+    }
+
+    pub async fn cancel_upload(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        session_id: &str,
+    ) -> Result<(), AppError> {
+        let Some(upload) = self.store.get_upload(owner_id, session_id).await? else {
+            return Ok(());
+        };
+        if upload.space != space {
+            return Ok(());
+        }
+        let result = self
+            .store
+            .cancel_upload(owner_id, session_id, self.clock.now())
+            .await?;
+        if result.is_some() {
+            self.blobs.discard_upload(session_id).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn open_file(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        range: Option<(u64, Option<u64>)>,
+    ) -> Result<OpenedFile, AppError> {
+        let file = self
+            .store
+            .get_file_info(owner_id, node_id, false)
+            .await?
+            .ok_or_else(|| AppError::NotFound("文件不存在".to_string()))?;
+        if file.node.space != space {
+            return Err(AppError::NotFound("文件不存在".to_string()));
+        }
+        self.open_blob_file(file, range).await
+    }
+
+    async fn open_blob_file(
+        &self,
+        file: rdrive_domain::FileInfo,
+        range: Option<(u64, Option<u64>)>,
+    ) -> Result<OpenedFile, AppError> {
+        let size = u64::try_from(file.blob.size_bytes)
+            .map_err(|_| AppError::Internal("对象大小无效".to_string()))?;
+        let (start, end) = resolve_range(range, size)?;
+        let len = end.saturating_sub(start);
+        let reader = self.blobs.open(&file.blob.storage_key, start, len).await?;
+        Ok(OpenedFile {
+            content_type: file.node.mime_type.clone(),
+            node: file.node,
+            range_start: start,
+            range_len: len,
+            total_size: size,
+            reader,
+        })
+    }
+
+    pub async fn open_derivative(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        profile: &str,
+        range: Option<(u64, Option<u64>)>,
+    ) -> Result<OpenedFile, AppError> {
+        if !matches!(
+            profile,
+            "preview_web" | "thumb_sm" | "thumb_md" | "motion_preview" | "motion_poster"
+        ) {
+            return Err(AppError::BadRequest("未知的派生资源类型".to_string()));
+        }
+        let file = self
+            .store
+            .get_file_info(owner_id, node_id, false)
+            .await?
+            .ok_or_else(|| AppError::NotFound("文件不存在".to_string()))?;
+        if file.node.space != space {
+            return Err(AppError::NotFound("文件不存在".to_string()));
+        }
+        let derivative = self
+            .store
+            .get_derivative(owner_id, space, node_id, profile)
+            .await?
+            .ok_or_else(|| AppError::NotFound("派生资源尚未生成".to_string()))?;
+        let size = u64::try_from(derivative.size_bytes)
+            .map_err(|_| AppError::Internal("派生对象大小无效".to_string()))?;
+        let (start, end) = resolve_range(range, size)?;
+        let len = end.saturating_sub(start);
+        let reader = self.blobs.open(&derivative.storage_key, start, len).await?;
+        Ok(OpenedFile {
+            content_type: derivative.mime_type,
+            node: file.node,
+            range_start: start,
+            range_len: len,
+            total_size: size,
+            reader,
+        })
+    }
+
+    pub async fn create_link(
+        &self,
+        owner_id: &str,
+        input: CreateLink,
+    ) -> Result<AccessLink, AppError> {
+        let node = self
+            .get_node(owner_id, NodeSpace::Default, &input.node_id)
+            .await?;
+        if node.kind != NodeKind::File {
+            return Err(AppError::BadRequest("当前版本仅支持分享文件".to_string()));
+        }
+        let now = self.clock.now();
+        if let Some(expires_at) = input.expires_at
+            && expires_at <= now
+        {
+            return Err(AppError::BadRequest("过期时间必须晚于当前时间".to_string()));
+        }
+        if input.max_views.is_some_and(|value| value <= 0)
+            || input.max_downloads.is_some_and(|value| value <= 0)
+        {
+            return Err(AppError::BadRequest("访问次数上限必须大于零".to_string()));
+        }
+        let permissions = normalize_permissions(input.permissions);
+        let password_hash = match input.password.as_deref().filter(|value| !value.is_empty()) {
+            Some(password) => Some(self.hasher.hash(password).await?),
+            None => None,
+        };
+        let link = AccessLink {
+            id: new_id(),
+            token: random_token(24),
+            owner_id: owner_id.to_string(),
+            target_node_id: node.id,
+            target_name: node.name,
+            capabilities: permissions.join(","),
+            password_hash,
+            expires_at: input.expires_at,
+            max_views: input.max_views,
+            max_downloads: input.max_downloads,
+            view_count: 0,
+            download_count: 0,
+            status: "active".to_string(),
+            created_at: now,
+            last_accessed_at: None,
+        };
+        self.store.insert_access_link(&link).await
+    }
+
+    pub async fn list_links(&self, owner_id: &str) -> Result<Vec<AccessLink>, AppError> {
+        self.store.list_access_links(owner_id).await
+    }
+
+    pub async fn revoke_link(&self, owner_id: &str, link_id: &str) -> Result<(), AppError> {
+        self.store
+            .revoke_access_link(owner_id, link_id, self.clock.now())
+            .await
+    }
+
+    pub async fn public_link_info(&self, token: &str) -> Result<PublicLinkView, AppError> {
+        let now = self.clock.now();
+        let link = self.active_link(token, now).await?;
+        let locked = link.password_hash.is_some();
+        if !locked && !self.store.increment_link_view(&link.id, now).await? {
+            return Err(AppError::Gone("访问次数已用尽".to_string()));
+        }
+        let file = self
+            .store
+            .get_file_info(&link.owner_id, &link.target_node_id, true)
+            .await?
+            .ok_or_else(|| AppError::NotFound("分享的文件不存在".to_string()))?;
+        if file.node.space != NodeSpace::Default {
+            return Err(AppError::NotFound("分享的文件不存在".to_string()));
+        }
+        let mut view = link_view(link, locked);
+        view.size_bytes = file.blob.size_bytes;
+        view.mime_type = file.node.mime_type;
+        Ok(view)
+    }
+
+    pub async fn unlock_link(&self, token: &str, password: &str) -> Result<UnlockGrant, AppError> {
+        let now = self.clock.now();
+        let link = self.active_link(token, now).await?;
+        let hash = link
+            .password_hash
+            .as_deref()
+            .ok_or_else(|| AppError::BadRequest("该链接不需要密码".to_string()))?;
+        if !self.hasher.verify(password, hash).await? {
+            return Err(AppError::Forbidden("访问密码错误".to_string()));
+        }
+        if !self.store.increment_link_view(&link.id, now).await? {
+            return Err(AppError::Gone("访问次数已用尽".to_string()));
+        }
+        let grant_token = random_token(32);
+        let expires_at = now + Duration::minutes(self.config.grant_ttl_minutes);
+        self.store
+            .create_access_grant(
+                &new_id(),
+                &link.id,
+                &token_hash(&grant_token),
+                expires_at,
+                now,
+            )
+            .await?;
+        Ok(UnlockGrant {
+            token: grant_token,
+            expires_at,
+        })
+    }
+
+    pub async fn open_public_file(
+        &self,
+        token: &str,
+        grant: Option<&str>,
+        range: Option<(u64, Option<u64>)>,
+    ) -> Result<OpenedFile, AppError> {
+        let now = self.clock.now();
+        let link = self.active_link(token, now).await?;
+        if link.password_hash.is_some() {
+            let grant = grant.ok_or(AppError::Unauthorized)?;
+            if !self
+                .store
+                .validate_access_grant(&link.id, &token_hash(grant), now)
+                .await?
+            {
+                return Err(AppError::Unauthorized);
+            }
+        }
+        if link.capabilities.split(',').all(|item| item != "download") {
+            return Err(AppError::Forbidden("该链接未授予下载权限".to_string()));
+        }
+        if !self.store.increment_link_download(&link.id, now).await? {
+            return Err(AppError::Gone("下载次数已用尽".to_string()));
+        }
+        let file = self
+            .store
+            .get_file_info(&link.owner_id, &link.target_node_id, true)
+            .await?
+            .ok_or_else(|| AppError::NotFound("分享的文件不存在".to_string()))?;
+        if file.node.space != NodeSpace::Default {
+            return Err(AppError::NotFound("分享的文件不存在".to_string()));
+        }
+        self.open_blob_file(file, range).await
+    }
+
+    async fn active_link(&self, token: &str, now: DateTime<Utc>) -> Result<AccessLink, AppError> {
+        let link = self
+            .store
+            .access_link(token)
+            .await?
+            .ok_or_else(|| AppError::NotFound("访问链接不存在".to_string()))?;
+        if link.status != "active" {
+            return Err(AppError::Gone("访问链接已失效".to_string()));
+        }
+        if link.expires_at.is_some_and(|expires_at| expires_at <= now) {
+            return Err(AppError::Gone("访问链接已过期".to_string()));
+        }
+        Ok(link)
+    }
+
+    pub async fn list_media(
+        &self,
+        owner_id: &str,
+        asset_kind: Option<&str>,
+    ) -> Result<Vec<MediaAsset>, AppError> {
+        self.store.list_media(owner_id, asset_kind).await
+    }
+
+    pub async fn get_media_metadata(
+        &self,
+        owner_id: &str,
+        node_id: &str,
+    ) -> Result<MediaMetadataView, AppError> {
+        self.store
+            .get_media_metadata(owner_id, node_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("媒体文件不存在".to_string()))
+    }
+
+    pub async fn process_pending_media(&self, limit: i64) -> Result<usize, AppError> {
+        let jobs = self.store.claim_media_jobs(limit, self.clock.now()).await?;
+        let mut completed = 0;
+        for job in jobs {
+            match self.process_media_job(&job).await {
+                Ok(()) => completed += 1,
+                Err(error) => {
+                    tracing::warn!(%error, asset_id = %job.asset_id, "媒体处理失败");
+                    let _ = self
+                        .store
+                        .fail_media_processing(
+                            &job.asset_id,
+                            &job.node_version_id,
+                            job.attempt,
+                            "failed",
+                            &error.to_string(),
+                            self.clock.now(),
+                        )
+                        .await;
+                    completed += 1;
+                }
+            }
+        }
+        Ok(completed)
+    }
+
+    async fn process_media_job(
+        &self,
+        job: &crate::models::MediaProcessingJob,
+    ) -> Result<(), AppError> {
+        let file = self
+            .store
+            .get_file_info(&job.owner_id, &job.primary_file_id, false)
+            .await?
+            .ok_or_else(|| AppError::NotFound("待处理的媒体文件不存在".to_string()))?;
+        if file.node.space != NodeSpace::Default {
+            return Err(AppError::NotFound("待处理的媒体文件不存在".to_string()));
+        }
+        let workspace = tempfile::tempdir()
+            .map_err(|error| AppError::Internal(format!("创建媒体处理目录失败: {error}")))?;
+        let work_dir = workspace.path().to_path_buf();
+        let extension = media_file_extension(&file.node.name, &file.node.mime_type);
+        let source_path = work_dir.join(format!("source.{extension}"));
+        self.blobs
+            .copy_to_path(&file.blob.storage_key, &source_path)
+            .await?;
+
+        let motion_node = if let Some(motion_node_id) = &job.motion_node_id {
+            self.store
+                .get_node(&job.owner_id, motion_node_id, false)
+                .await?
+        } else if job.mime_type.to_lowercase().starts_with("image/") {
+            self.store
+                .find_live_photo_motion(&job.owner_id, &job.primary_file_id, &file.node.name)
+                .await?
+        } else {
+            None
+        };
+        let motion_source = if let Some(node) = motion_node.as_ref() {
+            let info = self
+                .store
+                .get_file_info(&job.owner_id, &node.id, false)
+                .await?
+                .ok_or_else(|| AppError::NotFound("实况动态文件不存在".to_string()))?;
+            let extension = media_file_extension(&info.node.name, &info.node.mime_type);
+            let motion_path = work_dir.join(format!("motion-source.{extension}"));
+            self.blobs
+                .copy_to_path(&info.blob.storage_key, &motion_path)
+                .await?;
+            Some(MotionSourceInput {
+                path: motion_path,
+                mime_type: info.node.mime_type.clone(),
+                name: info.node.name.clone(),
+            })
+        } else {
+            None
+        };
+
+        let result = self
+            .media
+            .process(MediaProcessInput {
+                work_dir: work_dir.clone(),
+                source_path,
+                name: file.node.name.clone(),
+                mime_type: file.node.mime_type.clone(),
+                motion_source,
+            })
+            .await?;
+
+        let mut derivatives: Vec<CompletedDerivative> =
+            Vec::with_capacity(result.derivatives.len());
+        let mut uploaded_keys: Vec<String> = Vec::with_capacity(result.derivatives.len());
+        for derivative in result.derivatives {
+            let storage_key = format!("derivatives/{}/{}.bin", job.owner_id, new_id());
+            let stored = match self.blobs.put_file(&storage_key, &derivative.path).await {
+                Ok(stored) => stored,
+                Err(error) => {
+                    for key in &uploaded_keys {
+                        let _ = self.blobs.delete(key).await;
+                    }
+                    return Err(error);
+                }
+            };
+            uploaded_keys.push(storage_key.clone());
+            derivatives.push(CompletedDerivative {
+                profile: derivative.profile,
+                storage_key,
+                mime_type: derivative.mime_type,
+                width: derivative.width,
+                height: derivative.height,
+                duration_ms: derivative.duration_ms,
+                size_bytes: stored.size_bytes,
+                checksum_sha256: stored.checksum_sha256,
+            });
+        }
+
+        let has_motion = derivatives
+            .iter()
+            .any(|derivative| derivative.profile == "motion_preview");
+        let completed = CompletedMediaProcessing {
+            asset_id: job.asset_id.clone(),
+            owner_id: job.owner_id.clone(),
+            node_id: job.primary_file_id.clone(),
+            node_version_id: job.node_version_id.clone(),
+            attempt: job.attempt,
+            status: result.status,
+            error: result.error,
+            subtype: has_motion.then_some(result.subtype).flatten(),
+            motion_source: has_motion.then_some(result.motion_source).flatten(),
+            motion_node_id: has_motion
+                .then(|| motion_node.map(|node| node.id))
+                .flatten(),
+            width: result.width,
+            height: result.height,
+            motion_duration_ms: has_motion.then_some(result.motion_duration_ms).flatten(),
+            metadata_status: result.metadata_status,
+            metadata_error: result.metadata_error,
+            metadata: result.metadata,
+            derivatives,
+        };
+        let applied = match self
+            .store
+            .complete_media_processing(&completed, self.clock.now())
+            .await
+        {
+            Ok(applied) => applied,
+            Err(error) => {
+                for key in &uploaded_keys {
+                    let _ = self.blobs.delete(key).await;
+                }
+                return Err(error);
+            }
+        };
+        if !applied {
+            for key in &uploaded_keys {
+                let _ = self.blobs.delete(key).await;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn list_collections(&self, owner_id: &str) -> Result<Vec<Collection>, AppError> {
+        self.store.list_collections(owner_id).await
+    }
+
+    pub async fn create_collection(
+        &self,
+        owner_id: &str,
+        input: CollectionInput,
+    ) -> Result<Collection, AppError> {
+        let name = clean_collection_name(&input.name)?;
+        let description = input
+            .description
+            .trim()
+            .chars()
+            .take(500)
+            .collect::<String>();
+        self.store
+            .create_collection(owner_id, &new_id(), &name, &description, self.clock.now())
+            .await
+    }
+
+    pub async fn add_collection_item(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+        node_id: &str,
+    ) -> Result<(), AppError> {
+        self.store
+            .add_collection_item(owner_id, collection_id, node_id, self.clock.now())
+            .await
+    }
+
+    pub async fn remove_collection_item(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+        node_id: &str,
+    ) -> Result<(), AppError> {
+        self.store
+            .remove_collection_item(owner_id, collection_id, node_id, self.clock.now())
+            .await
+    }
+
+    pub async fn list_collection_items(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+    ) -> Result<Vec<MediaAsset>, AppError> {
+        self.store
+            .list_collection_items(owner_id, collection_id)
+            .await
+    }
+
+    pub async fn create_document(
+        &self,
+        owner_id: &str,
+        input: DocumentInput,
+    ) -> Result<Document, AppError> {
+        self.ensure_document_size(&input.content)?;
+        let (name, mime_type, language) = document_metadata(&input.name, input.language.as_deref());
+        let blob = self
+            .write_document_blob(input.content.as_bytes().to_vec())
+            .await?;
+        let node = self
+            .store
+            .create_document_file(
+                owner_id,
+                &new_id(),
+                input.parent_id.as_deref(),
+                &clean_name(&name),
+                &mime_type,
+                &blob,
+                self.clock.now(),
+            )
+            .await;
+        match node {
+            Ok(node) => Ok(Document {
+                node,
+                language,
+                content: input.content,
+                etag: blob.checksum_sha256,
+            }),
+            Err(error) => {
+                let _ = self.blobs.delete(&blob.storage_key).await;
+                Err(error)
+            }
+        }
+    }
+
+    pub async fn get_document(&self, owner_id: &str, node_id: &str) -> Result<Document, AppError> {
+        let file = self
+            .store
+            .get_file_info(owner_id, node_id, false)
+            .await?
+            .ok_or_else(|| AppError::NotFound("文档不存在".to_string()))?;
+        if file.node.space != NodeSpace::Default {
+            return Err(AppError::NotFound("文档不存在".to_string()));
+        }
+        if !is_text_mime(&file.node.mime_type) {
+            return Err(AppError::BadRequest("该文件不是文本文档".to_string()));
+        }
+        let mut reader = self
+            .blobs
+            .open(&file.blob.storage_key, 0, file.blob.size_bytes as u64)
+            .await?;
+        let mut content = String::new();
+        reader
+            .read_to_string(&mut content)
+            .await
+            .map_err(|error| AppError::Internal(format!("读取文档失败: {error}")))?;
+        let language = language_for(&file.node.name, &file.node.mime_type);
+        Ok(Document {
+            node: file.node,
+            language,
+            content,
+            etag: file.blob.checksum_sha256,
+        })
+    }
+
+    pub async fn save_document(
+        &self,
+        owner_id: &str,
+        node_id: &str,
+        content: &str,
+        expected_etag: Option<&str>,
+    ) -> Result<Document, AppError> {
+        self.ensure_document_size(content)?;
+        let current = self.get_document(owner_id, node_id).await?;
+        if let Some(expected) = expected_etag
+            && expected.trim_matches('"') != current.etag
+        {
+            return Err(AppError::PreconditionFailed(
+                "文档已被其他客户端修改".to_string(),
+            ));
+        }
+        let blob = self
+            .write_document_blob(content.as_bytes().to_vec())
+            .await?;
+        let node = self
+            .store
+            .replace_file_version(
+                owner_id,
+                node_id,
+                &current.node.mime_type,
+                &blob,
+                self.clock.now(),
+            )
+            .await;
+        match node {
+            Ok(node) => Ok(Document {
+                language: language_for(&node.name, &node.mime_type),
+                node,
+                content: content.to_string(),
+                etag: blob.checksum_sha256,
+            }),
+            Err(error) => {
+                let _ = self.blobs.delete(&blob.storage_key).await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn write_document_blob(&self, bytes: Vec<u8>) -> Result<NewBlob, AppError> {
+        let id = new_id();
+        let storage_key = format!("blobs/{id}");
+        let stored = self
+            .blobs
+            .put_bytes(&storage_key, Bytes::from(bytes))
+            .await?;
+        Ok(NewBlob {
+            id,
+            storage_key,
+            size_bytes: stored.size_bytes,
+            checksum_sha256: stored.checksum_sha256,
+        })
+    }
+
+    fn ensure_document_size(&self, content: &str) -> Result<(), AppError> {
+        if content.len() as i64 > self.config.max_document_bytes {
+            return Err(AppError::PayloadTooLarge("文档超过大小限制".to_string()));
+        }
+        Ok(())
+    }
+
+    pub async fn create_pairing_code(
+        &self,
+        owner_id: &str,
+    ) -> Result<(String, DateTime<Utc>), AppError> {
+        let now = self.clock.now();
+        let code = random_code(8);
+        let expires_at = now + Duration::minutes(self.config.pairing_ttl_minutes);
+        self.store
+            .create_pairing(owner_id, &token_hash(&code), expires_at, now)
+            .await?;
+        Ok((code, expires_at))
+    }
+
+    pub async fn list_devices(&self, owner_id: &str) -> Result<Vec<Device>, AppError> {
+        self.store.list_devices(owner_id).await
+    }
+
+    pub async fn pair_device(&self, input: PairDeviceInput) -> Result<DeviceSession, AppError> {
+        let now = self.clock.now();
+        let device_id = new_id();
+        let token = random_token(32);
+        let device = Device {
+            id: device_id.clone(),
+            owner_id: String::new(),
+            name: clean_name(&input.name),
+            platform: input.platform.trim().chars().take(64).collect(),
+            app_version: input.app_version.trim().chars().take(64).collect(),
+            status: "active".to_string(),
+            last_seen_at: Some(now),
+            created_at: now,
+        };
+        let owner_id = self
+            .store
+            .exchange_pairing(
+                &token_hash(&input.code.trim().to_uppercase()),
+                &device,
+                &new_id(),
+                &token_hash(&token),
+                now,
+            )
+            .await?
+            .ok_or(AppError::Unauthorized)?;
+        Ok(DeviceSession {
+            token,
+            device: Device { owner_id, ..device },
+        })
+    }
+
+    pub async fn authenticate_device(&self, token: &str) -> Result<Device, AppError> {
+        self.store
+            .device_by_credential(&token_hash(token), self.clock.now())
+            .await?
+            .ok_or(AppError::Unauthorized)
+    }
+
+    pub async fn create_sync_profile(
+        &self,
+        device: &Device,
+        input: SyncProfileInput,
+    ) -> Result<SyncProfile, AppError> {
+        let name = clean_collection_name(&input.name)?;
+        let profile = SyncProfile {
+            id: new_id(),
+            device_id: device.id.clone(),
+            name,
+            scope_type: input.scope_type,
+            scope_id: input.scope_id,
+            direction: input.direction,
+            delete_policy: input.delete_policy,
+            conflict_policy: input.conflict_policy,
+            enabled: input.enabled,
+            created_at: self.clock.now(),
+        };
+        self.store.create_sync_profile(&profile).await
+    }
+
+    pub async fn list_sync_profiles(&self, device: &Device) -> Result<Vec<SyncProfile>, AppError> {
+        self.store
+            .list_sync_profiles(&device.owner_id, &device.id)
+            .await
+    }
+
+    pub async fn revoke_device(&self, owner_id: &str, device_id: &str) -> Result<(), AppError> {
+        self.store
+            .revoke_device(owner_id, device_id, self.clock.now())
+            .await
+    }
+
+    pub async fn sync_bootstrap(&self, device: &Device) -> Result<SyncBootstrap, AppError> {
+        let (cursor, nodes, collections) =
+            self.store.sync_bootstrap_snapshot(&device.owner_id).await?;
+        Ok(SyncBootstrap {
+            cursor,
+            nodes,
+            collections,
+        })
+    }
+
+    pub async fn sync_delta(
+        &self,
+        device: &Device,
+        after: i64,
+        limit: i64,
+    ) -> Result<SyncDelta, AppError> {
+        if after < 0 {
+            return Err(AppError::BadRequest("同步游标无效".to_string()));
+        }
+        let limit = limit.clamp(1, 1000);
+        let changes = self
+            .store
+            .sync_changes(&device.owner_id, after, limit + 1)
+            .await?
+            .ok_or_else(|| AppError::ResyncRequired("同步游标已过期".to_string()))?;
+        let has_more = changes.len() as i64 > limit;
+        let changes = changes.into_iter().take(limit as usize).collect::<Vec<_>>();
+        let cursor = changes.last().map_or(after, |change| change.seq);
+        Ok(SyncDelta {
+            cursor,
+            changes,
+            has_more,
+        })
+    }
+
+    pub async fn apply_sync_mutations(
+        &self,
+        device: &Device,
+        mutations: &[SyncMutation],
+    ) -> Result<Vec<SyncApplyResult>, AppError> {
+        if mutations.len() > 200 {
+            return Err(AppError::BadRequest(
+                "单批同步命令不能超过 200 条".to_string(),
+            ));
+        }
+        let now = self.clock.now();
+        let mut results = Vec::with_capacity(mutations.len());
+        for mutation in mutations {
+            if mutation.mutation_id.trim().is_empty() {
+                return Err(AppError::BadRequest("mutation_id 不能为空".to_string()));
+            }
+            results.push(
+                self.store
+                    .apply_sync_mutation(&device.owner_id, &device.id, mutation, now)
+                    .await?,
+            );
+        }
+        Ok(results)
+    }
+
+    pub async fn cleanup(&self) -> Result<CleanupReport, AppError> {
+        let mut report = self.store.cleanup(self.clock.now()).await?;
+        let keys = report.orphan_object_keys.clone();
+        let mut deleted_keys = Vec::with_capacity(keys.len());
+        for key in &keys {
+            match self.blobs.delete(key).await {
+                Ok(()) => deleted_keys.push(key.clone()),
+                Err(error) => tracing::warn!(%error, %key, "删除孤立对象失败"),
+            }
+        }
+        report.removed_blobs = self.store.confirm_blob_deletions(&deleted_keys).await?;
+        for session_id in &report.expired_upload_ids {
+            if let Err(error) = self.blobs.discard_upload(session_id).await {
+                tracing::warn!(%error, %session_id, "清理过期上传暂存失败");
+            }
+        }
+        report.orphan_object_keys.clear();
+        report.expired_upload_ids.clear();
+        Ok(report)
+    }
+}
+
+fn validate_upload_parts(
+    upload: &UploadSession,
+    parts: &[UploadPart],
+) -> Result<Vec<i64>, AppError> {
+    if parts.len() as i64 != upload.part_count {
+        return Err(AppError::Conflict("仍有分片未上传".to_string()));
+    }
+    let mut numbers = parts.iter().map(|part| part.part_no).collect::<Vec<_>>();
+    numbers.sort_unstable();
+    numbers.dedup();
+    if numbers.len() as i64 != upload.part_count
+        || numbers.first().copied() != Some(1)
+        || numbers.last().copied() != Some(upload.part_count)
+    {
+        return Err(AppError::Conflict("分片不完整".to_string()));
+    }
+    if parts.iter().map(|part| part.size_bytes).sum::<i64>() != upload.size_bytes {
+        return Err(AppError::BadRequest("分片总大小与声明不一致".to_string()));
+    }
+    for part in parts {
+        let is_last = part.part_no == upload.part_count;
+        if !is_last && part.size_bytes != upload.chunk_size {
+            return Err(AppError::BadRequest("非末尾分片大小不正确".to_string()));
+        }
+    }
+    Ok(numbers)
+}
+
+fn normalize_upload_mime(name: &str, supplied: &str) -> String {
+    let supplied = supplied.trim().to_lowercase();
+    if (supplied.is_empty() || supplied == "application/octet-stream")
+        && let Some(inferred) = mime_from_filename(name)
+    {
+        return inferred.to_string();
+    }
+    match supplied.as_str() {
+        "image/heic-sequence" => "image/heic".to_string(),
+        "image/heif-sequence" => "image/heif".to_string(),
+        "" | "application/octet-stream" => "application/octet-stream".to_string(),
+        _ => supplied,
+    }
+}
+
+fn mime_from_filename(name: &str) -> Option<&'static str> {
+    let extension = name.rsplit_once('.')?.1.to_lowercase();
+    match extension.as_str() {
+        "heic" => Some("image/heic"),
+        "heif" => Some("image/heif"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "png" => Some("image/png"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "avif" => Some("image/avif"),
+        "svg" => Some("image/svg+xml"),
+        "bmp" => Some("image/bmp"),
+        "tif" | "tiff" => Some("image/tiff"),
+        "mov" => Some("video/quicktime"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "mkv" => Some("video/x-matroska"),
+        "avi" => Some("video/x-msvideo"),
+        "mp3" => Some("audio/mpeg"),
+        "m4a" => Some("audio/mp4"),
+        "aac" => Some("audio/aac"),
+        "flac" => Some("audio/flac"),
+        "wav" => Some("audio/wav"),
+        "ogg" => Some("audio/ogg"),
+        "opus" => Some("audio/opus"),
+        _ => None,
+    }
+}
+
+fn media_file_extension(name: &str, mime_type: &str) -> String {
+    if let Some((_, extension)) = name.rsplit_once('.') {
+        let lowered = extension.to_lowercase();
+        if !lowered.is_empty()
+            && lowered.len() <= 8
+            && lowered
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric())
+        {
+            return lowered;
+        }
+    }
+    match mime_type.to_lowercase().as_str() {
+        "image/heic" => "heic",
+        "image/heif" => "heif",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "video/quicktime" | "video/mov" => "mov",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "audio/mpeg" => "mp3",
+        "audio/mp4" => "m4a",
+        _ => "bin",
+    }
+    .to_string()
+}
+
+fn link_view(link: AccessLink, locked: bool) -> PublicLinkView {
+    let permissions = link
+        .capabilities
+        .split(',')
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    PublicLinkView {
+        token: link.token,
+        file_name: link.target_name,
+        size_bytes: 0,
+        mime_type: String::new(),
+        locked,
+        expires_at: link.expires_at,
+        permissions,
+    }
+}
+
+fn normalize_permissions(input: Option<Vec<String>>) -> Vec<String> {
+    let mut result = Vec::new();
+    for permission in input.unwrap_or_else(|| vec!["preview".to_string(), "download".to_string()]) {
+        let value = permission.trim().to_lowercase();
+        if (value == "preview" || value == "download") && !result.contains(&value) {
+            result.push(value);
+        }
+    }
+    if result.is_empty() {
+        result.push("preview".to_string());
+    }
+    result
+}
+
+fn resolve_range(range: Option<(u64, Option<u64>)>, size: u64) -> Result<(u64, u64), AppError> {
+    let Some((start, requested_end)) = range else {
+        return Ok((0, size));
+    };
+    if start >= size && size > 0 {
+        return Err(AppError::BadRequest("Range 起点超出文件大小".to_string()));
+    }
+    let end = requested_end
+        .map(|value| value.saturating_add(1).min(size))
+        .unwrap_or(size);
+    if end < start {
+        return Err(AppError::BadRequest("Range 无效".to_string()));
+    }
+    Ok((start, end))
+}
+
+fn validate_username(value: &str) -> Result<String, AppError> {
+    let value = value.trim();
+    let valid = (3..=64).contains(&value.len())
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "_-".contains(character));
+    if !valid {
+        return Err(AppError::BadRequest(
+            "用户名需为 3-64 位字母、数字、下划线或连字符".to_string(),
+        ));
+    }
+    Ok(value.to_string())
+}
+
+fn validate_password(value: &str) -> Result<(), AppError> {
+    if value.chars().count() < 8 || value.len() > 256 {
+        return Err(AppError::BadRequest(
+            "密码长度需为 8-256 个字符".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn clean_collection_name(value: &str) -> Result<String, AppError> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().count() > 100 {
+        return Err(AppError::BadRequest("名称需为 1-100 个字符".to_string()));
+    }
+    Ok(value.to_string())
+}
+
+fn document_metadata(name: &str, language: Option<&str>) -> (String, String, String) {
+    let lower = name.to_lowercase();
+    let (extension, mime, inferred) = if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        ("md", "text/markdown", "markdown")
+    } else if lower.ends_with(".json") {
+        ("json", "application/json", "json")
+    } else if lower.ends_with(".toml") {
+        ("toml", "text/plain", "toml")
+    } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+        ("yaml", "text/plain", "yaml")
+    } else if lower.ends_with(".rs") {
+        ("rs", "text/plain", "rust")
+    } else if lower.ends_with(".ts") || lower.ends_with(".tsx") {
+        ("ts", "text/plain", "typescript")
+    } else if lower.ends_with(".js") || lower.ends_with(".jsx") {
+        ("js", "text/plain", "javascript")
+    } else if lower.ends_with(".py") {
+        ("py", "text/plain", "python")
+    } else {
+        match language
+            .unwrap_or("markdown")
+            .trim()
+            .to_lowercase()
+            .as_str()
+        {
+            "rust" | "rs" => ("rs", "text/plain", "rust"),
+            "typescript" | "ts" => ("ts", "text/plain", "typescript"),
+            "javascript" | "js" => ("js", "text/plain", "javascript"),
+            "python" | "py" => ("py", "text/plain", "python"),
+            "json" => ("json", "application/json", "json"),
+            "toml" => ("toml", "text/plain", "toml"),
+            "yaml" | "yml" => ("yaml", "text/plain", "yaml"),
+            "text" | "plaintext" => ("txt", "text/plain", "text"),
+            _ => ("md", "text/markdown", "markdown"),
+        }
+    };
+    let name = if name.to_lowercase().ends_with(&format!(".{extension}")) {
+        name.to_string()
+    } else {
+        format!("{name}.{extension}")
+    };
+    let language = language
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(inferred)
+        .to_lowercase();
+    (name, mime.to_string(), language)
+}
+
+fn language_for(name: &str, mime: &str) -> String {
+    let lower = name.to_lowercase();
+    if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        "markdown".to_string()
+    } else if lower.ends_with(".json") || mime == "application/json" {
+        "json".to_string()
+    } else if lower.ends_with(".rs") {
+        "rust".to_string()
+    } else if lower.ends_with(".ts") || lower.ends_with(".tsx") {
+        "typescript".to_string()
+    } else if lower.ends_with(".js") || lower.ends_with(".jsx") {
+        "javascript".to_string()
+    } else if lower.ends_with(".py") {
+        "python".to_string()
+    } else if lower.ends_with(".toml") {
+        "toml".to_string()
+    } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+        "yaml".to_string()
+    } else {
+        "text".to_string()
+    }
+}
+
+fn token_hash(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+fn new_id() -> String {
+    Uuid::now_v7().to_string()
+}
+
+fn random_token(bytes: usize) -> String {
+    let mut buffer = vec![0_u8; bytes];
+    OsRng.fill_bytes(&mut buffer);
+    hex::encode(buffer)
+}
+
+fn random_code(length: usize) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut result = String::with_capacity(length);
+    while result.len() < length {
+        let mut byte = [0_u8; 1];
+        OsRng.fill_bytes(&mut byte);
+        if let Some(character) = ALPHABET.get(byte[0] as usize % ALPHABET.len()) {
+            result.push(*character as char);
+        }
+    }
+    result
+}

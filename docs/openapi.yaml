@@ -1,0 +1,1694 @@
+openapi: 3.1.0
+info:
+  title: rdrive API
+  version: 0.2.0
+  description: |
+    rdrive v0.2 的语言无关 HTTP 契约。Web 与 Flutter 客户端使用同一组资源、
+    错误包络和同步语义。浏览器使用 HttpOnly Cookie；原生客户端可使用
+    Authorization: Bearer，文件接口接受登录会话或已配对设备凭据。
+    所有节点属于 default 或 private 两个隔离空间：工作台、媒体、分享、文档、
+    默认回收站与设备同步只处理 default；private 只能通过 /vault/* 并在持有
+    独立密码换取的短期 grant 时访问，且不进入设备同步。
+servers:
+  - url: /api/v1
+    description: 当前 rdrive 实例
+security:
+  - cookieAuth: []
+  - bearerAuth: []
+tags:
+  - name: auth
+  - name: files
+  - name: uploads
+  - name: sharing
+  - name: media
+  - name: documents
+  - name: sync
+  - name: vault
+
+paths:
+  /health:
+    get:
+      summary: 存活检查
+      security: []
+      responses:
+        "200":
+          description: 服务正常
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, version]
+                properties:
+                  status: { const: ok }
+                  version: { type: string }
+  /capabilities:
+    get:
+      summary: 功能与限制协商
+      security: []
+      responses:
+        "200":
+          description: 服务端能力和限制
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  api_version: { const: v1 }
+                  server_version: { type: string }
+                  features:
+                    type: object
+                    properties:
+                      uploads:
+                        type: array
+                        items: { type: string }
+                        example: [multipart, resumable, streaming, dedup, conflict_policy]
+                      shares:
+                        type: array
+                        items: { type: string }
+                      gallery:
+                        type: array
+                        items: { type: string }
+                      documents:
+                        type: array
+                        items: { type: string }
+                      sync:
+                        type: array
+                        items: { type: string }
+                      workspace:
+                        type: array
+                        items: { type: string }
+                        example: [files, gallery, videos, music, snippets]
+                      vault:
+                        type: array
+                        items: { type: string }
+                        example: [independent_password, session_grants, isolated_space]
+                  limits: { type: object, additionalProperties: true }
+
+  /auth/initialize:
+    post:
+      tags: [auth]
+      summary: 初始化唯一所有者
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Credentials" }
+      responses:
+        "200":
+          description: 已创建所有者，同时写入会话 Cookie
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthResult" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /auth/login:
+    post:
+      tags: [auth]
+      summary: 登录
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Credentials" }
+      responses:
+        "200":
+          description: 登录成功，同时写入会话 Cookie
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthResult" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /auth/logout:
+    post:
+      tags: [auth]
+      summary: 注销当前浏览器会话
+      responses:
+        "204": { description: 已注销并清理 Cookie }
+  /auth/me:
+    get:
+      tags: [auth]
+      summary: 当前身份
+      responses:
+        "200":
+          description: 用户会话或设备身份
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required: [kind, user]
+                    properties:
+                      kind: { const: user }
+                      user: { $ref: "#/components/schemas/User" }
+                  - type: object
+                    required: [kind, device]
+                    properties:
+                      kind: { const: device }
+                      device: { $ref: "#/components/schemas/Device" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /nodes:
+    get:
+      tags: [files]
+      summary: 列出目录节点或搜索
+      parameters:
+        - in: query
+          name: parent_id
+          schema: { type: string }
+          description: 省略时读取根目录
+        - in: query
+          name: kind
+          schema: { type: string, enum: [folder, file] }
+        - in: query
+          name: q
+          schema: { type: string }
+      responses:
+        "200":
+          description: 节点列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Node" }
+    post:
+      tags: [files]
+      summary: 创建文件夹（兼容入口）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FolderInput" }
+      responses:
+        "200":
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Node" }
+  /nodes/folders:
+    post:
+      tags: [files]
+      summary: 创建文件夹
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FolderInput" }
+      responses:
+        "200":
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Node" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /nodes/{id}:
+    patch:
+      tags: [files]
+      summary: 重命名或移动
+      parameters: [{ $ref: "#/components/parameters/NodeId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                parent_id:
+                  type: [string, "null"]
+                  description: 传 null 可移动到根目录；省略则不移动
+      responses:
+        "200":
+          description: 已更新
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Node" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    delete:
+      tags: [files]
+      summary: 移入回收站
+      parameters: [{ $ref: "#/components/parameters/NodeId" }]
+      responses:
+        "200":
+          description: 已移入回收站
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Node" }
+  /nodes/{id}/content:
+    get:
+      tags: [files]
+      summary: 流式下载并支持单段 Range
+      parameters:
+        - { $ref: "#/components/parameters/NodeId" }
+        - in: header
+          name: Range
+          schema: { type: string, example: bytes=0-1023 }
+      responses:
+        "200":
+          description: 完整文件流
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "206":
+          description: 部分内容
+          headers:
+            Content-Range: { schema: { type: string } }
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+  /nodes/{id}/metadata:
+    get:
+      tags: [media]
+      summary: 获取当前版本缓存的媒体元数据
+      description: 仅返回默认空间中未删除的媒体，私密空间文件不可通过此接口读取。元数据由后台任务按 node_version_id 抽取和回放，覆盖文件后旧版本结果不可见。
+      parameters:
+        - { $ref: "#/components/parameters/NodeId" }
+      responses:
+        "200":
+          description: 当前版本元数据或处理状态
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MediaMetadataView" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /nodes/{id}/derivatives/{profile}:
+    get:
+      tags: [media]
+      summary: 获取当前版本的媒体派生资源（缩略图、预览或实况动态片段）
+      parameters:
+        - { $ref: "#/components/parameters/NodeId" }
+        - in: path
+          name: profile
+          required: true
+          schema:
+            type: string
+            enum: [preview_web, thumb_sm, thumb_md, motion_preview, motion_poster]
+        - in: header
+          name: Range
+          schema: { type: string, example: bytes=0-1023 }
+      responses:
+        "200":
+          description: 完整派生资源；按 profile 返回 JPEG 或 MP4
+          content:
+            image/jpeg:
+              schema: { type: string, format: binary }
+            video/mp4:
+              schema: { type: string, format: binary }
+        "206":
+          description: 部分派生内容
+        "404": { $ref: "#/components/responses/NotFound" }
+  /nodes/batch/trash:
+    post:
+      tags: [files]
+      summary: 批量移入回收站
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Ids" }
+      responses:
+        "200": { description: 已处理 }
+  /trash:
+    get:
+      tags: [files]
+      summary: 回收站根节点
+      responses:
+        "200":
+          description: 列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Node" }
+    delete:
+      tags: [files]
+      summary: 清空回收站
+      responses:
+        "200": { description: 已清空 }
+  /trash/restore:
+    post:
+      tags: [files]
+      summary: 恢复节点
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Ids" }
+      responses:
+        "200": { description: 已恢复 }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /trash/purge:
+    post:
+      tags: [files]
+      summary: 永久删除节点并释放配额
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Ids" }
+      responses:
+        "200": { description: 已删除 }
+
+  /uploads:
+    post:
+      tags: [uploads]
+      summary: 初始化分片上传并原子预留配额
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, size_bytes]
+              properties:
+                parent_id: { type: [string, "null"] }
+                name: { type: string }
+                size_bytes: { type: integer, format: int64, minimum: 0 }
+                mime_type: { type: string }
+                chunk_size: { type: integer, format: int64 }
+      responses:
+        "200":
+          description: 上传会话
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadSession" }
+        "507": { $ref: "#/components/responses/Quota" }
+  /uploads/{id}:
+    get:
+      tags: [uploads]
+      summary: 查询上传会话
+      parameters: [{ $ref: "#/components/parameters/UploadId" }]
+      responses:
+        "200":
+          description: 会话
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadSession" }
+    delete:
+      tags: [uploads]
+      summary: 取消上传并释放预留
+      parameters: [{ $ref: "#/components/parameters/UploadId" }]
+      responses:
+        "204": { description: 已取消 }
+  /uploads/{id}/parts/{part_no}:
+    put:
+      tags: [uploads]
+      summary: 流式写入一个分片，可幂等重传
+      parameters:
+        - { $ref: "#/components/parameters/UploadId" }
+        - in: path
+          name: part_no
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: 分片元数据与校验和
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadPart" }
+  /uploads/{id}/check:
+    post:
+      tags: [uploads]
+      summary: 校验完整分片并检测同名冲突与内容重复
+      description: |
+        计算全文件 SHA-256 并缓存到上传会话，按 owner + space + checksum + size
+        检测已有物理对象和可见文件副本；不创建节点。complete 会选择或重新校验冲突。
+      parameters: [{ $ref: "#/components/parameters/UploadId" }]
+      responses:
+        "200":
+          description: 冲突检测结果
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadCheck" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /uploads/{id}/complete:
+    post:
+      tags: [uploads]
+      summary: 按冲突策略合并分片并事务提交节点或版本，重复调用幂等
+      parameters:
+        - { $ref: "#/components/parameters/UploadId" }
+        - in: query
+          name: policy
+          required: false
+          schema: { type: string, enum: [strict, keep_both, overwrite], default: strict }
+      responses:
+        "200":
+          description: 文件节点与去重/覆盖结果
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadFinalizeResult" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /shares:
+    get:
+      tags: [sharing]
+      summary: 列出分享链接
+      responses:
+        "200":
+          description: 链接列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/AccessLink" }
+    post:
+      tags: [sharing]
+      summary: 为文件创建统一访问链接
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateLink" }
+      responses:
+        "200":
+          description: 已创建，password_hash 永不返回
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AccessLink" }
+  /shares/{id}:
+    delete:
+      tags: [sharing]
+      summary: 撤销链接
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "204": { description: 已撤销 }
+  /public/links/{token}:
+    get:
+      tags: [sharing]
+      summary: 读取公开链接元数据
+      security: []
+      parameters: [{ $ref: "#/components/parameters/ShareToken" }]
+      responses:
+        "200":
+          description: 公共元数据
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, file_name, size_bytes, mime_type, locked, permissions]
+                properties:
+                  token: { type: string }
+                  file_name: { type: string }
+                  size_bytes: { type: integer, format: int64 }
+                  mime_type: { type: string }
+                  locked: { type: boolean }
+                  expires_at: { type: [string, "null"], format: date-time }
+                  permissions:
+                    type: array
+                    items: { type: string, enum: [preview, download] }
+  /public/links/{token}/unlock:
+    post:
+      tags: [sharing]
+      summary: 校验分享密码并签发短期 grant
+      security: []
+      parameters: [{ $ref: "#/components/parameters/ShareToken" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password: { type: string, format: password }
+      responses:
+        "200":
+          description: 原生客户端通过 X-RDrive-Grant 使用 grant；浏览器同时收到 HttpOnly Cookie
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  grant: { type: string }
+                  expires_at: { type: string, format: date-time }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /public/links/{token}/content:
+    get:
+      tags: [sharing]
+      summary: 下载公开文件
+      security: []
+      parameters:
+        - { $ref: "#/components/parameters/ShareToken" }
+        - in: header
+          name: X-RDrive-Grant
+          schema: { type: string }
+        - in: header
+          name: Range
+          schema: { type: string }
+      responses:
+        "200": { description: 文件流 }
+        "206": { description: 部分文件流 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "410": { description: 链接或次数已失效 }
+
+  /media:
+    get:
+      tags: [media]
+      summary: 列出媒体资产
+      parameters:
+        - in: query
+          name: kind
+          schema: { type: string, enum: [photo, video, music] }
+          description: 图片归入 photo，video/* 归入 video，audio/* 归入 music；仅返回默认空间资产
+      responses:
+        "200":
+          description: 媒体列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/MediaAsset" }
+  /collections:
+    get:
+      tags: [media]
+      summary: 列出相册集合
+      responses:
+        "200": { description: 集合列表 }
+    post:
+      tags: [media]
+      summary: 创建相册集合
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                description: { type: string }
+      responses:
+        "200":
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Collection" }
+  /collections/{id}/items:
+    get:
+      tags: [media]
+      summary: 列出集合内媒体
+      responses:
+        "200": { description: 媒体列表 }
+    post:
+      tags: [media]
+      summary: 添加已有媒体到集合
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [node_id]
+              properties:
+                node_id: { type: string }
+      responses:
+        "204": { description: 已加入 }
+  /collections/{id}/items/{node_id}:
+    delete:
+      tags: [media]
+      summary: 仅移除集合成员关系，不删除文件
+      responses:
+        "204": { description: 已移除 }
+
+  /documents:
+    get:
+      tags: [documents]
+      summary: 列出所有文本节点
+      responses:
+        "200":
+          description: 文档列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Node" }
+    post:
+      tags: [documents]
+      summary: 创建文本文档
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, content]
+              properties:
+                parent_id: { type: [string, "null"] }
+                name: { type: string }
+                language: { type: string }
+                content: { type: string }
+      responses:
+        "200":
+          description: 文档，包含 ETag 响应头
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Document" }
+  /documents/{id}:
+    get:
+      tags: [documents]
+      summary: 读取文档
+      responses:
+        "200":
+          description: 文档与 ETag
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Document" }
+    put:
+      tags: [documents]
+      summary: 保存不可变新版本
+      parameters:
+        - in: header
+          name: If-Match
+          schema: { type: string }
+          description: 当前 ETag；不匹配返回 412
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content]
+              properties:
+                content: { type: string }
+      responses:
+        "200":
+          description: 新版本
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Document" }
+        "412": { $ref: "#/components/responses/PreconditionFailed" }
+
+  /devices:
+    get:
+      tags: [sync]
+      summary: 列出设备（仅浏览器所有者会话）
+      responses:
+        "200": { description: 设备列表 }
+  /devices/pairing-codes:
+    post:
+      tags: [sync]
+      summary: 生成一次性配对码（仅浏览器所有者会话）
+      responses:
+        "200":
+          description: 配对码
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code: { type: string }
+                  expires_at: { type: string, format: date-time }
+  /devices/pair:
+    post:
+      tags: [sync]
+      summary: 使用配对码换取独立设备凭据
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code, name, platform, app_version]
+              properties:
+                code: { type: string }
+                name: { type: string }
+                platform: { type: string }
+                app_version: { type: string }
+      responses:
+        "200":
+          description: 设备凭据，仅在此响应返回明文 token
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token: { type: string }
+                  device: { $ref: "#/components/schemas/Device" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /devices/{id}:
+    delete:
+      tags: [sync]
+      summary: 撤销设备及全部凭据（仅浏览器所有者会话）
+      responses:
+        "204": { description: 已撤销 }
+  /devices/sync/bootstrap:
+    get:
+      tags: [sync]
+      summary: 获取同一事务快照中的全量节点、集合与游标
+      responses:
+        "200":
+          description: 引导数据
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cursor, nodes, collections]
+                properties:
+                  cursor: { type: integer, format: int64 }
+                  nodes:
+                    type: array
+                    items: { $ref: "#/components/schemas/Node" }
+                  collections:
+                    type: array
+                    items: { $ref: "#/components/schemas/Collection" }
+  /devices/sync/delta:
+    get:
+      tags: [sync]
+      summary: 按单调游标拉取默认空间增量变更（不包含私密空间 vault_node）
+      parameters:
+        - in: query
+          name: after
+          required: true
+          schema: { type: integer, format: int64, minimum: 0 }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 200 }
+      responses:
+        "200":
+          description: 增量页；next cursor 取最后一条 change.seq
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cursor, changes, has_more]
+                properties:
+                  cursor: { type: integer, format: int64 }
+                  has_more: { type: boolean }
+                  changes:
+                    type: array
+                    items:
+                      type: object
+                      required: [seq, entity_type, entity_id, operation, version, changed_at]
+                      properties:
+                        seq: { type: integer, format: int64 }
+                        entity_type: { type: string, enum: [node, collection] }
+                        entity_id: { type: string }
+                        operation: { type: string, enum: [create, update, delete] }
+                        version: { type: integer, format: int64 }
+                        snapshot:
+                          type: [object, "null"]
+                          description: 删除墓碑为 null
+                        changed_at: { type: string, format: date-time }
+        "410":
+          description: 游标已过期，客户端必须重新 bootstrap；error.code 为 resync_required
+  /devices/sync/mutations:
+    post:
+      tags: [sync]
+      summary: 提交离线命令批次，按 device_id + mutation_id 幂等
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [mutations]
+              properties:
+                mutations:
+                  type: array
+                  maxItems: 200
+                  items:
+                    type: object
+                    required: [mutation_id, operation, node_id]
+                    properties:
+                      mutation_id: { type: string }
+                      operation: { type: string, enum: [create_folder, rename, move, delete] }
+                      node_id:
+                        type: string
+                        description: 创建时可使用客户端预生成 UUID
+                      parent_id: { type: [string, "null"] }
+                      name: { type: [string, "null"] }
+                      base_version: { type: [integer, "null"], format: int64 }
+      responses:
+        "200":
+          description: 每条命令的 applied / conflict / duplicate / rejected 结果
+  /devices/sync/profiles:
+    get:
+      tags: [sync]
+      summary: 列出当前设备的同步配置
+      responses:
+        "200": { description: 配置列表 }
+    post:
+      tags: [sync]
+      summary: 创建同步配置
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, scope_type, direction, delete_policy, conflict_policy, enabled]
+              properties:
+                name: { type: string }
+                scope_type: { type: string }
+                scope_id: { type: [string, "null"] }
+                direction: { type: string }
+                delete_policy: { type: string }
+                conflict_policy: { type: string }
+                enabled: { type: boolean }
+      responses:
+        "200": { description: 已创建 }
+
+  /vault/status:
+    get:
+      tags: [vault]
+      summary: 查询私密空间是否已初始化及当前解锁状态
+      description: 仅需所有者登录会话；浏览器 Cookie 或 X-Vault-Token 存在且有效时 unlocked 为 true。
+      responses:
+        "200":
+          description: 私密空间状态
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/VaultStatus" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /vault/setup:
+    post:
+      tags: [vault]
+      summary: 设置独立的私密空间密码并立即解锁
+      description: 密码只保存 Argon2id 哈希（每次哈希使用随机盐），不保存明文；成功后写入 30 分钟有效的私密空间 grant。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/VaultPasswordInput" }
+      responses:
+        "200":
+          description: 已创建私密空间并签发 grant
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/VaultGrantResponse" }
+        "400": { description: 密码长度不合法 }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /vault/unlock:
+    post:
+      tags: [vault]
+      summary: 使用独立密码解锁私密空间
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/VaultPasswordInput" }
+      responses:
+        "200":
+          description: 解锁成功并签发 30 分钟 grant
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/VaultGrantResponse" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /vault/lock:
+    post:
+      tags: [vault]
+      summary: 立即锁定私密空间并撤销该所有者的全部私密空间 grant
+      responses:
+        "204": { description: 已锁定并清理 Cookie }
+  /vault/nodes:
+    get:
+      tags: [vault]
+      summary: 列出私密空间目录或搜索私密节点
+      security:
+        - cookieAuth: []
+          vaultCookie: []
+        - bearerAuth: []
+          vaultGrant: []
+      parameters:
+        - in: query
+          name: parent_id
+          schema: { type: string }
+          description: 省略时读取私密空间根目录
+        - in: query
+          name: kind
+          schema: { type: string, enum: [folder, file] }
+        - in: query
+          name: q
+          schema: { type: string }
+      responses:
+        "200":
+          description: 私密节点列表（全部 space=private）
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Node" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /vault/nodes/folders:
+    post:
+      tags: [vault]
+      summary: 在私密空间创建文件夹
+      security:
+        - cookieAuth: []
+          vaultCookie: []
+        - bearerAuth: []
+          vaultGrant: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FolderInput" }
+      responses:
+        "200":
+          description: 已创建私密文件夹
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Node" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /vault/nodes/batch/trash:
+    post:
+      tags: [vault]
+      summary: 批量将私密节点移入私密回收站
+      security:
+        - cookieAuth: []
+          vaultCookie: []
+        - bearerAuth: []
+          vaultGrant: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Ids" }
+      responses:
+        "200":
+          description: 已移入私密回收站
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Node" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /vault/nodes/{id}:
+    patch:
+      tags: [vault]
+      summary: 重命名或移动私密节点
+      security:
+        - cookieAuth: []
+          vaultCookie: []
+        - bearerAuth: []
+          vaultGrant: []
+      parameters: [{ $ref: "#/components/parameters/NodeId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                parent_id:
+                  type: [string, "null"]
+                  description: 传 null 可移动到私密空间根目录；省略则不移动
+      responses:
+        "200":
+          description: 已更新
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Node" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    delete:
+      tags: [vault]
+      summary: 将私密节点移入私密回收站
+      security:
+        - cookieAuth: []
+          vaultCookie: []
+        - bearerAuth: []
+          vaultGrant: []
+      parameters: [{ $ref: "#/components/parameters/NodeId" }]
+      responses:
+        "200":
+          description: 已移入私密回收站
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Node" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /vault/nodes/{id}/content:
+    get:
+      tags: [vault]
+      summary: 流式下载私密文件并支持单段 Range
+      security:
+        - cookieAuth: []
+          vaultCookie: []
+        - bearerAuth: []
+          vaultGrant: []
+      parameters:
+        - { $ref: "#/components/parameters/NodeId" }
+        - in: header
+          name: Range
+          schema: { type: string, example: bytes=0-1023 }
+      responses:
+        "200":
+          description: 完整文件流
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "206":
+          description: 部分内容
+          headers:
+            Content-Range: { schema: { type: string } }
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /vault/trash:
+    get:
+      tags: [vault]
+      summary: 列出私密回收站
+      security:
+        - cookieAuth: []
+          vaultCookie: []
+        - bearerAuth: []
+          vaultGrant: []
+      responses:
+        "200":
+          description: 私密回收站列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Node" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    delete:
+      tags: [vault]
+      summary: 清空私密回收站并永久删除
+      security:
+        - cookieAuth: []
+          vaultCookie: []
+        - bearerAuth: []
+          vaultGrant: []
+      responses:
+        "200":
+          description: 已清空
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  purged: { type: integer }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /vault/trash/restore:
+    post:
+      tags: [vault]
+      summary: 恢复私密回收站节点
+      security:
+        - cookieAuth: []
+          vaultCookie: []
+        - bearerAuth: []
+          vaultGrant: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Ids" }
+      responses:
+        "200":
+          description: 已恢复
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /vault/trash/purge:
+    post:
+      tags: [vault]
+      summary: 永久删除私密回收站节点并释放配额
+      security:
+        - cookieAuth: []
+          vaultCookie: []
+        - bearerAuth: []
+          vaultGrant: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Ids" }
+      responses:
+        "200":
+          description: 已永久删除
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  purged: { type: integer }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /vault/uploads:
+    post:
+      tags: [vault]
+      summary: 初始化私密空间分片上传
+      security:
+        - cookieAuth: []
+          vaultCookie: []
+        - bearerAuth: []
+          vaultGrant: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UploadInput" }
+      responses:
+        "200":
+          description: 私密上传会话（space=private）
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadSession" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "507": { $ref: "#/components/responses/Quota" }
+  /vault/uploads/{id}:
+    get:
+      tags: [vault]
+      summary: 查询私密上传会话
+      security:
+        - cookieAuth: []
+          vaultCookie: []
+        - bearerAuth: []
+          vaultGrant: []
+      parameters: [{ $ref: "#/components/parameters/UploadId" }]
+      responses:
+        "200":
+          description: 会话
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadSession" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    delete:
+      tags: [vault]
+      summary: 取消私密上传并释放预留
+      security:
+        - cookieAuth: []
+          vaultCookie: []
+        - bearerAuth: []
+          vaultGrant: []
+      parameters: [{ $ref: "#/components/parameters/UploadId" }]
+      responses:
+        "204": { description: 已取消 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /vault/uploads/{id}/parts/{part_no}:
+    put:
+      tags: [vault]
+      summary: 流式写入私密上传分片
+      security:
+        - cookieAuth: []
+          vaultCookie: []
+        - bearerAuth: []
+          vaultGrant: []
+      parameters:
+        - { $ref: "#/components/parameters/UploadId" }
+        - in: path
+          name: part_no
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: 分片元数据与校验和
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadPart" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /vault/uploads/{id}/check:
+    post:
+      tags: [vault]
+      summary: 在私密空间内校验同名与内容重复
+      description: 去重范围严格限定为同一 owner 的 private 空间，不会匹配默认空间文件。
+      security:
+        - cookieAuth: []
+          vaultCookie: []
+        - bearerAuth: []
+          vaultGrant: []
+      parameters: [{ $ref: "#/components/parameters/UploadId" }]
+      responses:
+        "200":
+          description: 私密空间冲突检测结果
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadCheck" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /vault/uploads/{id}/complete:
+    post:
+      tags: [vault]
+      summary: 按冲突策略提交私密文件节点或覆盖版本
+      security:
+        - cookieAuth: []
+          vaultCookie: []
+        - bearerAuth: []
+          vaultGrant: []
+      parameters:
+        - { $ref: "#/components/parameters/UploadId" }
+        - in: query
+          name: policy
+          required: false
+          schema: { type: string, enum: [strict, keep_both, overwrite], default: strict }
+      responses:
+        "200":
+          description: 私密文件节点与去重/覆盖结果（space=private）
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadFinalizeResult" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /admin/maintenance/cleanup:
+    post:
+      tags: [auth]
+      summary: 触发一次幂等维护（仅浏览器所有者会话）
+      responses:
+        "200":
+          description: 清理报告
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  expired_uploads: { type: integer }
+                  expired_links: { type: integer }
+                  expired_grants: { type: integer }
+                  removed_blobs: { type: integer }
+                  removed_changes: { type: integer }
+
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: rdrive_session
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: 登录会话 token 或设备凭据；设备凭据不能执行所有者管理操作
+    vaultCookie:
+      type: apiKey
+      in: cookie
+      name: rdrive_vault
+      description: 私密空间短期 grant，浏览器由服务端写入 HttpOnly Cookie，作用域限定 /api/v1/vault
+    vaultGrant:
+      type: apiKey
+      in: header
+      name: X-Vault-Token
+      description: 私密空间短期 grant；原生客户端或非 Cookie 场景使用，与 rdrive_vault Cookie 等价
+  parameters:
+    NodeId:
+      in: path
+      name: id
+      required: true
+      schema: { type: string }
+    UploadId:
+      in: path
+      name: id
+      required: true
+      schema: { type: string }
+    ShareToken:
+      in: path
+      name: token
+      required: true
+      schema: { type: string }
+  responses:
+    Unauthorized:
+      description: 未认证或凭据已撤销
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    Forbidden:
+      description: 权限不足
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    Conflict:
+      description: 同级同名、版本或状态冲突
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    Quota:
+      description: 配额不足
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+    PreconditionFailed:
+      description: ETag 不匹配
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+  schemas:
+    Credentials:
+      type: object
+      required: [username, password]
+      properties:
+        username: { type: string, minLength: 3, maxLength: 64 }
+        password: { type: string, format: password, minLength: 8, maxLength: 256 }
+    AuthResult:
+      type: object
+      required: [token, expires_at, user]
+      properties:
+        token: { type: string }
+        expires_at: { type: string, format: date-time }
+        user: { $ref: "#/components/schemas/User" }
+    User:
+      type: object
+      required: [id, username, quota_bytes, used_bytes, reserved_bytes, created_at]
+      properties:
+        id: { type: string }
+        username: { type: string }
+        quota_bytes: { type: integer, format: int64 }
+        used_bytes: { type: integer, format: int64 }
+        reserved_bytes: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+    Node:
+      type: object
+      required: [id, owner_id, space, name, kind, size_bytes, mime_type, version, change_seq, in_trash, created_at, updated_at]
+      properties:
+        id: { type: string }
+        owner_id: { type: string }
+        parent_id: { type: [string, "null"] }
+        space: { type: string, enum: [default, private], description: default 为工作台空间，private 为隔离的私密空间 }
+        name: { type: string }
+        kind: { type: string, enum: [folder, file] }
+        size_bytes: { type: integer, format: int64 }
+        mime_type: { type: string }
+        current_version_id: { type: [string, "null"] }
+        version: { type: integer, format: int64 }
+        change_seq: { type: integer, format: int64 }
+        in_trash: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    FolderInput:
+      type: object
+      required: [name]
+      properties:
+        parent_id: { type: [string, "null"] }
+        name: { type: string }
+    Ids:
+      type: object
+      required: [ids]
+      properties:
+        ids:
+          type: array
+          minItems: 1
+          items: { type: string }
+    UploadSession:
+      type: object
+      required: [id, owner_id, space, name, size_bytes, mime_type, chunk_size, part_count, state, reserved_bytes, expires_at]
+      properties:
+        id: { type: string }
+        owner_id: { type: string }
+        parent_id: { type: [string, "null"] }
+        space: { type: string, enum: [default, private] }
+        name: { type: string }
+        size_bytes: { type: integer, format: int64 }
+        mime_type: { type: string }
+        chunk_size: { type: integer, format: int64 }
+        part_count: { type: integer, format: int64 }
+        state: { type: string, enum: [initialized, completed, cancelled, expired] }
+        reserved_bytes: { type: integer, format: int64 }
+        result_node_id: { type: [string, "null"] }
+        checksum_sha256: { type: [string, "null"], description: check 后缓存的整体 SHA-256 }
+        expires_at: { type: string, format: date-time }
+    UploadCheck:
+      type: object
+      required: [name_conflict, content_duplicate, suggested_name, overwrite_target, checksum_sha256, size_bytes]
+      properties:
+        name_conflict: { oneOf: [{ $ref: "#/components/schemas/Node" }, { type: "null" }] }
+        content_duplicate: { oneOf: [{ $ref: "#/components/schemas/Node" }, { type: "null" }] }
+        suggested_name: { type: [string, "null"], description: keep_both 策略下的自动重命名建议 }
+        overwrite_target: { oneOf: [{ $ref: "#/components/schemas/Node" }, { type: "null" }], description: 仅同名目标为文件时提供 }
+        checksum_sha256: { type: string }
+        size_bytes: { type: integer, format: int64 }
+    UploadFinalizeResult:
+      type: object
+      required: [node, blob_reused, overwritten, renamed]
+      properties:
+        node: { $ref: "#/components/schemas/Node" }
+        blob_reused: { type: boolean, description: 是否复用已有物理 Blob；逻辑配额仍按节点计算 }
+        overwritten: { type: boolean, description: 是否覆盖了同名文件并生成新版本 }
+        renamed: { type: boolean, description: keep_both 是否因同名冲突自动重命名 }
+    UploadInput:
+      type: object
+      required: [name, size_bytes]
+      properties:
+        parent_id: { type: [string, "null"] }
+        name: { type: string }
+        size_bytes: { type: integer, format: int64, minimum: 0 }
+        mime_type: { type: string }
+        chunk_size: { type: integer, format: int64 }
+    UploadPart:
+      type: object
+      required: [session_id, part_no, size_bytes, checksum_sha256, received_at]
+      properties:
+        session_id: { type: string }
+        part_no: { type: integer }
+        size_bytes: { type: integer, format: int64 }
+        checksum_sha256: { type: string }
+        received_at: { type: string, format: date-time }
+    AccessLink:
+      type: object
+      required: [id, token, target_node_id, target_name, capabilities, view_count, download_count, status, created_at]
+      properties:
+        id: { type: string }
+        token: { type: string }
+        owner_id: { type: string }
+        target_node_id: { type: string }
+        target_name: { type: string }
+        capabilities: { type: string, description: 逗号分隔的 preview,download }
+        expires_at: { type: [string, "null"], format: date-time }
+        max_views: { type: [integer, "null"] }
+        max_downloads: { type: [integer, "null"] }
+        view_count: { type: integer }
+        download_count: { type: integer }
+        status: { type: string, enum: [active, revoked, expired] }
+        created_at: { type: string, format: date-time }
+        last_accessed_at: { type: [string, "null"], format: date-time }
+    CreateLink:
+      type: object
+      required: [node_id]
+      properties:
+        node_id: { type: string }
+        password: { type: [string, "null"], format: password }
+        expires_at: { type: [string, "null"], format: date-time }
+        max_views: { type: [integer, "null"], minimum: 1 }
+        max_downloads: { type: [integer, "null"], minimum: 1 }
+        permissions:
+          type: array
+          items: { type: string, enum: [preview, download] }
+    MediaAsset:
+      type: object
+      required:
+        - id
+        - owner_id
+        - primary_file_id
+        - asset_kind
+        - name
+        - size_bytes
+        - mime_type
+        - created_at
+        - processing_status
+        - metadata_status
+        - available_profiles
+      properties:
+        id: { type: string }
+        owner_id: { type: string }
+        primary_file_id: { type: string }
+        asset_kind: { type: string, enum: [photo, video, music] }
+        capture_time: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+        name: { type: string }
+        size_bytes: { type: integer, format: int64 }
+        mime_type: { type: string }
+        subtype:
+          type: [string, "null"]
+          description: live_photo 或 motion_photo
+        motion_node_id: { type: [string, "null"] }
+        width: { type: [integer, "null"], format: int64 }
+        height: { type: [integer, "null"], format: int64 }
+        motion_duration_ms: { type: [integer, "null"], format: int64 }
+        processing_status:
+          type: string
+          enum: [pending, processing, ready, failed, unsupported]
+        processing_error: { type: [string, "null"] }
+        metadata_status:
+          type: string
+          enum: [pending, ready, failed, unsupported]
+        metadata:
+          oneOf:
+            - $ref: "#/components/schemas/MediaMetadataSummary"
+            - type: "null"
+        available_profiles:
+          type: array
+          items:
+            type: string
+            enum: [preview_web, thumb_sm, thumb_md, motion_preview, motion_poster]
+    MediaMetadataSummary:
+      type: object
+      properties:
+        width: { type: [integer, "null"], format: int64 }
+        height: { type: [integer, "null"], format: int64 }
+        duration_ms: { type: [integer, "null"], format: int64 }
+        bitrate: { type: [integer, "null"], format: int64 }
+        format: { type: [string, "null"] }
+        video_codec: { type: [string, "null"] }
+        audio_codec: { type: [string, "null"] }
+        make: { type: [string, "null"] }
+        model: { type: [string, "null"] }
+        lens_model: { type: [string, "null"] }
+        creator: { type: [string, "null"] }
+        captured_at: { type: [string, "null"], format: date-time }
+        captured_at_local: { type: [string, "null"], description: 拍摄地本地时间，格式 YYYY-MM-DD HH:MM:SS }
+        timezone: { type: [string, "null"], description: 拍摄时间对应的 UTC 偏移，例如 +08:00 }
+        latitude: { type: [number, "null"] }
+        longitude: { type: [number, "null"] }
+        title: { type: [string, "null"] }
+        artist: { type: [string, "null"] }
+        album: { type: [string, "null"] }
+    MediaMetadata:
+      type: object
+      additionalProperties: true
+      description: 规范化后的 EXIF、轨道标签与 ffprobe 技术参数；字段均为可选，未知容器标签保留在 extra
+    MediaMetadataView:
+      type: object
+      required: [node_id, node_version_id, status]
+      properties:
+        node_id: { type: string }
+        node_version_id: { type: string }
+        status:
+          type: string
+          enum: [pending, ready, failed, unsupported]
+        error: { type: [string, "null"] }
+        metadata:
+          oneOf:
+            - $ref: "#/components/schemas/MediaMetadata"
+            - type: "null"
+        extracted_at: { type: [string, "null"], format: date-time }
+    Collection:
+      type: object
+      required: [id, owner_id, name, description, item_count, created_at, updated_at]
+      properties:
+        id: { type: string }
+        owner_id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        item_count: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    VaultStatus:
+      type: object
+      required: [configured, unlocked]
+      properties:
+        configured: { type: boolean, description: 是否已设置独立的私密空间密码 }
+        unlocked: { type: boolean, description: 当前会话是否持有有效私密空间 grant }
+        expires_at: { type: [string, "null"], format: date-time }
+    VaultPasswordInput:
+      type: object
+      required: [password]
+      properties:
+        password: { type: string, format: password, minLength: 8, maxLength: 256 }
+    VaultGrantResponse:
+      type: object
+      required: [token, expires_at]
+      properties:
+        token:
+          type: string
+          description: 一次性返回的短期 grant；服务端只保存令牌哈希，同时写入 rdrive_vault HttpOnly Cookie
+        expires_at: { type: string, format: date-time }
+    Document:
+      type: object
+      required: [node, language, content, etag]
+      properties:
+        node: { $ref: "#/components/schemas/Node" }
+        language: { type: string }
+        content: { type: string }
+        etag: { type: string }
+    Device:
+      type: object
+      required: [id, owner_id, name, platform, app_version, status, created_at]
+      properties:
+        id: { type: string }
+        owner_id: { type: string }
+        name: { type: string }
+        platform: { type: string }
+        app_version: { type: string }
+        status: { type: string, enum: [active, revoked] }
+        last_seen_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum:
+                - bad_request
+                - unauthorized
+                - forbidden
+                - not_found
+                - conflict
+                - gone
+                - payload_too_large
+                - quota_exceeded
+                - precondition_failed
+                - resync_required
+                - internal_error
+            message: { type: string }

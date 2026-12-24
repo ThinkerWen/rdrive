@@ -1,0 +1,245 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+@import "@fontsource-variable/geist";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --font-sans: "Geist Variable", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-heading: var(--font-sans);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-shell: var(--shell);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-file-folder: var(--file-folder);
+  --color-file-image: var(--file-image);
+  --color-file-video: var(--file-video);
+  --color-file-audio: var(--file-audio);
+  --color-file-code: var(--file-code);
+  --color-file-archive: var(--file-archive);
+  --color-file-doc: var(--file-doc);
+  --color-file-default: var(--file-default);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.33);
+  --radius-2xl: calc(var(--radius) * 1.67);
+  --radius-3xl: calc(var(--radius) * 2);
+  --radius-4xl: calc(var(--radius) * 2.4);
+}
+
+:root {
+  color-scheme: light;
+  --background: #ffffff;
+  --foreground: #1d2430;
+  --card: #ffffff;
+  --card-foreground: #1d2430;
+  --popover: #ffffff;
+  --popover-foreground: #1d2430;
+  --primary: #0666eb;
+  --primary-foreground: #ffffff;
+  --secondary: #f1f3f5;
+  --secondary-foreground: #1d2430;
+  --muted: #f3f5f7;
+  --muted-foreground: #687386;
+  --accent: #eaf2ff;
+  --accent-foreground: #075ad1;
+  --destructive: #dc3f4a;
+  --border: #e7e9ee;
+  --input: #dfe3e9;
+  --ring: #0666eb;
+  --chart-1: #0666eb;
+  --chart-2: #16a6a1;
+  --chart-3: #f2a51a;
+  --chart-4: #8b5cf6;
+  --chart-5: #e85d8a;
+  --shell: #f1f3f5;
+  --success: #168554;
+  --warning: #bd7607;
+  --file-folder: #f1a51c;
+  --file-image: #e95d8b;
+  --file-video: #875cf4;
+  --file-audio: #0d9e9a;
+  --file-code: #506ff2;
+  --file-archive: #ed892d;
+  --file-doc: #2e7bdc;
+  --file-default: #7a8597;
+  --radius: 0.75rem;
+  --sidebar: #f1f3f5;
+  --sidebar-foreground: #1d2430;
+  --sidebar-primary: #0666eb;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #e7effc;
+  --sidebar-accent-foreground: #075ad1;
+  --sidebar-border: transparent;
+  --sidebar-ring: #0666eb;
+}
+
+.dark {
+  color-scheme: dark;
+  --background: #1b1e24;
+  --foreground: #edf0f5;
+  --card: #1d2027;
+  --card-foreground: #edf0f5;
+  --popover: #242832;
+  --popover-foreground: #edf0f5;
+  --primary: #4d8df7;
+  --primary-foreground: #ffffff;
+  --secondary: #292d36;
+  --secondary-foreground: #edf0f5;
+  --muted: #272b34;
+  --muted-foreground: #969fb0;
+  --accent: #1d2d48;
+  --accent-foreground: #8db4ff;
+  --destructive: #f06a73;
+  --border: #303540;
+  --input: #3b4150;
+  --ring: #4d8df7;
+  --chart-1: #4d8df7;
+  --chart-2: #35bdb8;
+  --chart-3: #f3b43f;
+  --chart-4: #a88bff;
+  --chart-5: #f17fa6;
+  --shell: #14161a;
+  --success: #4bbf84;
+  --warning: #e3a43d;
+  --file-folder: #f3b43f;
+  --file-image: #f17fa6;
+  --file-video: #a88bff;
+  --file-audio: #35bdb8;
+  --file-code: #7e9cff;
+  --file-archive: #f1a24f;
+  --file-doc: #67a3f2;
+  --file-default: #9ba6b9;
+  --sidebar: #14161a;
+  --sidebar-foreground: #edf0f5;
+  --sidebar-primary: #4d8df7;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #1c2940;
+  --sidebar-accent-foreground: #8db4ff;
+  --sidebar-border: transparent;
+  --sidebar-ring: #4d8df7;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    @apply bg-shell font-sans text-foreground antialiased;
+    min-width: 320px;
+  }
+
+  button,
+  [role="button"] {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+
+  ::selection {
+    color: var(--primary-foreground);
+    background: var(--primary);
+  }
+}
+
+@layer utilities {
+  .scrollbar-subtle {
+    scrollbar-color: color-mix(in oklab, var(--muted-foreground) 28%, transparent) transparent;
+    scrollbar-width: thin;
+  }
+
+  .text-balance {
+    text-wrap: balance;
+  }
+}
+
+.rdrive-map .leaflet-control-zoom {
+  overflow: hidden;
+  border: 1px solid color-mix(in oklab, var(--border) 75%, transparent);
+  border-radius: 0.65rem;
+  box-shadow: 0 8px 20px -12px rgba(15, 23, 42, 0.45);
+}
+
+.rdrive-map .leaflet-control-zoom a {
+  width: 1.75rem;
+  height: 1.75rem;
+  line-height: 1.7rem;
+  border-bottom-color: color-mix(in oklab, var(--border) 70%, transparent);
+  background: color-mix(in oklab, var(--card) 88%, transparent);
+  color: var(--foreground);
+  backdrop-filter: blur(10px);
+}
+
+.rdrive-map .leaflet-control-zoom a:hover {
+  background: var(--accent);
+  color: var(--accent-foreground);
+}
+
+.rdrive-map .leaflet-control-zoom a:last-child {
+  border-bottom: 0;
+}
+
+.rdrive-map .leaflet-control-attribution {
+  padding: 1px 5px;
+  border-radius: 0.45rem 0 0 0;
+  background: color-mix(in oklab, var(--card) 78%, transparent);
+  color: var(--muted-foreground);
+  font-size: 9px;
+  line-height: 1.4;
+  backdrop-filter: blur(8px);
+}
+
+.rdrive-map .leaflet-control-attribution a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.rdrive-map .leaflet-control-attribution a:hover {
+  text-decoration: underline;
+}
+
+.rdrive-map.leaflet-container {
+  background: var(--muted);
+  font-family: var(--font-sans);
+}

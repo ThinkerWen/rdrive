@@ -1,0 +1,373 @@
+use std::path::PathBuf;
+
+use chrono::{DateTime, Utc};
+use rdrive_domain::{
+    AccessLink, Collection, Device, MediaAsset, MediaMetadata, Node, SyncChange, User,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub default_chunk_size: i64,
+    pub max_part_size: i64,
+    pub default_quota_bytes: i64,
+    pub session_ttl_hours: i64,
+    pub upload_ttl_hours: i64,
+    pub pairing_ttl_minutes: i64,
+    pub grant_ttl_minutes: i64,
+    pub vault_grant_ttl_minutes: i64,
+    pub max_document_bytes: i64,
+    pub sync_tombstone_retention: i64,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            default_chunk_size: 4 * 1024 * 1024,
+            max_part_size: 32 * 1024 * 1024,
+            default_quota_bytes: 20 * 1024 * 1024 * 1024,
+            session_ttl_hours: 24 * 30,
+            upload_ttl_hours: 24,
+            pairing_ttl_minutes: 10,
+            grant_ttl_minutes: 120,
+            vault_grant_ttl_minutes: 30,
+            max_document_bytes: 2 * 1024 * 1024,
+            sync_tombstone_retention: 100_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthContext {
+    pub user: User,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthResult {
+    pub token: String,
+    pub user: User,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InitializeOwner {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewUpload {
+    pub parent_id: Option<String>,
+    pub name: String,
+    pub size_bytes: i64,
+    pub mime_type: String,
+    pub chunk_size: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewBlob {
+    pub id: String,
+    pub storage_key: String,
+    pub size_bytes: i64,
+    pub checksum_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UploadFinalizeResult {
+    pub node: Node,
+    pub blob_reused: bool,
+    pub overwritten: bool,
+    pub renamed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UploadCheck {
+    pub name_conflict: Option<Node>,
+    pub content_duplicate: Option<Node>,
+    pub suggested_name: Option<String>,
+    pub overwrite_target: Option<Node>,
+    pub checksum_sha256: String,
+    pub size_bytes: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredObject {
+    pub size_bytes: i64,
+    pub checksum_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateLink {
+    pub node_id: String,
+    pub password: Option<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub max_views: Option<i64>,
+    pub max_downloads: Option<i64>,
+    pub permissions: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UnlockGrant {
+    pub token: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VaultGrant {
+    pub token: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VaultStatus {
+    pub configured: bool,
+    pub unlocked: bool,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicLinkView {
+    pub token: String,
+    pub file_name: String,
+    pub size_bytes: i64,
+    pub mime_type: String,
+    pub locked: bool,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub permissions: Vec<String>,
+}
+
+pub struct OpenedFile {
+    pub node: Node,
+    pub range_start: u64,
+    pub range_len: u64,
+    pub total_size: u64,
+    pub content_type: String,
+    pub reader: crate::ports::ByteReader,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionInput {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DocumentInput {
+    pub parent_id: Option<String>,
+    pub name: String,
+    pub language: Option<String>,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairDeviceInput {
+    pub code: String,
+    pub name: String,
+    pub platform: String,
+    pub app_version: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeviceSession {
+    pub token: String,
+    pub device: Device,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncProfileInput {
+    pub name: String,
+    pub scope_type: String,
+    pub scope_id: Option<String>,
+    pub direction: String,
+    pub delete_policy: String,
+    pub conflict_policy: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncMutation {
+    pub mutation_id: String,
+    pub operation: String,
+    pub node_id: String,
+    pub parent_id: Option<String>,
+    pub name: Option<String>,
+    pub base_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SyncApplyResult {
+    Applied { node: Node },
+    Conflict { message: String, node: Option<Node> },
+    Duplicate { node: Option<Node> },
+    Rejected { code: String, message: String },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncDelta {
+    pub cursor: i64,
+    pub changes: Vec<SyncChange>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncBootstrap {
+    pub cursor: i64,
+    pub nodes: Vec<Node>,
+    pub collections: Vec<Collection>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CleanupReport {
+    pub expired_uploads: u64,
+    pub expired_upload_ids: Vec<String>,
+    pub expired_links: u64,
+    pub expired_grants: u64,
+    pub removed_blobs: u64,
+    pub removed_changes: u64,
+    pub orphan_object_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaProcessingJob {
+    pub asset_id: String,
+    pub owner_id: String,
+    pub primary_file_id: String,
+    pub node_version_id: String,
+    pub asset_kind: String,
+    pub name: String,
+    pub mime_type: String,
+    pub motion_node_id: Option<String>,
+    pub attempt: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MotionSourceInput {
+    pub path: PathBuf,
+    pub mime_type: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaProcessInput {
+    pub work_dir: PathBuf,
+    pub source_path: PathBuf,
+    pub name: String,
+    pub mime_type: String,
+    pub motion_source: Option<MotionSourceInput>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessedDerivative {
+    pub profile: String,
+    pub path: PathBuf,
+    pub mime_type: String,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaProcessOutput {
+    pub status: String,
+    pub error: Option<String>,
+    pub subtype: Option<String>,
+    pub motion_source: Option<String>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub motion_duration_ms: Option<i64>,
+    pub metadata_status: String,
+    pub metadata_error: Option<String>,
+    pub metadata: MediaMetadata,
+    pub derivatives: Vec<ProcessedDerivative>,
+}
+
+impl MediaProcessOutput {
+    pub fn ready() -> Self {
+        Self {
+            status: "ready".to_string(),
+            error: None,
+            subtype: None,
+            motion_source: None,
+            width: None,
+            height: None,
+            motion_duration_ms: None,
+            metadata_status: "unsupported".to_string(),
+            metadata_error: None,
+            metadata: MediaMetadata::default(),
+            derivatives: Vec::new(),
+        }
+    }
+
+    pub fn unsupported(message: impl Into<String>) -> Self {
+        Self {
+            status: "unsupported".to_string(),
+            error: Some(message.into()),
+            subtype: None,
+            motion_source: None,
+            width: None,
+            height: None,
+            motion_duration_ms: None,
+            metadata_status: "unsupported".to_string(),
+            metadata_error: None,
+            metadata: MediaMetadata::default(),
+            derivatives: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletedDerivative {
+    pub profile: String,
+    pub storage_key: String,
+    pub mime_type: String,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub size_bytes: i64,
+    pub checksum_sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletedMediaProcessing {
+    pub asset_id: String,
+    pub owner_id: String,
+    pub node_id: String,
+    pub node_version_id: String,
+    pub attempt: i64,
+    pub status: String,
+    pub error: Option<String>,
+    pub subtype: Option<String>,
+    pub motion_source: Option<String>,
+    pub motion_node_id: Option<String>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub motion_duration_ms: Option<i64>,
+    pub metadata_status: String,
+    pub metadata_error: Option<String>,
+    pub metadata: MediaMetadata,
+    pub derivatives: Vec<CompletedDerivative>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredDerivative {
+    pub storage_key: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaPage {
+    pub items: Vec<MediaAsset>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AccessLinksView {
+    pub items: Vec<AccessLink>,
+}

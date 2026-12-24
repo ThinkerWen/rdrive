@@ -1,0 +1,1582 @@
+use std::{path::PathBuf, sync::Arc};
+
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{
+        HeaderMap, HeaderValue, StatusCode,
+        header::{
+            ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH,
+            CONTENT_RANGE, CONTENT_TYPE, COOKIE, IF_MATCH, RANGE, SET_COOKIE, WWW_AUTHENTICATE,
+        },
+    },
+    response::{IntoResponse, Response},
+    routing::{delete, get, post, put},
+};
+use chrono::Utc;
+use futures_util::StreamExt;
+use rdrive_application::{
+    ChunkStream, CollectionInput, CreateLink, DeviceSession, DocumentInput, DriveService,
+    InitializeOwner, LoginRequest, NewUpload, PairDeviceInput, SyncMutation, SyncProfileInput,
+    UploadCheck, UploadFinalizeResult,
+};
+use rdrive_domain::{
+    AccessLink, AppError, Collection, Device, Document, MediaAsset, MediaMetadataView, Node,
+    NodeKind, NodeSpace, UploadConflictPolicy,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio_util::io::ReaderStream;
+use tower_http::{
+    cors::{AllowOrigin, Any, CorsLayer},
+    services::{ServeDir, ServeFile},
+    trace::TraceLayer,
+};
+
+#[derive(Clone)]
+pub struct HttpOptions {
+    pub web_dir: PathBuf,
+    pub cookie_secure: bool,
+    pub cors_origin: Option<String>,
+}
+
+impl Default for HttpOptions {
+    fn default() -> Self {
+        Self {
+            web_dir: PathBuf::from("web/dist"),
+            cookie_secure: false,
+            cors_origin: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct HttpState {
+    service: Arc<DriveService>,
+    cookie_secure: bool,
+}
+
+const VAULT_COOKIE: &str = "rdrive_vault";
+const VAULT_PATH: &str = "/api/v1/vault";
+
+pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router {
+    let state = HttpState {
+        service: Arc::clone(&service),
+        cookie_secure: options.cookie_secure,
+    };
+    let body_limit = usize::try_from(service.config().max_part_size)
+        .unwrap_or(32 * 1024 * 1024)
+        .saturating_add(1024 * 1024);
+    let api = Router::new()
+        .route("/health", get(health))
+        .route("/capabilities", get(capabilities))
+        .route("/auth/initialize", post(initialize))
+        .route("/auth/login", post(login))
+        .route("/auth/logout", post(logout))
+        .route("/auth/me", get(me))
+        .route("/nodes", get(list_nodes).post(create_node))
+        .route("/nodes/folders", post(create_folder))
+        .route("/nodes/batch/trash", post(batch_trash))
+        .route(
+            "/nodes/{id}",
+            axum::routing::patch(update_node).delete(trash_node),
+        )
+        .route("/nodes/{id}/content", get(node_content))
+        .route("/nodes/{id}/metadata", get(node_metadata))
+        .route("/nodes/{id}/derivatives/{profile}", get(node_derivative))
+        .route("/trash", get(list_trash).delete(empty_trash))
+        .route("/trash/restore", post(restore_trash))
+        .route("/trash/purge", post(purge_trash))
+        .route("/uploads", post(initialize_upload))
+        .route("/uploads/{id}", get(get_upload).delete(cancel_upload))
+        .route("/uploads/{id}/parts/{part_no}", put(upload_part))
+        .route("/uploads/{id}/check", post(check_upload))
+        .route("/uploads/{id}/complete", post(complete_upload))
+        .route("/shares", get(list_links).post(create_link))
+        .route("/shares/{id}", delete(revoke_link))
+        .route("/media", get(list_media))
+        .route(
+            "/collections",
+            get(list_collections).post(create_collection),
+        )
+        .route(
+            "/collections/{id}/items",
+            get(list_collection_items).post(add_collection_item),
+        )
+        .route(
+            "/collections/{id}/items/{node_id}",
+            delete(remove_collection_item),
+        )
+        .route("/documents", get(list_documents).post(create_document))
+        .route("/documents/{id}", get(get_document).put(save_document))
+        .route("/devices", get(list_devices))
+        .route("/devices/pairing-codes", post(create_pairing_code))
+        .route("/devices/pair", post(pair_device))
+        .route("/devices/{id}", delete(revoke_device))
+        .route("/devices/sync/bootstrap", get(sync_bootstrap))
+        .route("/devices/sync/delta", get(sync_delta))
+        .route("/devices/sync/mutations", post(sync_mutations))
+        .route(
+            "/devices/sync/profiles",
+            get(list_sync_profiles).post(create_sync_profile),
+        )
+        .route("/vault/status", get(vault_status))
+        .route("/vault/setup", post(vault_setup))
+        .route("/vault/unlock", post(vault_unlock))
+        .route("/vault/lock", post(vault_lock))
+        .route("/vault/nodes", get(vault_list_nodes))
+        .route("/vault/nodes/folders", post(vault_create_folder))
+        .route("/vault/nodes/batch/trash", post(vault_batch_trash))
+        .route(
+            "/vault/nodes/{id}",
+            axum::routing::patch(vault_update_node).delete(vault_trash_node),
+        )
+        .route("/vault/nodes/{id}/content", get(vault_node_content))
+        .route(
+            "/vault/trash",
+            get(vault_list_trash).delete(vault_empty_trash),
+        )
+        .route("/vault/trash/restore", post(vault_restore_trash))
+        .route("/vault/trash/purge", post(vault_purge_trash))
+        .route("/vault/uploads", post(vault_initialize_upload))
+        .route(
+            "/vault/uploads/{id}",
+            get(vault_get_upload).delete(vault_cancel_upload),
+        )
+        .route(
+            "/vault/uploads/{id}/parts/{part_no}",
+            put(vault_upload_part),
+        )
+        .route("/vault/uploads/{id}/check", post(vault_check_upload))
+        .route("/vault/uploads/{id}/complete", post(vault_complete_upload))
+        .route("/public/links/{token}", get(public_link_info))
+        .route("/public/links/{token}/unlock", post(public_unlock))
+        .route("/public/links/{token}/content", get(public_content))
+        .route("/admin/maintenance/cleanup", post(run_cleanup))
+        .layer(DefaultBodyLimit::max(body_limit))
+        .with_state(state);
+
+    let index = options.web_dir.join("index.html");
+    let static_files = ServeDir::new(&options.web_dir).not_found_service(ServeFile::new(index));
+    let router = Router::new()
+        .nest("/api/v1", api)
+        .fallback_service(static_files)
+        .layer(TraceLayer::new_for_http());
+
+    let cors = if let Some(origin) = options.cors_origin {
+        if let Ok(origin) = HeaderValue::from_str(&origin) {
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::exact(origin))
+                .allow_credentials(true)
+                .allow_methods(Any)
+                .allow_headers(Any)
+        } else {
+            CorsLayer::new().allow_methods(Any).allow_headers(Any)
+        }
+    } else {
+        CorsLayer::new().allow_methods(Any).allow_headers(Any)
+    };
+    router.layer(cors)
+}
+
+pub struct ApiError(pub AppError);
+
+impl From<AppError> for ApiError {
+    fn from(value: AppError) -> Self {
+        Self(value)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = match &self.0 {
+            AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            AppError::Unauthorized => StatusCode::UNAUTHORIZED,
+            AppError::Forbidden(_) => StatusCode::FORBIDDEN,
+            AppError::NotFound(_) => StatusCode::NOT_FOUND,
+            AppError::Conflict(_) => StatusCode::CONFLICT,
+            AppError::Gone(_) => StatusCode::GONE,
+            AppError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            AppError::QuotaExceeded(_) => StatusCode::INSUFFICIENT_STORAGE,
+            AppError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
+            AppError::ResyncRequired(_) => StatusCode::GONE,
+            AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        let mut response = (
+            status,
+            Json(json!({
+                "error": {
+                    "code": self.0.code(),
+                    "message": self.0.to_string(),
+                }
+            })),
+        )
+            .into_response();
+        if status == StatusCode::UNAUTHORIZED {
+            response.headers_mut().insert(
+                WWW_AUTHENTICATE,
+                HeaderValue::from_static("Bearer realm=\"rdrive\""),
+            );
+        }
+        response
+    }
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+#[derive(Serialize)]
+struct HealthView {
+    status: &'static str,
+    version: &'static str,
+}
+
+async fn health() -> Json<HealthView> {
+    Json(HealthView {
+        status: "ok",
+        version: env!("CARGO_PKG_VERSION"),
+    })
+}
+
+async fn capabilities(State(state): State<HttpState>) -> Json<Value> {
+    let config = state.service.config();
+    Json(json!({
+        "api_version": "v1",
+        "server_version": env!("CARGO_PKG_VERSION"),
+        "features": {
+            "uploads": [
+                "multipart",
+                "resumable",
+                "streaming",
+                "dedup",
+                "conflict_policy"
+            ],
+            "shares": ["password", "expiry", "limits"],
+            "gallery": ["collections", "media", "photo", "video", "music"],
+            "documents": ["text", "etag"],
+            "sync": ["device_pairing", "bootstrap", "delta", "offline_mutations"],
+            "workspace": ["files", "gallery", "videos", "music", "snippets"],
+            "vault": ["independent_password", "session_grants", "isolated_space"]
+        },
+        "limits": {
+            "default_chunk_size": config.default_chunk_size,
+            "max_part_size": config.max_part_size,
+            "default_quota_bytes": config.default_quota_bytes,
+            "max_document_bytes": config.max_document_bytes
+        }
+    }))
+}
+
+async fn initialize(
+    State(state): State<HttpState>,
+    Json(input): Json<InitializeOwner>,
+) -> ApiResult<Response> {
+    let auth = state.service.initialize_owner(input).await?;
+    session_response(&state, auth)
+}
+
+async fn login(
+    State(state): State<HttpState>,
+    Json(input): Json<LoginRequest>,
+) -> ApiResult<Response> {
+    let auth = state.service.login(input).await?;
+    session_response(&state, auth)
+}
+
+fn session_response(
+    state: &HttpState,
+    auth: rdrive_application::AuthResult,
+) -> ApiResult<Response> {
+    let max_age = (auth.expires_at - Utc::now()).num_seconds().max(0);
+    let cookie = build_cookie(
+        "rdrive_session",
+        &auth.token,
+        "/",
+        max_age,
+        state.cookie_secure,
+    );
+    let mut response = Json(json!({
+        "token": auth.token,
+        "expires_at": auth.expires_at,
+        "user": auth.user,
+    }))
+    .into_response();
+    response.headers_mut().insert(
+        SET_COOKIE,
+        HeaderValue::from_str(&cookie)
+            .map_err(|_| AppError::Internal("无法生成会话 Cookie".to_string()))?,
+    );
+    Ok(response)
+}
+
+async fn logout(State(state): State<HttpState>, headers: HeaderMap) -> ApiResult<Response> {
+    if let Some(token) = bearer_token(&headers).or_else(|| cookie_value(&headers, "rdrive_session"))
+    {
+        state.service.logout(&token).await?;
+    }
+    let cookie = build_cookie("rdrive_session", "", "/", 0, state.cookie_secure);
+    let vault_cookie = build_cookie(VAULT_COOKIE, "", VAULT_PATH, 0, state.cookie_secure);
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response.headers_mut().insert(
+        SET_COOKIE,
+        HeaderValue::from_str(&cookie)
+            .map_err(|_| AppError::Internal("无法清理会话 Cookie".to_string()))?,
+    );
+    response.headers_mut().append(
+        SET_COOKIE,
+        HeaderValue::from_str(&vault_cookie)
+            .map_err(|_| AppError::Internal("无法清理私密空间 Cookie".to_string()))?,
+    );
+    Ok(response)
+}
+
+async fn me(State(state): State<HttpState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let identity = authenticate_owner(&state, &headers).await?;
+    if let Some(user) = identity.user {
+        Ok(Json(json!({ "kind": "user", "user": user })))
+    } else {
+        Ok(Json(json!({
+            "kind": "device",
+            "device": identity.device
+        })))
+    }
+}
+
+#[derive(Deserialize)]
+struct NodeQuery {
+    parent_id: Option<String>,
+    kind: Option<String>,
+    q: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Items<T> {
+    items: Vec<T>,
+}
+
+async fn list_nodes(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(query): Query<NodeQuery>,
+) -> ApiResult<Json<Items<Node>>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let kind = match query.kind.as_deref() {
+        Some(value) => Some(
+            NodeKind::parse(value)
+                .ok_or_else(|| AppError::BadRequest("无效的节点类型".to_string()))?,
+        ),
+        None => None,
+    };
+    let items = state
+        .service
+        .list_nodes(
+            &owner_id,
+            NodeSpace::Default,
+            query.parent_id.as_deref(),
+            kind,
+            query.q.as_deref(),
+        )
+        .await?;
+    Ok(Json(Items { items }))
+}
+
+#[derive(Deserialize)]
+struct FolderInput {
+    parent_id: Option<String>,
+    name: String,
+}
+
+async fn create_folder(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<FolderInput>,
+) -> ApiResult<Json<Node>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    Ok(Json(
+        state
+            .service
+            .create_folder(
+                &owner_id,
+                NodeSpace::Default,
+                input.parent_id.as_deref(),
+                &input.name,
+            )
+            .await?,
+    ))
+}
+
+async fn create_node(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<FolderInput>,
+) -> ApiResult<Json<Node>> {
+    create_folder(State(state), headers, Json(input)).await
+}
+
+#[derive(Deserialize)]
+struct UpdateNodeInput {
+    name: Option<String>,
+    parent_id: Option<Option<String>>,
+}
+
+async fn update_node(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<UpdateNodeInput>,
+) -> ApiResult<Json<Node>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let mut node = state
+        .service
+        .get_node(&owner_id, NodeSpace::Default, &id)
+        .await?;
+    if let Some(name) = input.name {
+        node = state
+            .service
+            .rename_node(&owner_id, NodeSpace::Default, &id, &name)
+            .await?;
+    }
+    if let Some(parent_id) = input.parent_id {
+        node = state
+            .service
+            .move_node(&owner_id, NodeSpace::Default, &id, parent_id.as_deref())
+            .await?;
+    }
+    Ok(Json(node))
+}
+
+async fn trash_node(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Items<Node>>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let items = state
+        .service
+        .trash_nodes(&owner_id, NodeSpace::Default, &[id])
+        .await?;
+    Ok(Json(Items { items }))
+}
+
+#[derive(Deserialize)]
+struct IdsInput {
+    ids: Vec<String>,
+}
+
+async fn batch_trash(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<IdsInput>,
+) -> ApiResult<Json<Items<Node>>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let items = state
+        .service
+        .trash_nodes(&owner_id, NodeSpace::Default, &input.ids)
+        .await?;
+    Ok(Json(Items { items }))
+}
+
+async fn list_trash(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Items<Node>>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    Ok(Json(Items {
+        items: state
+            .service
+            .list_trash(&owner_id, NodeSpace::Default)
+            .await?,
+    }))
+}
+
+async fn restore_trash(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<IdsInput>,
+) -> ApiResult<Json<Items<Node>>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let items = state
+        .service
+        .restore_nodes(&owner_id, NodeSpace::Default, &input.ids)
+        .await?;
+    Ok(Json(Items { items }))
+}
+
+async fn purge_trash(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<IdsInput>,
+) -> ApiResult<Json<Value>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let _ = state
+        .service
+        .purge_nodes(&owner_id, NodeSpace::Default, &input.ids)
+        .await?;
+    Ok(Json(json!({ "purged": input.ids.len() })))
+}
+
+async fn empty_trash(State(state): State<HttpState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let ids = state
+        .service
+        .list_trash(&owner_id, NodeSpace::Default)
+        .await?
+        .into_iter()
+        .map(|node| node.id)
+        .collect::<Vec<_>>();
+    if !ids.is_empty() {
+        let _ = state
+            .service
+            .purge_nodes(&owner_id, NodeSpace::Default, &ids)
+            .await?;
+    }
+    Ok(Json(json!({ "purged": ids.len() })))
+}
+
+#[derive(Deserialize)]
+struct UploadInput {
+    parent_id: Option<String>,
+    name: String,
+    size_bytes: i64,
+    mime_type: Option<String>,
+    chunk_size: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+struct CompleteUploadQuery {
+    #[serde(default)]
+    policy: Option<UploadConflictPolicy>,
+}
+
+async fn initialize_upload(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<UploadInput>,
+) -> ApiResult<Json<rdrive_domain::UploadSession>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let upload = state
+        .service
+        .initialize_upload(
+            &owner_id,
+            NodeSpace::Default,
+            NewUpload {
+                parent_id: input.parent_id,
+                name: input.name,
+                size_bytes: input.size_bytes,
+                mime_type: input.mime_type.unwrap_or_default(),
+                chunk_size: input.chunk_size,
+            },
+        )
+        .await?;
+    Ok(Json(upload))
+}
+
+async fn get_upload(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<rdrive_domain::UploadSession>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    Ok(Json(
+        state
+            .service
+            .upload_session(&owner_id, NodeSpace::Default, &id)
+            .await?,
+    ))
+}
+
+async fn upload_part(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path((id, part_no)): Path<(String, i64)>,
+    body: Body,
+) -> ApiResult<Json<rdrive_domain::UploadPart>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let stream: ChunkStream = Box::pin(
+        body.into_data_stream()
+            .map(|result| result.map_err(|error| std::io::Error::other(error.to_string()))),
+    );
+    Ok(Json(
+        state
+            .service
+            .stage_part(&owner_id, NodeSpace::Default, &id, part_no, stream)
+            .await?,
+    ))
+}
+
+async fn check_upload(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<UploadCheck>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    Ok(Json(
+        state
+            .service
+            .check_upload(&owner_id, NodeSpace::Default, &id)
+            .await?,
+    ))
+}
+
+async fn complete_upload(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<CompleteUploadQuery>,
+) -> ApiResult<Json<UploadFinalizeResult>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let result = state
+        .service
+        .complete_upload(
+            &owner_id,
+            NodeSpace::Default,
+            &id,
+            query.policy.unwrap_or_default(),
+        )
+        .await?;
+    let service = Arc::clone(&state.service);
+    tokio::spawn(async move {
+        if let Err(error) = service.process_pending_media(8).await {
+            tracing::warn!(%error, "触发媒体预处理失败");
+        }
+    });
+    Ok(Json(result))
+}
+
+async fn cancel_upload(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    state
+        .service
+        .cancel_upload(&owner_id, NodeSpace::Default, &id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn node_content(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let range = parse_range(headers.get(RANGE))?;
+    let opened = state
+        .service
+        .open_file(&owner_id, NodeSpace::Default, &id, range)
+        .await?;
+    Ok(file_response(opened, true))
+}
+
+async fn node_metadata(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<MediaMetadataView>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    Ok(Json(
+        state.service.get_media_metadata(&owner_id, &id).await?,
+    ))
+}
+
+async fn node_derivative(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path((id, profile)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let range = parse_range(headers.get(RANGE))?;
+    let opened = state
+        .service
+        .open_derivative(&owner_id, NodeSpace::Default, &id, &profile, range)
+        .await?;
+    Ok(file_response(opened, false))
+}
+
+async fn create_link(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<CreateLink>,
+) -> ApiResult<Json<AccessLink>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    Ok(Json(state.service.create_link(&owner_id, input).await?))
+}
+
+async fn list_links(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Items<AccessLink>>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    Ok(Json(Items {
+        items: state.service.list_links(&owner_id).await?,
+    }))
+}
+
+async fn revoke_link(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    state.service.revoke_link(&owner_id, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn public_link_info(
+    State(state): State<HttpState>,
+    Path(token): Path<String>,
+) -> ApiResult<Json<rdrive_application::PublicLinkView>> {
+    Ok(Json(state.service.public_link_info(&token).await?))
+}
+
+#[derive(Deserialize)]
+struct UnlockInput {
+    password: String,
+}
+
+async fn public_unlock(
+    State(state): State<HttpState>,
+    Path(token): Path<String>,
+    Json(input): Json<UnlockInput>,
+) -> ApiResult<Response> {
+    let grant = state.service.unlock_link(&token, &input.password).await?;
+    let max_age = (grant.expires_at - Utc::now()).num_seconds().max(0);
+    let cookie_name = grant_cookie_name(&token);
+    let cookie = build_cookie(
+        &cookie_name,
+        &grant.token,
+        &format!("/api/v1/public/links/{token}"),
+        max_age,
+        state.cookie_secure,
+    );
+    let mut response = Json(json!({
+        "grant": grant.token,
+        "expires_at": grant.expires_at
+    }))
+    .into_response();
+    response.headers_mut().insert(
+        SET_COOKIE,
+        HeaderValue::from_str(&cookie)
+            .map_err(|_| AppError::Internal("无法生成分享访问 Cookie".to_string()))?,
+    );
+    Ok(response)
+}
+
+async fn public_content(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+) -> ApiResult<Response> {
+    let grant = headers
+        .get("x-rdrive-grant")
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned)
+        .or_else(|| cookie_value(&headers, &grant_cookie_name(&token)));
+    let range = parse_range(headers.get(RANGE))?;
+    let opened = state
+        .service
+        .open_public_file(&token, grant.as_deref(), range)
+        .await?;
+    Ok(file_response(opened, true))
+}
+
+async fn list_media(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(query): Query<MediaQuery>,
+) -> ApiResult<Json<Items<MediaAsset>>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let items = state
+        .service
+        .list_media(&owner_id, query.kind.as_deref())
+        .await?;
+    Ok(Json(Items { items }))
+}
+
+#[derive(Deserialize)]
+struct MediaQuery {
+    kind: Option<String>,
+}
+
+async fn list_collections(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Items<Collection>>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    Ok(Json(Items {
+        items: state.service.list_collections(&owner_id).await?,
+    }))
+}
+
+async fn create_collection(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<CollectionInput>,
+) -> ApiResult<Json<Collection>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    Ok(Json(
+        state.service.create_collection(&owner_id, input).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct NodeIdInput {
+    node_id: String,
+}
+
+async fn add_collection_item(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<NodeIdInput>,
+) -> ApiResult<StatusCode> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    state
+        .service
+        .add_collection_item(&owner_id, &id, &input.node_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_collection_item(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path((id, node_id)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    state
+        .service
+        .remove_collection_item(&owner_id, &id, &node_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_collection_items(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Items<MediaAsset>>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    Ok(Json(Items {
+        items: state.service.list_collection_items(&owner_id, &id).await?,
+    }))
+}
+
+async fn list_documents(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Items<Node>>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    Ok(Json(Items {
+        items: state.service.list_snippets(&owner_id).await?,
+    }))
+}
+
+async fn create_document(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<DocumentInput>,
+) -> ApiResult<Response> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    document_response(state.service.create_document(&owner_id, input).await?)
+}
+
+async fn get_document(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let document = state.service.get_document(&owner_id, &id).await?;
+    document_response(document)
+}
+
+#[derive(Deserialize)]
+struct DocumentSaveInput {
+    content: String,
+}
+
+async fn save_document(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<DocumentSaveInput>,
+) -> ApiResult<Response> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let expected = headers.get(IF_MATCH).and_then(|value| value.to_str().ok());
+    let document = state
+        .service
+        .save_document(&owner_id, &id, &input.content, expected)
+        .await?;
+    document_response(document)
+}
+
+fn document_response(document: Document) -> ApiResult<Response> {
+    let etag = format!("\"{}\"", document.etag);
+    let mut response = Json(document).into_response();
+    response.headers_mut().insert(
+        "etag",
+        HeaderValue::from_str(&etag)
+            .map_err(|_| AppError::Internal("无法生成 ETag".to_string()))?,
+    );
+    Ok(response)
+}
+
+async fn create_pairing_code(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let owner_id = authenticate_user(&state, &headers).await?.id;
+    let (code, expires_at) = state.service.create_pairing_code(&owner_id).await?;
+    Ok(Json(json!({ "code": code, "expires_at": expires_at })))
+}
+
+async fn pair_device(
+    State(state): State<HttpState>,
+    Json(input): Json<PairDeviceInput>,
+) -> ApiResult<Json<DeviceSession>> {
+    Ok(Json(state.service.pair_device(input).await?))
+}
+
+async fn list_devices(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Items<Device>>> {
+    let owner_id = authenticate_user(&state, &headers).await?.id;
+    Ok(Json(Items {
+        items: state.service.list_devices(&owner_id).await?,
+    }))
+}
+
+async fn revoke_device(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let owner_id = authenticate_user(&state, &headers).await?.id;
+    state.service.revoke_device(&owner_id, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn sync_bootstrap(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<rdrive_application::SyncBootstrap>> {
+    let device = authenticate_device(&state, &headers).await?;
+    Ok(Json(state.service.sync_bootstrap(&device).await?))
+}
+
+#[derive(Deserialize)]
+struct DeltaQuery {
+    after: i64,
+    limit: Option<i64>,
+}
+
+async fn sync_delta(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(query): Query<DeltaQuery>,
+) -> ApiResult<Json<rdrive_application::SyncDelta>> {
+    let device = authenticate_device(&state, &headers).await?;
+    Ok(Json(
+        state
+            .service
+            .sync_delta(&device, query.after, query.limit.unwrap_or(200))
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct MutationsInput {
+    mutations: Vec<SyncMutation>,
+}
+
+async fn sync_mutations(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<MutationsInput>,
+) -> ApiResult<Json<Value>> {
+    let device = authenticate_device(&state, &headers).await?;
+    let results = state
+        .service
+        .apply_sync_mutations(&device, &input.mutations)
+        .await?;
+    Ok(Json(json!({ "results": results })))
+}
+
+async fn create_sync_profile(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<SyncProfileInput>,
+) -> ApiResult<Json<rdrive_domain::SyncProfile>> {
+    let device = authenticate_device(&state, &headers).await?;
+    Ok(Json(
+        state.service.create_sync_profile(&device, input).await?,
+    ))
+}
+
+async fn list_sync_profiles(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Items<rdrive_domain::SyncProfile>>> {
+    let device = authenticate_device(&state, &headers).await?;
+    Ok(Json(Items {
+        items: state.service.list_sync_profiles(&device).await?,
+    }))
+}
+
+fn vault_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-vault-token")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| cookie_value(headers, VAULT_COOKIE))
+}
+
+async fn require_vault(state: &HttpState, headers: &HeaderMap, owner_id: &str) -> ApiResult<()> {
+    let token = vault_token(headers).ok_or(AppError::Unauthorized)?;
+    state.service.authenticate_vault(owner_id, &token).await?;
+    Ok(())
+}
+
+fn vault_grant_response(
+    state: &HttpState,
+    grant: rdrive_application::VaultGrant,
+) -> ApiResult<Response> {
+    let max_age = (grant.expires_at - Utc::now()).num_seconds().max(0);
+    let cookie = build_cookie(
+        VAULT_COOKIE,
+        &grant.token,
+        VAULT_PATH,
+        max_age,
+        state.cookie_secure,
+    );
+    let mut response = Json(json!({
+        "token": grant.token,
+        "expires_at": grant.expires_at
+    }))
+    .into_response();
+    response.headers_mut().insert(
+        SET_COOKIE,
+        HeaderValue::from_str(&cookie)
+            .map_err(|_| AppError::Internal("无法生成私密空间凭证 Cookie".to_string()))?,
+    );
+    Ok(response)
+}
+
+async fn vault_status(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<rdrive_application::VaultStatus>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let token = vault_token(&headers);
+    Ok(Json(
+        state
+            .service
+            .vault_status(&owner_id, token.as_deref())
+            .await?,
+    ))
+}
+
+async fn vault_setup(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<UnlockInput>,
+) -> ApiResult<Response> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let grant = state
+        .service
+        .setup_vault(&owner_id, &input.password)
+        .await?;
+    vault_grant_response(&state, grant)
+}
+
+async fn vault_unlock(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<UnlockInput>,
+) -> ApiResult<Response> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let grant = state
+        .service
+        .unlock_vault(&owner_id, &input.password)
+        .await?;
+    vault_grant_response(&state, grant)
+}
+
+async fn vault_lock(State(state): State<HttpState>, headers: HeaderMap) -> ApiResult<Response> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    state.service.lock_vault(&owner_id).await?;
+    let cookie = build_cookie(VAULT_COOKIE, "", VAULT_PATH, 0, state.cookie_secure);
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response.headers_mut().insert(
+        SET_COOKIE,
+        HeaderValue::from_str(&cookie)
+            .map_err(|_| AppError::Internal("无法清理私密空间 Cookie".to_string()))?,
+    );
+    Ok(response)
+}
+
+async fn vault_list_nodes(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(query): Query<NodeQuery>,
+) -> ApiResult<Json<Items<Node>>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    require_vault(&state, &headers, &owner_id).await?;
+    let kind = match query.kind.as_deref() {
+        Some(value) => Some(
+            NodeKind::parse(value)
+                .ok_or_else(|| AppError::BadRequest("无效的节点类型".to_string()))?,
+        ),
+        None => None,
+    };
+    let items = state
+        .service
+        .list_nodes(
+            &owner_id,
+            NodeSpace::Private,
+            query.parent_id.as_deref(),
+            kind,
+            query.q.as_deref(),
+        )
+        .await?;
+    Ok(Json(Items { items }))
+}
+
+async fn vault_create_folder(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<FolderInput>,
+) -> ApiResult<Json<Node>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    require_vault(&state, &headers, &owner_id).await?;
+    Ok(Json(
+        state
+            .service
+            .create_folder(
+                &owner_id,
+                NodeSpace::Private,
+                input.parent_id.as_deref(),
+                &input.name,
+            )
+            .await?,
+    ))
+}
+
+async fn vault_update_node(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<UpdateNodeInput>,
+) -> ApiResult<Json<Node>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    require_vault(&state, &headers, &owner_id).await?;
+    let mut node = state
+        .service
+        .get_node(&owner_id, NodeSpace::Private, &id)
+        .await?;
+    if let Some(name) = input.name {
+        node = state
+            .service
+            .rename_node(&owner_id, NodeSpace::Private, &id, &name)
+            .await?;
+    }
+    if let Some(parent_id) = input.parent_id {
+        node = state
+            .service
+            .move_node(&owner_id, NodeSpace::Private, &id, parent_id.as_deref())
+            .await?;
+    }
+    Ok(Json(node))
+}
+
+async fn vault_trash_node(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Items<Node>>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    require_vault(&state, &headers, &owner_id).await?;
+    let items = state
+        .service
+        .trash_nodes(&owner_id, NodeSpace::Private, &[id])
+        .await?;
+    Ok(Json(Items { items }))
+}
+
+async fn vault_batch_trash(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<IdsInput>,
+) -> ApiResult<Json<Items<Node>>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    require_vault(&state, &headers, &owner_id).await?;
+    let items = state
+        .service
+        .trash_nodes(&owner_id, NodeSpace::Private, &input.ids)
+        .await?;
+    Ok(Json(Items { items }))
+}
+
+async fn vault_node_content(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    require_vault(&state, &headers, &owner_id).await?;
+    let range = parse_range(headers.get(RANGE))?;
+    let opened = state
+        .service
+        .open_file(&owner_id, NodeSpace::Private, &id, range)
+        .await?;
+    Ok(file_response(opened, true))
+}
+
+async fn vault_list_trash(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Items<Node>>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    require_vault(&state, &headers, &owner_id).await?;
+    Ok(Json(Items {
+        items: state
+            .service
+            .list_trash(&owner_id, NodeSpace::Private)
+            .await?,
+    }))
+}
+
+async fn vault_restore_trash(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<IdsInput>,
+) -> ApiResult<Json<Items<Node>>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    require_vault(&state, &headers, &owner_id).await?;
+    let items = state
+        .service
+        .restore_nodes(&owner_id, NodeSpace::Private, &input.ids)
+        .await?;
+    Ok(Json(Items { items }))
+}
+
+async fn vault_purge_trash(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<IdsInput>,
+) -> ApiResult<Json<Value>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    require_vault(&state, &headers, &owner_id).await?;
+    let _ = state
+        .service
+        .purge_nodes(&owner_id, NodeSpace::Private, &input.ids)
+        .await?;
+    Ok(Json(json!({ "purged": input.ids.len() })))
+}
+
+async fn vault_empty_trash(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    require_vault(&state, &headers, &owner_id).await?;
+    let ids = state
+        .service
+        .list_trash(&owner_id, NodeSpace::Private)
+        .await?
+        .into_iter()
+        .map(|node| node.id)
+        .collect::<Vec<_>>();
+    if !ids.is_empty() {
+        let _ = state
+            .service
+            .purge_nodes(&owner_id, NodeSpace::Private, &ids)
+            .await?;
+    }
+    Ok(Json(json!({ "purged": ids.len() })))
+}
+
+async fn vault_initialize_upload(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<UploadInput>,
+) -> ApiResult<Json<rdrive_domain::UploadSession>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    require_vault(&state, &headers, &owner_id).await?;
+    let upload = state
+        .service
+        .initialize_upload(
+            &owner_id,
+            NodeSpace::Private,
+            NewUpload {
+                parent_id: input.parent_id,
+                name: input.name,
+                size_bytes: input.size_bytes,
+                mime_type: input.mime_type.unwrap_or_default(),
+                chunk_size: input.chunk_size,
+            },
+        )
+        .await?;
+    Ok(Json(upload))
+}
+
+async fn vault_get_upload(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<rdrive_domain::UploadSession>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    require_vault(&state, &headers, &owner_id).await?;
+    Ok(Json(
+        state
+            .service
+            .upload_session(&owner_id, NodeSpace::Private, &id)
+            .await?,
+    ))
+}
+
+async fn vault_upload_part(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path((id, part_no)): Path<(String, i64)>,
+    body: Body,
+) -> ApiResult<Json<rdrive_domain::UploadPart>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    require_vault(&state, &headers, &owner_id).await?;
+    let stream: ChunkStream = Box::pin(
+        body.into_data_stream()
+            .map(|result| result.map_err(|error| std::io::Error::other(error.to_string()))),
+    );
+    Ok(Json(
+        state
+            .service
+            .stage_part(&owner_id, NodeSpace::Private, &id, part_no, stream)
+            .await?,
+    ))
+}
+
+async fn vault_check_upload(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<UploadCheck>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    require_vault(&state, &headers, &owner_id).await?;
+    Ok(Json(
+        state
+            .service
+            .check_upload(&owner_id, NodeSpace::Private, &id)
+            .await?,
+    ))
+}
+
+async fn vault_complete_upload(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<CompleteUploadQuery>,
+) -> ApiResult<Json<UploadFinalizeResult>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    require_vault(&state, &headers, &owner_id).await?;
+    Ok(Json(
+        state
+            .service
+            .complete_upload(
+                &owner_id,
+                NodeSpace::Private,
+                &id,
+                query.policy.unwrap_or_default(),
+            )
+            .await?,
+    ))
+}
+
+async fn vault_cancel_upload(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    require_vault(&state, &headers, &owner_id).await?;
+    state
+        .service
+        .cancel_upload(&owner_id, NodeSpace::Private, &id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn run_cleanup(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<rdrive_application::CleanupReport>> {
+    let _ = authenticate_user(&state, &headers).await?;
+    Ok(Json(state.service.cleanup().await?))
+}
+
+struct OwnerIdentity {
+    owner_id: String,
+    user: Option<rdrive_domain::User>,
+    device: Option<Device>,
+}
+
+async fn authenticate_owner(state: &HttpState, headers: &HeaderMap) -> ApiResult<OwnerIdentity> {
+    if let Some(token) = bearer_token(headers) {
+        if let Ok(device) = state.service.authenticate_device(&token).await {
+            return Ok(OwnerIdentity {
+                owner_id: device.owner_id.clone(),
+                user: None,
+                device: Some(device),
+            });
+        }
+        if let Ok(user) = state.service.authenticate_session(&token).await {
+            return Ok(OwnerIdentity {
+                owner_id: user.id.clone(),
+                user: Some(user),
+                device: None,
+            });
+        }
+        return Err(AppError::Unauthorized.into());
+    }
+    let token = cookie_value(headers, "rdrive_session").ok_or(AppError::Unauthorized)?;
+    let user = state.service.authenticate_session(&token).await?;
+    Ok(OwnerIdentity {
+        owner_id: user.id.clone(),
+        user: Some(user),
+        device: None,
+    })
+}
+
+async fn authenticate_device(state: &HttpState, headers: &HeaderMap) -> ApiResult<Device> {
+    let token = bearer_token(headers).ok_or(AppError::Unauthorized)?;
+    Ok(state.service.authenticate_device(&token).await?)
+}
+
+async fn authenticate_user(
+    state: &HttpState,
+    headers: &HeaderMap,
+) -> ApiResult<rdrive_domain::User> {
+    if let Some(token) = bearer_token(headers) {
+        return Ok(state.service.authenticate_session(&token).await?);
+    }
+    let token = cookie_value(headers, "rdrive_session").ok_or(AppError::Unauthorized)?;
+    Ok(state.service.authenticate_session(&token).await?)
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    for value in headers.get_all(COOKIE) {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for item in value.split(';') {
+            let Some((key, value)) = item.trim().split_once('=') else {
+                continue;
+            };
+            if key == name && !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn build_cookie(name: &str, value: &str, path: &str, max_age: i64, secure: bool) -> String {
+    format!(
+        "{name}={value}; Path={path}; HttpOnly; SameSite=Lax; Max-Age={max_age}{}",
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+fn grant_cookie_name(token: &str) -> String {
+    let prefix = &token[..token.len().min(16)];
+    format!("rdrive_share_{prefix}")
+}
+
+fn parse_range(value: Option<&HeaderValue>) -> Result<Option<(u64, Option<u64>)>, ApiError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let value = value
+        .to_str()
+        .map_err(|_| AppError::BadRequest("Range 头无效".to_string()))?;
+    let bytes = value
+        .strip_prefix("bytes=")
+        .ok_or_else(|| AppError::BadRequest("仅支持 bytes Range".to_string()))?;
+    if bytes.contains(',') {
+        return Err(AppError::BadRequest("不支持多段 Range".to_string()).into());
+    }
+    let (start, end) = bytes
+        .split_once('-')
+        .ok_or_else(|| AppError::BadRequest("Range 格式无效".to_string()))?;
+    if start.is_empty() {
+        return Err(AppError::BadRequest("不支持后缀 Range".to_string()).into());
+    }
+    let start = start
+        .parse::<u64>()
+        .map_err(|_| AppError::BadRequest("Range 起点无效".to_string()))?;
+    let end = if end.is_empty() {
+        None
+    } else {
+        Some(
+            end.parse::<u64>()
+                .map_err(|_| AppError::BadRequest("Range 终点无效".to_string()))?,
+        )
+    };
+    Ok(Some((start, end)))
+}
+
+fn file_response(opened: rdrive_application::OpenedFile, attachment: bool) -> Response {
+    let end = opened.range_start + opened.range_len.saturating_sub(1);
+    let partial = opened.range_start > 0 || opened.range_len < opened.total_size;
+    let status = if partial {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    let stream = ReaderStream::new(opened.reader);
+    let mut response = Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, opened.content_type)
+        .header(CONTENT_LENGTH, opened.range_len.to_string())
+        .header(ACCEPT_RANGES, "bytes")
+        .header(CACHE_CONTROL, "private, no-store")
+        .header("etag", format!("\"{}\"", opened.node.id));
+    if partial {
+        response = response.header(
+            CONTENT_RANGE,
+            format!("bytes {}-{}/{}", opened.range_start, end, opened.total_size),
+        );
+    }
+    let safe_name = opened.node.name.replace(['"', '\r', '\n'], "_");
+    response = response.header(
+        CONTENT_DISPOSITION,
+        format!(
+            "{}; filename=\"{}\"",
+            if attachment { "attachment" } else { "inline" },
+            safe_name
+        ),
+    );
+    response
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error":{"code":"internal_error","message":"无法构造文件响应"}})),
+            )
+                .into_response()
+        })
+}
