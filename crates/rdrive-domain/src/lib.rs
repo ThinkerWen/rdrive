@@ -93,14 +93,47 @@ pub struct Node {
     pub updated_at: DateTime<Utc>,
 }
 
+pub const LOCAL_STORAGE_ID: &str = "local";
+
+pub fn local_storage_id() -> String {
+    LOCAL_STORAGE_ID.to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub struct BlobLocator {
+    pub storage_id: String,
+    pub key: String,
+}
+
+impl BlobLocator {
+    pub fn new(storage_id: impl Into<String>, key: impl Into<String>) -> Self {
+        Self {
+            storage_id: storage_id.into(),
+            key: key.into(),
+        }
+    }
+
+    pub fn local(key: impl Into<String>) -> Self {
+        Self::new(LOCAL_STORAGE_ID, key)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Blob {
     pub id: String,
+    #[serde(default = "local_storage_id", skip_serializing)]
+    pub storage_id: String,
     pub storage_key: String,
     pub size_bytes: i64,
     pub checksum_sha256: String,
     pub ref_count: i64,
     pub state: String,
+}
+
+impl Blob {
+    pub fn locator(&self) -> BlobLocator {
+        BlobLocator::new(self.storage_id.clone(), self.storage_key.clone())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +149,8 @@ pub struct UploadSession {
     pub parent_id: Option<String>,
     #[serde(default)]
     pub space: NodeSpace,
+    #[serde(default = "local_storage_id", skip_serializing)]
+    pub storage_id: String,
     pub name: String,
     pub size_bytes: i64,
     pub mime_type: String,

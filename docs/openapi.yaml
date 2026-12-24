@@ -1328,6 +1328,38 @@ paths:
                   removed_blobs: { type: integer }
                   removed_changes: { type: integer }
 
+  /admin/settings/storage:
+    get:
+      tags: [auth]
+      summary: 获取存储后端设置（仅浏览器所有者会话）
+      description: 返回当前生效后端、S3 非敏感配置、配置来源与是否已有 S3 对象；不会返回 Secret Key。
+      responses:
+        "200":
+          description: 当前存储设置
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StorageSettingsView" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    put:
+      tags: [auth]
+      summary: 保存存储后端设置（仅浏览器所有者会话）
+      description: 保存到 SQLite 后立即对后续新上传、文档与媒体派生对象生效；已有对象继续按 storage_id 读取。已有 S3 对象时禁止直接更换 Endpoint、Bucket 或 Prefix。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StorageSettingsUpdate" }
+      responses:
+        "200":
+          description: 保存后的存储设置
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StorageSettingsView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
 components:
   securitySchemes:
     cookieAuth:
@@ -1365,6 +1397,11 @@ components:
       required: true
       schema: { type: string }
   responses:
+    BadRequest:
+      description: 请求参数无效
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
     Unauthorized:
       description: 未认证或凭据已撤销
       content:
@@ -1592,8 +1629,8 @@ components:
         lens_model: { type: [string, "null"] }
         creator: { type: [string, "null"] }
         captured_at: { type: [string, "null"], format: date-time }
-        captured_at_local: { type: [string, "null"], description: 拍摄地本地时间，格式 YYYY-MM-DD HH:MM:SS }
-        timezone: { type: [string, "null"], description: 拍摄时间对应的 UTC 偏移，例如 +08:00 }
+        captured_at_local: { type: [string, "null"], description: "拍摄地本地时间，格式 YYYY-MM-DD HH:MM:SS" }
+        timezone: { type: [string, "null"], description: "拍摄时间对应的 UTC 偏移，例如 +08:00" }
         latitude: { type: [number, "null"] }
         longitude: { type: [number, "null"] }
         title: { type: [string, "null"] }
@@ -1649,6 +1686,57 @@ components:
           type: string
           description: 一次性返回的短期 grant；服务端只保存令牌哈希，同时写入 rdrive_vault HttpOnly Cookie
         expires_at: { type: string, format: date-time }
+    S3StorageSettingsView:
+      type: object
+      required: [endpoint, region, bucket, prefix, access_key, secret_key_configured]
+      properties:
+        endpoint: { type: string }
+        region: { type: string }
+        bucket: { type: string }
+        prefix: { type: string }
+        access_key: { type: string }
+        secret_key_configured: { type: boolean }
+    StorageSettingsView:
+      type: object
+      required: [backend, source, has_s3_objects]
+      properties:
+        backend:
+          type: string
+          enum: [local, s3]
+        s3:
+          oneOf:
+            - $ref: "#/components/schemas/S3StorageSettingsView"
+            - type: "null"
+        source:
+          type: string
+          enum: [database, environment, default]
+        updated_at: { type: [string, "null"], format: date-time }
+        has_s3_objects: { type: boolean }
+    S3StorageSettingsUpdate:
+      type: object
+      required: [endpoint, bucket, access_key]
+      properties:
+        endpoint: { type: string, example: "http://127.0.0.1:9000" }
+        region: { type: string, default: us-east-1 }
+        bucket: { type: string }
+        prefix: { type: string, default: "" }
+        access_key: { type: string }
+        secret_key:
+          type: string
+          format: password
+          description: 留空时沿用已保存的 Secret Key
+    StorageSettingsUpdate:
+      type: object
+      required: [backend]
+      properties:
+        backend:
+          type: string
+          enum: [local, s3]
+        s3:
+          oneOf:
+            - $ref: "#/components/schemas/S3StorageSettingsUpdate"
+            - type: "null"
+          description: backend=local 时可省略或传 null，服务端保留已有 S3 配置以便读取旧对象
     Document:
       type: object
       required: [node, language, content, etag]

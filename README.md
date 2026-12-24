@@ -11,6 +11,7 @@
 - **私密空间**：独立的 `space=private` 命名空间，需要单独设置访问密码才能进入；密码使用 Argon2id（每次哈希随机盐）保存，解锁后签发 30 分钟有效的随机 grant（数据库只存哈希），浏览器使用 `Path=/api/v1/vault` 的 HttpOnly Cookie，Flutter/原生客户端可使用 `X-Vault-Token`。私密目录、私密回收站和私密上传接口与文件搜索、相册/视频/音乐、文档、分享、默认回收站及设备同步严格隔离。
 - **文件内核**：逻辑节点、不可变版本、随机 Blob 键、同级命名唯一约束、移动/重命名不触碰物理对象、递归回收与恢复、配额预留与结算。
 - **流式传输**：分片会话、流式落盘、分片校验和、整体 SHA-256 检测、合并、幂等完成、取消、单段 Range 下载，不在内存中缓存整个文件。
+- **对象存储**：除本地磁盘外，支持 S3 兼容存储作为主存储。客户端 SDK 使用 `minio-rs`，Adapter 封装在 `rdrive-infra`，业务层只依赖 `BlobStore` 与 `BlobLocator(storage_id, key)`；上传仍由服务端代理接收分片并写入本地 staging，完成时再流式写入 S3。切换到 S3 后，数据库里 `storage_id=local` 的旧对象仍可从本地读取。
 - **重复文件处理**：上传完成后先调用 `POST /uploads/{id}/check` 检测同名与内容重复，再由用户选择跳过、仍然保留或覆盖（仅同名文件）；默认空间与私密空间严格隔离。内容去重按 `owner_id + space + checksum_sha256 + size_bytes` 复用物理 Blob 并维护 `ref_count`，逻辑配额仍按文件节点大小计算；覆盖会更新已有节点的版本而不是新建节点。
 - **分享**：统一访问链接、Argon2id 分享密码、短期 grant、有效期、访问/下载上限、撤销。密码不进入 URL，响应不返回密码哈希。
 - **媒体分类与相册**：按 MIME 自动投影为相册（`image/*`）、视频（`video/*`）、音乐（`audio/*`）。仅相册保留集合与成员增删，移出集合不影响原文件；视频提供弹窗播放，音乐提供列表与底部播放器。媒体资产仅从默认空间生成，私密文件不会出现在任何媒体列表。
@@ -19,7 +20,7 @@
 - **文档片段**：文本文件共享 Blob/版本/回收站/同步模型，支持 Markdown/CSV/代码高亮预览、语言识别、不可变新版本和 `If-Match`/ETag 并发保护。
 - **同步协议**：一次性配对码、设备凭据、单事务 bootstrap 快照、单调 `sync_seq` 增量流、墓碑、过期游标 `resync_required`、离线 mutation 幂等与版本冲突。
 - **可靠性**：所有可见状态写入在同一 SQLite 事务中记录同步变更；过期上传释放预留；零引用 Blob 经 24 小时宽限期和两阶段状态机回收；增量日志保留最近 100,000 条。
-- **任务与迁移工具**：`rdrive-worker` 周期维护与媒体重试；`rdrive-migrate preflight` 只读检查旧库结构。数据库迁移按版本顺序应用：`0002_vault_and_music.sql`（`schema_version < 2`）为历史节点与上传会话补充 `space=default`，`0003_upload_dedup.sql`（`schema_version < 3`）为 Blob 补充 owner/space 归属、上传会话 checksum 缓存与内容去重索引，`0004_media_derivatives.sql`（`schema_version < 4`）增加媒体处理状态、实况关联与派生对象表，`0005_media_metadata.sql`（`schema_version < 5`）增加按版本缓存的元数据表并安排历史媒体重算。
+- **任务与迁移工具**：`rdrive-worker` 周期维护与媒体重试；`rdrive-migrate preflight` 只读检查旧库结构。数据库迁移按版本顺序应用：`0002_vault_and_music.sql`（`schema_version < 2`）为历史节点与上传会话补充 `space=default`，`0003_upload_dedup.sql`（`schema_version < 3`）为 Blob 补充 owner/space 归属、上传会话 checksum 缓存与内容去重索引，`0004_media_derivatives.sql`（`schema_version < 4`）增加媒体处理状态、实况关联与派生对象表，`0005_media_metadata.sql`（`schema_version < 5`）增加按版本缓存的元数据表并安排历史媒体重算，`0006_storage_backends.sql`（`schema_version < 6`）为 Blob、派生对象和上传会话补充 `storage_id`，旧记录统一默认为 `local`。
 
 ## 快速开始
 
@@ -94,6 +95,33 @@ docker run -d --name rdrive-worker \
 
 容器默认以 UID/GID `10001` 运行；如果改为宿主机目录挂载，需要先执行 `chown -R 10001:10001 ./data`。通过 HTTPS 反向代理部署时设置 `RDRIVE_COOKIE_SECURE=true`。Compose 中的 `rdrive-worker` 负责周期维护和媒体重试，单独运行 `rdrive` 时仍会执行媒体预处理循环，但不会自动执行清理维护任务。
 
+## S3 对象存储
+
+登录后进入左侧“设置”页面即可在“本地磁盘”和“S3 兼容存储”之间切换，并填写 Endpoint、Region、Bucket、Prefix 与访问凭据。设置保存在 SQLite 的 `app_settings` 表中，保存后立即对后续的新上传文件、文档 Blob 和媒体派生对象生效，`rdrive` 与 `rdrive-worker` 会读取同一份持久化配置；本地 `RDRIVE_STORAGE_PATH` 继续用于上传暂存、本地旧对象和媒体临时文件。
+
+也可以在首次启动时通过环境变量设置默认后端。数据库中尚未保存设置时使用以下环境变量；一旦在后台保存，后台设置优先。
+
+```dotenv
+RDRIVE_STORAGE_BACKEND=s3
+RDRIVE_S3_ENDPOINT=http://127.0.0.1:9000
+RDRIVE_S3_REGION=us-east-1
+RDRIVE_S3_BUCKET=rdrive
+RDRIVE_S3_PREFIX=objects
+RDRIVE_S3_ACCESS_KEY=minioadmin
+RDRIVE_S3_SECRET_KEY=minioadmin
+```
+
+启动前需要先创建 Bucket，并授予该前缀下的 `PutObject`、`GetObject`、`DeleteObject` 与分片上传权限。rdrive 不会在启动时自动创建 Bucket，也不会把密钥写入日志或响应。对象在数据库中保存 `storage_id + storage_key`，实际 S3 Key 会拼接 `RDRIVE_S3_PREFIX`；因此同一个 Bucket 可以按前缀隔离多套环境。
+
+后台页面不会回显已保存的 Secret Key，留空保存表示保持原密钥不变。Secret Key 会保存在本地 SQLite 中，请像保护数据库文件一样保护它的文件权限；切换到本地存储时仍会保留已有 S3 配置，以便继续读取历史 S3 对象。已有 S3 对象后暂不允许直接更换 Endpoint、Bucket 或 Prefix，避免旧对象失去关联，但可以修改 Region 或轮换访问凭据。
+
+当前阶段采用服务端代理模式：
+
+- 分片仍落到本地 staging，保留既有断点续传、整体校验、去重与补偿逻辑。
+- 完成上传时在本地合并校验，再通过 `minio-rs` 流式 `PutObjectContent` 上传；超过单次上传阈值时 SDK 自动拆分 S3 Multipart，不会把整文件读入内存。
+- 读取通过 `GetObject` + Range 流式返回，由服务端反代给浏览器或 Flutter 客户端。
+- 在本地与 S3 之间切换不会搬移旧对象；对象按 `storage_id` 继续走原适配器读取，新对象写入当前选择的默认后端。暂不提供预签名直传、WebDAV 和自动迁移对象。
+
 ## 配置
 
 支持项目根目录 `.env` 或环境变量：
@@ -103,7 +131,14 @@ docker run -d --name rdrive-worker \
 | `RDRIVE_BIND` | `127.0.0.1:7331` | HTTP 监听地址 |
 | `RDRIVE_DATA_DIR` | `data` | 默认数据根目录 |
 | `RDRIVE_DATABASE_PATH` | `data/rdrive.db` | SQLite 文件 |
-| `RDRIVE_STORAGE_PATH` | `data/objects` | 本地 Blob 根目录 |
+| `RDRIVE_STORAGE_PATH` | `data/objects` | 本地 Blob、上传 staging 与媒体临时目录根路径 |
+| `RDRIVE_STORAGE_BACKEND` | `local` | 初始默认后端：`local` 或 `s3`；后台保存设置后以后台为准 |
+| `RDRIVE_S3_ENDPOINT` | 未设置 | 初始 S3 配置，例如 `http://127.0.0.1:9000` |
+| `RDRIVE_S3_REGION` | `us-east-1` | S3 区域 |
+| `RDRIVE_S3_BUCKET` | 未设置 | S3 模式下必填，Bucket 需预先存在 |
+| `RDRIVE_S3_PREFIX` | 空 | Bucket 内的对象前缀，可留空 |
+| `RDRIVE_S3_ACCESS_KEY` | 未设置 | 初始 S3 Access Key |
+| `RDRIVE_S3_SECRET_KEY` | 未设置 | 初始 S3 Secret Key，日志与 Debug 输出会脱敏 |
 | `RDRIVE_WEB_DIR` | `web/dist` | 前端构建产物 |
 | `RDRIVE_DEFAULT_QUOTA_BYTES` | 20 GiB | 初始所有者配额 |
 | `RDRIVE_DEFAULT_CHUNK_BYTES` | 4 MiB | 默认分片大小 |
@@ -133,7 +168,7 @@ docker run -d --name rdrive-worker \
 ├── crates/
 │   ├── rdrive-domain/         # 实体、错误与领域规则；不依赖 SQLx/Axum
 │   ├── rdrive-application/    # 用例、端口 trait、事务外编排
-│   ├── rdrive-infra/          # SQLite/SQLx、Argon2id、本地对象存储适配器
+│   ├── rdrive-infra/          # SQLite/SQLx、Argon2id、Local/S3 对象存储适配器
 │   ├── rdrive-http/           # Axum 适配器、Cookie/Bearer、Range、流
 │   ├── rdrive-jobs/           # 维护 worker
 │   └── rdrive-migration/      # 旧系统预检与后续导入扩展点
@@ -171,13 +206,13 @@ cargo test --workspace
 cd web && pnpm build
 ```
 
-当前测试使用真实 SQLite 与临时对象目录，覆盖完整服务链路和 HTTP 传输，包括：所有者初始化、同级重名、分片上传与幂等完成、内容重复检测与物理 Blob 复用、逻辑配额、跳过/保留副本/覆盖策略、覆盖版本与文件夹保护、跨空间去重隔离、Range、回收站、密码分享与 grant、ETag、相册成员语义、设备配对/吊销、增量同步、幂等 mutation、流式 HTTP 上传和 `206` 响应，以及音乐分类、EXIF/GPS/拍摄参数抽取、元数据版本化回放与覆盖失效、音乐/位置容器标签映射和私密空间隔离/独立密码流程。
+当前测试使用真实 SQLite 与临时对象目录，覆盖完整服务链路和 HTTP 传输，包括：所有者初始化、同级重名、分片上传与幂等完成、内容重复检测与物理 Blob 复用、逻辑配额、跳过/保留副本/覆盖策略、覆盖版本与文件夹保护、跨空间去重隔离、Range、回收站、密码分享与 grant、ETag、相册成员语义、设备配对/吊销、增量同步、幂等 mutation、流式 HTTP 上传和 `206` 响应，以及音乐分类、EXIF/GPS/拍摄参数抽取、元数据版本化回放与覆盖失效、音乐/位置容器标签映射和私密空间隔离/独立密码流程。`rdrive-infra/tests/s3_storage.rs` 在提供 `RDRIVE_TEST_S3_*` 环境变量时会连接真实 S3 兼容服务，验证上传、Range、合并、派生对象、空对象与幂等删除。
 
 ## v0.2 边界
 
 这是可运行、可验证的初版，不宣称已经完成生产级 M6：
 
-- 当前只实现本地对象存储与单个 SQLite 实例；端口已隔离，对象存储后端和 PostgreSQL 适配器尚未提供。
+- 对象存储已支持本地与 S3 兼容服务，数据库当前仍为单个 SQLite 实例；S3 暂未提供预签名直传、WebDAV 和本地对象自动迁移，PostgreSQL 适配器尚未提供。
 - 实况照片首版支持 Apple 同目录同基名配对与 Android 常见 XMP 内嵌格式；Apple content identifier 精确配对、更多厂商私有 Motion Photo 变体、Live Photo 编辑版本合并尚未实现，无法识别的图片会安全降级为普通照片。HEIC 与动态片段转换依赖本机外部工具，缺少工具时只标记状态而不会修改原始文件。
 - 元数据已覆盖 EXIF 相机/镜头/曝光/GPS/时间、容器创作者/版权/音乐标签和 ffprobe 音视频技术参数；厂商私有 MakerNote 的逐项标准化、反向地理编码、人脸/物体识别不在当前范围，未知容器标签保留在 `extra`。详情页展开地理位置时会由浏览器直接加载 OpenStreetMap 瓦片，不经过 rdrive 服务端；外部地图需联网访问。
 - 旧数据迁移目前只有只读预检，**不会写入或导入数据**；正式导入需要停止旧服务后按设计文档的迁移阶段执行。

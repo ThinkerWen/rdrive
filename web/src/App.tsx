@@ -4,6 +4,7 @@ import {
   Devices,
   FilmStrip,
   Folders,
+  GearSix,
   HardDrives,
   Images,
   LockKey,
@@ -42,19 +43,30 @@ import { Spinner } from '@/components/ui/spinner'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
-import type { User } from '@/types'
+import type { StorageBackend, StorageSettingsView, User } from '@/types'
 import { formatBytes } from '@/utils'
 import { AuthScreen } from '@/views/AuthScreen'
 import { DevicesView } from '@/views/DevicesView'
 import { FilesView } from '@/views/FilesView'
 import { GalleryView } from '@/views/GalleryView'
 import { PublicShare } from '@/views/PublicShare'
+import { SettingsView } from '@/views/SettingsView'
 import { SharesView } from '@/views/SharesView'
 import { SnippetsView } from '@/views/SnippetsView'
 import { TrashView } from '@/views/TrashView'
 import { VaultView } from '@/views/VaultView'
 
-type ViewKey = 'files' | 'gallery' | 'videos' | 'music' | 'snippets' | 'vault' | 'shares' | 'trash' | 'devices'
+type ViewKey =
+  | 'files'
+  | 'gallery'
+  | 'videos'
+  | 'music'
+  | 'snippets'
+  | 'vault'
+  | 'shares'
+  | 'trash'
+  | 'devices'
+  | 'settings'
 
 interface NavItem {
   key: ViewKey
@@ -74,6 +86,7 @@ const NAV_ITEMS: NavItem[] = [
   { key: 'shares', label: '分享', icon: ShareNetwork, group: '管理与同步' },
   { key: 'trash', label: '回收站', icon: Trash, group: '管理与同步' },
   { key: 'devices', label: '设备与同步', icon: Devices, group: '管理与同步' },
+  { key: 'settings', label: '设置', icon: GearSix, group: '管理与同步' },
 ]
 
 const VIEW_TITLES: Record<ViewKey, string> = {
@@ -86,6 +99,7 @@ const VIEW_TITLES: Record<ViewKey, string> = {
   shares: '分享',
   trash: '回收站',
   devices: '设备与同步',
+  settings: '设置',
 }
 
 function notify(message: string, tone: 'success' | 'error' = 'success') {
@@ -110,6 +124,7 @@ function WorkbenchApp() {
   const [checking, setChecking] = useState(true)
   const [active, setActive] = useState<ViewKey>('files')
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [storageBackend, setStorageBackend] = useState<StorageBackend>('local')
   const [theme, setTheme] = useState<'light' | 'dark'>(
     document.documentElement.classList.contains('dark') ? 'dark' : 'light',
   )
@@ -126,6 +141,13 @@ function WorkbenchApp() {
       })
       .finally(() => setChecking(false))
   }, [])
+
+  useEffect(() => {
+    if (!user) return
+    api.get<StorageSettingsView>('/admin/settings/storage')
+      .then((result) => setStorageBackend(result.backend))
+      .catch((cause) => console.error(cause))
+  }, [user])
 
   function toggleTheme() {
     const next = theme === 'light' ? 'dark' : 'light'
@@ -272,7 +294,7 @@ function WorkbenchApp() {
             <div className="flex-1" />
             <div className="hidden h-8 items-center gap-2 rounded-full border border-border bg-card px-3 text-xs text-muted-foreground md:flex">
               <span className="size-1.5 rounded-full bg-success" />
-              本地安全存储
+              {storageBackend === 's3' ? 'S3 对象存储' : '本地存储'}
             </div>
             <IconAction label={theme === 'light' ? '切换到深色模式' : '切换到浅色模式'} onClick={toggleTheme}>
               {theme === 'light' ? <Moon /> : <Sun />}
@@ -299,6 +321,10 @@ function WorkbenchApp() {
                 </DropdownMenuGroup>
                 <DropdownMenuSeparator />
                 <DropdownMenuGroup>
+                  <DropdownMenuItem onSelect={() => setActive('settings')}>
+                    <GearSix data-icon="inline-start" />
+                    设置
+                  </DropdownMenuItem>
                   <DropdownMenuItem onSelect={() => void logout()}>
                     <SignOut data-icon="inline-start" />
                     退出登录
@@ -318,6 +344,12 @@ function WorkbenchApp() {
             {active === 'shares' && <SharesView notify={notify} />}
             {active === 'trash' && <TrashView notify={notify} />}
             {active === 'devices' && <DevicesView notify={notify} />}
+            {active === 'settings' && (
+              <SettingsView
+                notify={notify}
+                onStorageChanged={(next) => setStorageBackend(next.backend)}
+              />
+            )}
           </main>
         </div>
 

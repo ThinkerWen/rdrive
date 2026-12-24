@@ -30,9 +30,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
 bytes = "1"
+chrono = "0.4"
 futures-util = "0.3"
 hex = "0.4"
 rdrive-domain = { path = "crates/rdrive-domain" }
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono"] }
 tempfile = "3"
 tokio = { version = "1", features = ["io-util"] }
 tower = { version = "0.5", features = ["util"] }

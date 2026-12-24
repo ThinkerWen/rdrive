@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
@@ -8,8 +8,8 @@ use rand::{
     rngs::OsRng,
 };
 use rdrive_domain::{
-    AccessLink, AppError, Collection, Device, Document, MediaAsset, MediaMetadataView, Node,
-    NodeKind, NodeSpace, SyncProfile, UploadConflictPolicy, UploadPart, UploadSession, User,
+    AccessLink, AppError, BlobLocator, Collection, Device, Document, MediaAsset, MediaMetadataView,
+    Node, NodeKind, NodeSpace, SyncProfile, UploadConflictPolicy, UploadPart, UploadSession, User,
     clean_name, is_text_mime,
 };
 use sha2::{Digest, Sha256};
@@ -20,8 +20,10 @@ use crate::models::{
     AppConfig, AuthResult, CleanupReport, CollectionInput, CompletedDerivative,
     CompletedMediaProcessing, CreateLink, DeviceSession, DocumentInput, InitializeOwner,
     LoginRequest, MediaProcessInput, MotionSourceInput, NewBlob, NewUpload, OpenedFile,
-    PairDeviceInput, PublicLinkView, SyncApplyResult, SyncBootstrap, SyncDelta, SyncMutation,
-    SyncProfileInput, UnlockGrant, UploadCheck, UploadFinalizeResult, VaultGrant, VaultStatus,
+    PairDeviceInput, PublicLinkView, S3StorageSettings, S3StorageSettingsUpdate, StorageBackend,
+    StorageSettings, StorageSettingsSource, StorageSettingsUpdate, StorageSettingsView,
+    SyncApplyResult, SyncBootstrap, SyncDelta, SyncMutation, SyncProfileInput, UnlockGrant,
+    UploadCheck, UploadFinalizeResult, VaultGrant, VaultStatus,
 };
 use crate::ports::{BlobStore, Clock, DriveStore, MediaProcessor, PasswordHasher};
 
@@ -32,6 +34,9 @@ pub struct DriveService {
     clock: Arc<dyn Clock>,
     media: Arc<dyn MediaProcessor>,
     config: AppConfig,
+    applied_storage: RwLock<StorageSettings>,
+    fallback_storage: StorageSettings,
+    fallback_storage_source: StorageSettingsSource,
 }
 
 impl DriveService {
@@ -50,11 +55,118 @@ impl DriveService {
             clock,
             media,
             config,
+            applied_storage: RwLock::new(StorageSettings::default()),
+            fallback_storage: StorageSettings::default(),
+            fallback_storage_source: StorageSettingsSource::Default,
         }
+    }
+
+    pub fn with_storage_settings(
+        mut self,
+        applied: StorageSettings,
+        fallback: StorageSettings,
+        fallback_source: StorageSettingsSource,
+    ) -> Self {
+        self.applied_storage = RwLock::new(applied);
+        self.fallback_storage = fallback;
+        self.fallback_storage_source = fallback_source;
+        self
     }
 
     pub fn config(&self) -> &AppConfig {
         &self.config
+    }
+
+    pub async fn storage_settings(&self) -> Result<StorageSettingsView, AppError> {
+        self.reload_storage_settings().await?;
+        let has_s3_objects = self.store.storage_has_objects("s3").await?;
+        match self.store.storage_settings().await? {
+            Some(record) => Ok(StorageSettingsView::from_settings(
+                &record.settings,
+                StorageSettingsSource::Database,
+                Some(record.updated_at),
+                has_s3_objects,
+            )),
+            None => Ok(StorageSettingsView::from_settings(
+                &self.fallback_storage,
+                self.fallback_storage_source,
+                None,
+                has_s3_objects,
+            )),
+        }
+    }
+
+    pub async fn update_storage_settings(
+        &self,
+        input: StorageSettingsUpdate,
+    ) -> Result<StorageSettingsView, AppError> {
+        let existing = match self.store.storage_settings().await? {
+            Some(record) => record.settings,
+            None => self.applied_storage()?,
+        };
+        let candidate = build_storage_settings(&existing, input)?;
+        let has_s3_objects = self.store.storage_has_objects("s3").await?;
+        if candidate.backend == StorageBackend::S3
+            && has_s3_objects
+            && let (Some(previous), Some(next)) = (existing.s3.as_ref(), candidate.s3.as_ref())
+            && (previous.endpoint != next.endpoint
+                || previous.bucket != next.bucket
+                || previous.prefix != next.prefix)
+        {
+            return Err(AppError::BadRequest(
+                "已有 S3 对象，暂不支持直接更换 Endpoint、Bucket 或 Prefix".to_string(),
+            ));
+        }
+        let previous_applied = self.applied_storage()?;
+        if let Err(error) = self.blobs.apply_storage_settings(&candidate).await {
+            return Err(match error {
+                AppError::Internal(message) => AppError::BadRequest(message),
+                other => other,
+            });
+        }
+        let record = match self
+            .store
+            .save_storage_settings(&candidate, self.clock.now())
+            .await
+        {
+            Ok(record) => record,
+            Err(error) => {
+                let _ = self.blobs.apply_storage_settings(&previous_applied).await;
+                return Err(error);
+            }
+        };
+        *self
+            .applied_storage
+            .write()
+            .map_err(|_| AppError::Internal("存储配置锁已损坏".to_string()))? = candidate;
+        Ok(StorageSettingsView::from_settings(
+            &record.settings,
+            StorageSettingsSource::Database,
+            Some(record.updated_at),
+            has_s3_objects,
+        ))
+    }
+
+    fn applied_storage(&self) -> Result<StorageSettings, AppError> {
+        self.applied_storage
+            .read()
+            .map(|settings| settings.clone())
+            .map_err(|_| AppError::Internal("存储配置锁已损坏".to_string()))
+    }
+
+    async fn reload_storage_settings(&self) -> Result<(), AppError> {
+        let Some(record) = self.store.storage_settings().await? else {
+            return Ok(());
+        };
+        if self.applied_storage()? == record.settings {
+            return Ok(());
+        }
+        self.blobs.apply_storage_settings(&record.settings).await?;
+        *self
+            .applied_storage
+            .write()
+            .map_err(|_| AppError::Internal("存储配置锁已损坏".to_string()))? = record.settings;
+        Ok(())
     }
 
     pub async fn initialize_owner(&self, input: InitializeOwner) -> Result<AuthResult, AppError> {
@@ -348,6 +460,7 @@ impl DriveService {
         space: NodeSpace,
         input: NewUpload,
     ) -> Result<UploadSession, AppError> {
+        self.reload_storage_settings().await?;
         if input.size_bytes < 0 {
             return Err(AppError::BadRequest("文件大小不能为负数".to_string()));
         }
@@ -370,6 +483,7 @@ impl DriveService {
             owner_id: owner_id.to_string(),
             parent_id: input.parent_id,
             space,
+            storage_id: self.blobs.default_storage_id().to_string(),
             name: clean_name(&input.name),
             size_bytes: input.size_bytes,
             mime_type,
@@ -475,6 +589,7 @@ impl DriveService {
             .check_upload_conflicts(
                 owner_id,
                 space,
+                &upload.storage_id,
                 upload.parent_id.as_deref(),
                 &upload.name,
                 upload.size_bytes,
@@ -517,16 +632,18 @@ impl DriveService {
 
         let blob_id = new_id();
         let storage_key = format!("blobs/{blob_id}");
+        let target = BlobLocator::new(upload.storage_id.clone(), storage_key.clone());
         let stored = self
             .blobs
-            .assemble_upload(session_id, &numbers, &storage_key)
+            .assemble_upload(session_id, &numbers, &target)
             .await?;
         if stored.size_bytes != upload.size_bytes {
-            let _ = self.blobs.delete(&storage_key).await;
+            let _ = self.blobs.delete(&target).await;
             return Err(AppError::Internal("合并后的对象大小不一致".to_string()));
         }
         let blob = NewBlob {
             id: blob_id,
+            storage_id: upload.storage_id,
             storage_key,
             size_bytes: stored.size_bytes,
             checksum_sha256: stored.checksum_sha256,
@@ -538,9 +655,9 @@ impl DriveService {
         match result {
             Ok(result) => {
                 if result.blob_reused
-                    && let Err(error) = self.blobs.delete(&blob.storage_key).await
+                    && let Err(error) = self.blobs.delete(&target).await
                 {
-                    tracing::warn!(%error, key = %blob.storage_key, "删除重复合并对象失败");
+                    tracing::warn!(%error, key = %target.key, "删除重复合并对象失败");
                 }
                 if let Err(error) = self.blobs.discard_upload(session_id).await {
                     tracing::warn!(%error, %session_id, "清理已完成上传暂存失败");
@@ -548,7 +665,7 @@ impl DriveService {
                 Ok(result)
             }
             Err(error) => {
-                let _ = self.blobs.delete(&blob.storage_key).await;
+                let _ = self.blobs.delete(&target).await;
                 Err(error)
             }
         }
@@ -603,7 +720,7 @@ impl DriveService {
             .map_err(|_| AppError::Internal("对象大小无效".to_string()))?;
         let (start, end) = resolve_range(range, size)?;
         let len = end.saturating_sub(start);
-        let reader = self.blobs.open(&file.blob.storage_key, start, len).await?;
+        let reader = self.blobs.open(&file.blob.locator(), start, len).await?;
         Ok(OpenedFile {
             content_type: file.node.mime_type.clone(),
             node: file.node,
@@ -645,7 +762,11 @@ impl DriveService {
             .map_err(|_| AppError::Internal("派生对象大小无效".to_string()))?;
         let (start, end) = resolve_range(range, size)?;
         let len = end.saturating_sub(start);
-        let reader = self.blobs.open(&derivative.storage_key, start, len).await?;
+        let locator = BlobLocator::new(
+            derivative.storage_id.clone(),
+            derivative.storage_key.clone(),
+        );
+        let reader = self.blobs.open(&locator, start, len).await?;
         Ok(OpenedFile {
             content_type: derivative.mime_type,
             node: file.node,
@@ -876,6 +997,7 @@ impl DriveService {
     }
 
     pub async fn process_pending_media(&self, limit: i64) -> Result<usize, AppError> {
+        self.reload_storage_settings().await?;
         let jobs = self.store.claim_media_jobs(limit, self.clock.now()).await?;
         let mut completed = 0;
         for job in jobs {
@@ -919,7 +1041,7 @@ impl DriveService {
         let extension = media_file_extension(&file.node.name, &file.node.mime_type);
         let source_path = work_dir.join(format!("source.{extension}"));
         self.blobs
-            .copy_to_path(&file.blob.storage_key, &source_path)
+            .copy_to_path(&file.blob.locator(), &source_path)
             .await?;
 
         let motion_node = if let Some(motion_node_id) = &job.motion_node_id {
@@ -942,7 +1064,7 @@ impl DriveService {
             let extension = media_file_extension(&info.node.name, &info.node.mime_type);
             let motion_path = work_dir.join(format!("motion-source.{extension}"));
             self.blobs
-                .copy_to_path(&info.blob.storage_key, &motion_path)
+                .copy_to_path(&info.blob.locator(), &motion_path)
                 .await?;
             Some(MotionSourceInput {
                 path: motion_path,
@@ -966,21 +1088,24 @@ impl DriveService {
 
         let mut derivatives: Vec<CompletedDerivative> =
             Vec::with_capacity(result.derivatives.len());
-        let mut uploaded_keys: Vec<String> = Vec::with_capacity(result.derivatives.len());
+        let storage_id = self.blobs.default_storage_id().to_string();
+        let mut uploaded_objects: Vec<BlobLocator> = Vec::with_capacity(result.derivatives.len());
         for derivative in result.derivatives {
             let storage_key = format!("derivatives/{}/{}.bin", job.owner_id, new_id());
-            let stored = match self.blobs.put_file(&storage_key, &derivative.path).await {
+            let locator = BlobLocator::new(storage_id.clone(), storage_key.clone());
+            let stored = match self.blobs.put_file(&locator, &derivative.path).await {
                 Ok(stored) => stored,
                 Err(error) => {
-                    for key in &uploaded_keys {
-                        let _ = self.blobs.delete(key).await;
+                    for uploaded in &uploaded_objects {
+                        let _ = self.blobs.delete(uploaded).await;
                     }
                     return Err(error);
                 }
             };
-            uploaded_keys.push(storage_key.clone());
+            uploaded_objects.push(locator);
             derivatives.push(CompletedDerivative {
                 profile: derivative.profile,
+                storage_id: storage_id.clone(),
                 storage_key,
                 mime_type: derivative.mime_type,
                 width: derivative.width,
@@ -1022,15 +1147,15 @@ impl DriveService {
         {
             Ok(applied) => applied,
             Err(error) => {
-                for key in &uploaded_keys {
-                    let _ = self.blobs.delete(key).await;
+                for locator in &uploaded_objects {
+                    let _ = self.blobs.delete(locator).await;
                 }
                 return Err(error);
             }
         };
         if !applied {
-            for key in &uploaded_keys {
-                let _ = self.blobs.delete(key).await;
+            for locator in &uploaded_objects {
+                let _ = self.blobs.delete(locator).await;
             }
         }
         Ok(())
@@ -1119,7 +1244,8 @@ impl DriveService {
                 etag: blob.checksum_sha256,
             }),
             Err(error) => {
-                let _ = self.blobs.delete(&blob.storage_key).await;
+                let target = BlobLocator::new(blob.storage_id.clone(), blob.storage_key.clone());
+                let _ = self.blobs.delete(&target).await;
                 Err(error)
             }
         }
@@ -1139,7 +1265,7 @@ impl DriveService {
         }
         let mut reader = self
             .blobs
-            .open(&file.blob.storage_key, 0, file.blob.size_bytes as u64)
+            .open(&file.blob.locator(), 0, file.blob.size_bytes as u64)
             .await?;
         let mut content = String::new();
         reader
@@ -1192,21 +1318,23 @@ impl DriveService {
                 etag: blob.checksum_sha256,
             }),
             Err(error) => {
-                let _ = self.blobs.delete(&blob.storage_key).await;
+                let target = BlobLocator::new(blob.storage_id.clone(), blob.storage_key.clone());
+                let _ = self.blobs.delete(&target).await;
                 Err(error)
             }
         }
     }
 
     async fn write_document_blob(&self, bytes: Vec<u8>) -> Result<NewBlob, AppError> {
+        self.reload_storage_settings().await?;
         let id = new_id();
         let storage_key = format!("blobs/{id}");
-        let stored = self
-            .blobs
-            .put_bytes(&storage_key, Bytes::from(bytes))
-            .await?;
+        let storage_id = self.blobs.default_storage_id().to_string();
+        let target = BlobLocator::new(storage_id.clone(), storage_key.clone());
+        let stored = self.blobs.put_bytes(&target, Bytes::from(bytes)).await?;
         Ok(NewBlob {
             id,
+            storage_id,
             storage_key,
             size_bytes: stored.size_bytes,
             checksum_sha256: stored.checksum_sha256,
@@ -1369,16 +1497,19 @@ impl DriveService {
     }
 
     pub async fn cleanup(&self) -> Result<CleanupReport, AppError> {
+        self.reload_storage_settings().await?;
         let mut report = self.store.cleanup(self.clock.now()).await?;
-        let keys = report.orphan_object_keys.clone();
-        let mut deleted_keys = Vec::with_capacity(keys.len());
-        for key in &keys {
-            match self.blobs.delete(key).await {
-                Ok(()) => deleted_keys.push(key.clone()),
-                Err(error) => tracing::warn!(%error, %key, "删除孤立对象失败"),
+        let locators = report.orphan_object_keys.clone();
+        let mut deleted = Vec::with_capacity(locators.len());
+        for locator in &locators {
+            match self.blobs.delete(locator).await {
+                Ok(()) => deleted.push(locator.clone()),
+                Err(error) => {
+                    tracing::warn!(%error, storage_id = %locator.storage_id, key = %locator.key, "删除孤立对象失败")
+                }
             }
         }
-        report.removed_blobs = self.store.confirm_blob_deletions(&deleted_keys).await?;
+        report.removed_blobs = self.store.confirm_blob_deletions(&deleted).await?;
         for session_id in &report.expired_upload_ids {
             if let Err(error) = self.blobs.discard_upload(session_id).await {
                 tracing::warn!(%error, %session_id, "清理过期上传暂存失败");
@@ -1685,6 +1816,88 @@ fn language_for(name: &str, mime: &str) -> String {
 
 fn token_hash(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+fn build_storage_settings(
+    existing: &StorageSettings,
+    input: StorageSettingsUpdate,
+) -> Result<StorageSettings, AppError> {
+    match input.backend {
+        StorageBackend::Local => Ok(StorageSettings {
+            backend: StorageBackend::Local,
+            s3: existing.s3.clone(),
+        }),
+        StorageBackend::S3 => {
+            let update = input.s3.ok_or_else(|| {
+                AppError::BadRequest("选择 S3 存储时必须填写 S3 配置".to_string())
+            })?;
+            let previous_secret = existing
+                .s3
+                .as_ref()
+                .map(|s3| s3.secret_key.as_str())
+                .unwrap_or_default();
+            let s3 = normalized_s3_settings(&update, previous_secret)?;
+            Ok(StorageSettings {
+                backend: StorageBackend::S3,
+                s3: Some(s3),
+            })
+        }
+    }
+}
+
+fn normalized_s3_settings(
+    update: &S3StorageSettingsUpdate,
+    previous_secret: &str,
+) -> Result<S3StorageSettings, AppError> {
+    let endpoint = update.endpoint.trim().trim_end_matches('/').to_string();
+    if endpoint.is_empty() {
+        return Err(AppError::BadRequest("S3 Endpoint 不能为空".to_string()));
+    }
+    if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
+        return Err(AppError::BadRequest(
+            "S3 Endpoint 必须以 http:// 或 https:// 开头".to_string(),
+        ));
+    }
+    let region = update
+        .region
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("us-east-1")
+        .to_string();
+    let bucket = update.bucket.trim().to_string();
+    if bucket.is_empty() {
+        return Err(AppError::BadRequest("S3 Bucket 不能为空".to_string()));
+    }
+    let prefix = update
+        .prefix
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .trim_matches('/')
+        .to_string();
+    let access_key = update.access_key.trim().to_string();
+    if access_key.is_empty() {
+        return Err(AppError::BadRequest("S3 Access Key 不能为空".to_string()));
+    }
+    let secret_key = update
+        .secret_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(previous_secret)
+        .to_string();
+    if secret_key.is_empty() {
+        return Err(AppError::BadRequest("S3 Secret Key 不能为空".to_string()));
+    }
+    Ok(S3StorageSettings {
+        endpoint,
+        region,
+        bucket,
+        prefix,
+        access_key,
+        secret_key,
+    })
 }
 
 fn new_id() -> String {

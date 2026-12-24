@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use rdrive_application::{BlobStore, ByteReader, ChunkStream, StoredObject};
-use rdrive_domain::AppError;
+use rdrive_domain::{AppError, BlobLocator, LOCAL_STORAGE_ID};
 use sha2::{Digest, Sha256};
 use tokio::{
     fs,
@@ -28,18 +28,11 @@ impl LocalBlobStore {
     }
 
     fn checked_path(&self, key: &str) -> Result<PathBuf, AppError> {
-        let path = Path::new(key);
-        if path.is_absolute()
-            || path
-                .components()
-                .any(|part| !matches!(part, Component::Normal(_)))
-        {
-            return Err(AppError::Internal("非法存储对象键".to_string()));
-        }
-        Ok(self.root.join(path))
+        validate_relative_key(key)?;
+        Ok(self.root.join(Path::new(key)))
     }
 
-    fn upload_dir(&self, session_id: &str) -> Result<PathBuf, AppError> {
+    pub(crate) fn upload_dir(&self, session_id: &str) -> Result<PathBuf, AppError> {
         if session_id.is_empty()
             || !session_id
                 .chars()
@@ -49,10 +42,69 @@ impl LocalBlobStore {
         }
         Ok(self.root.join("staging").join(session_id))
     }
+
+    pub(crate) async fn assemble_parts_to_path(
+        &self,
+        session_id: &str,
+        part_numbers: &[i64],
+        destination: &Path,
+    ) -> Result<StoredObject, AppError> {
+        let directory = self.upload_dir(session_id)?;
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).await.map_err(io_error)?;
+        }
+        let mut output = fs::File::create(destination).await.map_err(io_error)?;
+        let mut hasher = Sha256::new();
+        let mut total = 0_u64;
+        for part_no in part_numbers {
+            let mut part = fs::File::open(directory.join(format!("{part_no}.part")))
+                .await
+                .map_err(|error| {
+                    AppError::Conflict(format!("分片 {part_no} 暂存文件缺失: {error}"))
+                })?;
+            let mut buffer = vec![0_u8; 256 * 1024];
+            loop {
+                let count = part.read(&mut buffer).await.map_err(io_error)?;
+                if count == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..count]);
+                output.write_all(&buffer[..count]).await.map_err(io_error)?;
+                total = total.saturating_add(count as u64);
+            }
+        }
+        output.flush().await.map_err(io_error)?;
+        output.sync_all().await.map_err(io_error)?;
+        Ok(StoredObject {
+            size_bytes: i64::try_from(total)
+                .map_err(|_| AppError::PayloadTooLarge("对象过大".to_string()))?,
+            checksum_sha256: hex::encode(hasher.finalize()),
+        })
+    }
+
+    pub(crate) fn temporary_upload_path(&self, session_id: &str) -> Result<PathBuf, AppError> {
+        Ok(self
+            .upload_dir(session_id)?
+            .join(format!("assembled-{}.tmp", uuid::Uuid::now_v7())))
+    }
+
+    fn checked_locator(&self, locator: &BlobLocator) -> Result<PathBuf, AppError> {
+        if locator.storage_id != LOCAL_STORAGE_ID {
+            return Err(AppError::Internal(format!(
+                "本地存储无法访问后端 {}",
+                locator.storage_id
+            )));
+        }
+        self.checked_path(&locator.key)
+    }
 }
 
 #[async_trait]
 impl BlobStore for LocalBlobStore {
+    fn default_storage_id(&self) -> &str {
+        LOCAL_STORAGE_ID
+    }
+
     async fn write_part(
         &self,
         session_id: &str,
@@ -93,43 +145,28 @@ impl BlobStore for LocalBlobStore {
         &self,
         session_id: &str,
         part_numbers: &[i64],
-        target_key: &str,
+        target: &BlobLocator,
     ) -> Result<StoredObject, AppError> {
-        let directory = self.upload_dir(session_id)?;
-        let target = self.checked_path(target_key)?;
-        if let Some(parent) = target.parent() {
+        let target_path = self.checked_locator(target)?;
+        if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent).await.map_err(io_error)?;
         }
-        let temporary = target.with_extension("assembling");
-        let mut output = fs::File::create(&temporary).await.map_err(io_error)?;
-        let mut hasher = Sha256::new();
-        let mut total = 0_u64;
-        for part_no in part_numbers {
-            let mut part = fs::File::open(directory.join(format!("{part_no}.part")))
-                .await
-                .map_err(|error| {
-                    AppError::Conflict(format!("分片 {part_no} 暂存文件缺失: {error}"))
-                })?;
-            let mut buffer = vec![0_u8; 256 * 1024];
-            loop {
-                let count = part.read(&mut buffer).await.map_err(io_error)?;
-                if count == 0 {
-                    break;
-                }
-                hasher.update(&buffer[..count]);
-                output.write_all(&buffer[..count]).await.map_err(io_error)?;
-                total = total.saturating_add(count as u64);
+        let temporary = target_path.with_extension(format!("assembling-{}", uuid::Uuid::now_v7()));
+        let stored = match self
+            .assemble_parts_to_path(session_id, part_numbers, &temporary)
+            .await
+        {
+            Ok(stored) => stored,
+            Err(error) => {
+                let _ = fs::remove_file(&temporary).await;
+                return Err(error);
             }
+        };
+        if let Err(error) = fs::rename(&temporary, &target_path).await {
+            let _ = fs::remove_file(&temporary).await;
+            return Err(io_error(error));
         }
-        output.flush().await.map_err(io_error)?;
-        output.sync_all().await.map_err(io_error)?;
-        drop(output);
-        fs::rename(&temporary, &target).await.map_err(io_error)?;
-        Ok(StoredObject {
-            size_bytes: i64::try_from(total)
-                .map_err(|_| AppError::PayloadTooLarge("对象过大".to_string()))?,
-            checksum_sha256: hex::encode(hasher.finalize()),
-        })
+        Ok(stored)
     }
 
     async fn checksum_upload(
@@ -163,8 +200,12 @@ impl BlobStore for LocalBlobStore {
         })
     }
 
-    async fn put_bytes(&self, target_key: &str, bytes: Bytes) -> Result<StoredObject, AppError> {
-        let target = self.checked_path(target_key)?;
+    async fn put_bytes(
+        &self,
+        target: &BlobLocator,
+        bytes: Bytes,
+    ) -> Result<StoredObject, AppError> {
+        let target = self.checked_locator(target)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).await.map_err(io_error)?;
         }
@@ -183,8 +224,8 @@ impl BlobStore for LocalBlobStore {
         })
     }
 
-    async fn copy_to_path(&self, storage_key: &str, target: &Path) -> Result<(), AppError> {
-        let source = self.checked_path(storage_key)?;
+    async fn copy_to_path(&self, source: &BlobLocator, target: &Path) -> Result<(), AppError> {
+        let source = self.checked_locator(source)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).await.map_err(io_error)?;
         }
@@ -192,8 +233,12 @@ impl BlobStore for LocalBlobStore {
         Ok(())
     }
 
-    async fn put_file(&self, target_key: &str, source: &Path) -> Result<StoredObject, AppError> {
-        let target = self.checked_path(target_key)?;
+    async fn put_file(
+        &self,
+        target: &BlobLocator,
+        source: &Path,
+    ) -> Result<StoredObject, AppError> {
+        let target = self.checked_locator(target)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).await.map_err(io_error)?;
         }
@@ -225,11 +270,11 @@ impl BlobStore for LocalBlobStore {
 
     async fn open(
         &self,
-        storage_key: &str,
+        source: &BlobLocator,
         offset: u64,
         length: u64,
     ) -> Result<ByteReader, AppError> {
-        let path = self.checked_path(storage_key)?;
+        let path = self.checked_locator(source)?;
         let mut file = fs::File::open(&path).await.map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 AppError::NotFound("物理对象不存在".to_string())
@@ -243,8 +288,8 @@ impl BlobStore for LocalBlobStore {
         Ok(Box::pin(file.take(length)))
     }
 
-    async fn delete(&self, storage_key: &str) -> Result<(), AppError> {
-        let path = self.checked_path(storage_key)?;
+    async fn delete(&self, target: &BlobLocator) -> Result<(), AppError> {
+        let path = self.checked_locator(target)?;
         match fs::remove_file(path).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -264,4 +309,26 @@ impl BlobStore for LocalBlobStore {
 
 fn io_error(error: std::io::Error) -> AppError {
     AppError::Internal(format!("本地存储 I/O 失败: {error}"))
+}
+
+pub(crate) fn validate_relative_key(key: &str) -> Result<(), AppError> {
+    if key.is_empty()
+        || key.starts_with('/')
+        || key.contains('\\')
+        || key.contains('\0')
+        || key
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(AppError::Internal("非法存储对象键".to_string()));
+    }
+    let path = Path::new(key);
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(AppError::Internal("非法存储对象键".to_string()));
+    }
+    Ok(())
 }

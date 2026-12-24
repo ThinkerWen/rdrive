@@ -18,8 +18,8 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use rdrive_application::{
     AccessLinkView, ChunkStream, CollectionInput, CreateLink, DeviceSession, DocumentInput,
-    DriveService, InitializeOwner, LoginRequest, NewUpload, PairDeviceInput, SyncMutation,
-    SyncProfileInput, UploadCheck, UploadFinalizeResult,
+    DriveService, InitializeOwner, LoginRequest, NewUpload, PairDeviceInput, StorageSettingsUpdate,
+    StorageSettingsView, SyncMutation, SyncProfileInput, UploadCheck, UploadFinalizeResult,
 };
 use rdrive_domain::{
     AppError, Collection, Device, Document, MediaAsset, MediaMetadataView, Node, NodeKind,
@@ -154,6 +154,10 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         .route("/public/links/{token}", get(public_link_info))
         .route("/public/links/{token}/unlock", post(public_unlock))
         .route("/public/links/{token}/content", get(public_content))
+        .route(
+            "/admin/settings/storage",
+            get(get_storage_settings).put(update_storage_settings),
+        )
         .route("/admin/maintenance/cleanup", post(run_cleanup))
         .layer(DefaultBodyLimit::max(body_limit))
         .with_state(state);
@@ -1444,6 +1448,23 @@ async fn run_cleanup(
 ) -> ApiResult<Json<rdrive_application::CleanupReport>> {
     let _ = authenticate_user(&state, &headers).await?;
     Ok(Json(state.service.cleanup().await?))
+}
+
+async fn get_storage_settings(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<StorageSettingsView>> {
+    let _ = authenticate_user(&state, &headers).await?;
+    Ok(Json(state.service.storage_settings().await?))
+}
+
+async fn update_storage_settings(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<StorageSettingsUpdate>,
+) -> ApiResult<Json<StorageSettingsView>> {
+    let _ = authenticate_user(&state, &headers).await?;
+    Ok(Json(state.service.update_storage_settings(input).await?))
 }
 
 struct OwnerIdentity {

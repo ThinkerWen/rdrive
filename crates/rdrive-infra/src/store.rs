@@ -4,12 +4,13 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rdrive_application::{
     CleanupReport, CompletedMediaProcessing, DriveStore, MediaProcessingJob, NewBlob,
-    StoredDerivative, SyncApplyResult, SyncMutation, UploadCheck, UploadFinalizeResult,
+    StorageSettings, StoredDerivative, StoredStorageSettings, SyncApplyResult, SyncMutation,
+    UploadCheck, UploadFinalizeResult,
 };
 use rdrive_domain::{
-    AccessLink, AppError, Blob, Collection, Device, FileInfo, MediaAsset, MediaMetadata,
-    MediaMetadataView, Node, NodeKind, NodeSpace, SyncChange, SyncProfile, UploadConflictPolicy,
-    UploadPart, UploadSession, User, clean_name, media_kind, name_key,
+    AccessLink, AppError, Blob, BlobLocator, Collection, Device, FileInfo, MediaAsset,
+    MediaMetadata, MediaMetadataView, Node, NodeKind, NodeSpace, SyncChange, SyncProfile,
+    UploadConflictPolicy, UploadPart, UploadSession, User, clean_name, media_kind, name_key,
 };
 use sqlx::{
     Row, Sqlite, SqlitePool, Transaction,
@@ -90,6 +91,24 @@ impl SqliteStore {
                 .map_err(database_error)?;
             tx.commit().await.map_err(database_error)?;
         }
+        if schema_version < 6 {
+            let mut tx = pool.begin().await.map_err(database_error)?;
+            sqlx::raw_sql(include_str!(
+                "../../../migrations/0006_storage_backends.sql"
+            ))
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+            tx.commit().await.map_err(database_error)?;
+        }
+        if schema_version < 7 {
+            let mut tx = pool.begin().await.map_err(database_error)?;
+            sqlx::raw_sql(include_str!("../../../migrations/0007_app_settings.sql"))
+                .execute(&mut *tx)
+                .await
+                .map_err(database_error)?;
+            tx.commit().await.map_err(database_error)?;
+        }
         Ok(Self { pool })
     }
 
@@ -106,6 +125,64 @@ impl DriveStore for SqliteStore {
             .await
             .map_err(database_error)?;
         Ok(count > 0)
+    }
+
+    async fn storage_settings(&self) -> Result<Option<StoredStorageSettings>, AppError> {
+        let row = sqlx::query("SELECT value, updated_at FROM app_settings WHERE key = 'storage'")
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(database_error)?;
+        row.map(|row| {
+            let value: String = row.try_get("value").map_err(database_error)?;
+            let settings = serde_json::from_str::<StorageSettings>(&value)
+                .map_err(|error| AppError::Internal(format!("解析存储配置失败: {error}")))?;
+            let updated_at: DateTime<Utc> = row.try_get("updated_at").map_err(database_error)?;
+            Ok(StoredStorageSettings {
+                settings,
+                updated_at,
+            })
+        })
+        .transpose()
+    }
+
+    async fn save_storage_settings(
+        &self,
+        settings: &StorageSettings,
+        now: DateTime<Utc>,
+    ) -> Result<StoredStorageSettings, AppError> {
+        let value = serde_json::to_string(settings)
+            .map_err(|error| AppError::Internal(format!("序列化存储配置失败: {error}")))?;
+        sqlx::query(
+            "INSERT INTO app_settings(key, value, updated_at)
+             VALUES ('storage', ?, ?)
+             ON CONFLICT(key) DO UPDATE SET
+                 value = excluded.value,
+                 updated_at = excluded.updated_at",
+        )
+        .bind(&value)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(database_error)?;
+        Ok(StoredStorageSettings {
+            settings: settings.clone(),
+            updated_at: now,
+        })
+    }
+
+    async fn storage_has_objects(&self, storage_id: &str) -> Result<bool, AppError> {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT CASE
+                 WHEN EXISTS (SELECT 1 FROM blobs WHERE storage_id = ?)
+                   OR EXISTS (SELECT 1 FROM media_derivatives WHERE storage_id = ?)
+                 THEN 1 ELSE 0 END",
+        )
+        .bind(storage_id)
+        .bind(storage_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(database_error)?;
+        Ok(exists > 0)
     }
 
     async fn create_initial_user(&self, user: &User) -> Result<User, AppError> {
@@ -831,14 +908,16 @@ impl DriveStore for SqliteStore {
         }
         sqlx::query(
             "INSERT INTO upload_sessions(
-                id, owner_id, parent_id, space, name, size_bytes, mime_type, chunk_size, part_count,
-                state, reserved_bytes, result_node_id, checksum_sha256, expires_at, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                id, owner_id, parent_id, space, storage_id, name, size_bytes, mime_type, chunk_size,
+                part_count, state, reserved_bytes, result_node_id, checksum_sha256, expires_at,
+                created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&upload.id)
         .bind(&upload.owner_id)
         .bind(&upload.parent_id)
         .bind(upload.space.as_str())
+        .bind(&upload.storage_id)
         .bind(&upload.name)
         .bind(upload.size_bytes)
         .bind(&upload.mime_type)
@@ -945,10 +1024,12 @@ impl DriveStore for SqliteStore {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn check_upload_conflicts(
         &self,
         owner_id: &str,
         space: NodeSpace,
+        storage_id: &str,
         parent_id: Option<&str>,
         name: &str,
         size_bytes: i64,
@@ -969,7 +1050,8 @@ impl DriveStore for SqliteStore {
              FROM blobs b
              JOIN node_versions v ON v.blob_id = b.id
              JOIN nodes n ON n.current_version_id = v.id
-             WHERE b.owner_id = ? AND b.space = ? AND b.checksum_sha256 = ?
+             WHERE b.owner_id = ? AND b.space = ? AND b.storage_id = ?
+               AND b.checksum_sha256 = ?
                AND b.size_bytes = ? AND b.state = 'active'
                AND n.owner_id = ? AND n.space = ? AND n.in_trash = 0 AND n.kind = 'file'
              ORDER BY n.updated_at DESC, n.id
@@ -977,6 +1059,7 @@ impl DriveStore for SqliteStore {
         )
         .bind(owner_id)
         .bind(space.as_str())
+        .bind(storage_id)
         .bind(checksum_sha256)
         .bind(size_bytes)
         .bind(owner_id)
@@ -1288,7 +1371,8 @@ impl DriveStore for SqliteStore {
                     n.version AS n_version, n.change_seq AS n_change_seq,
                     n.in_trash AS n_in_trash, n.created_at AS n_created_at,
                     n.updated_at AS n_updated_at,
-                    b.id AS b_id, b.storage_key AS b_storage_key, b.size_bytes AS b_size_bytes,
+                    b.id AS b_id, b.storage_id AS b_storage_id, b.storage_key AS b_storage_key,
+                    b.size_bytes AS b_size_bytes,
                     b.checksum_sha256 AS b_checksum_sha256, b.ref_count AS b_ref_count,
                     b.state AS b_state
              FROM nodes n
@@ -1325,6 +1409,7 @@ impl DriveStore for SqliteStore {
         };
         let blob = Blob {
             id: row.get("b_id"),
+            storage_id: row.get("b_storage_id"),
             storage_key: row.get("b_storage_key"),
             size_bytes: row.get("b_size_bytes"),
             checksum_sha256: row.get("b_checksum_sha256"),
@@ -1947,17 +2032,19 @@ impl DriveStore for SqliteStore {
             tx.rollback().await.map_err(database_error)?;
             return Ok(false);
         }
-        let old_keys: Vec<String> =
-            sqlx::query_scalar("SELECT storage_key FROM media_derivatives WHERE asset_id = ?")
-                .bind(&completed.asset_id)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(database_error)?;
-        for key in old_keys {
+        let old_objects: Vec<(String, String)> = sqlx::query_as(
+            "SELECT storage_id, storage_key FROM media_derivatives WHERE asset_id = ?",
+        )
+        .bind(&completed.asset_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        for (storage_id, key) in old_objects {
             sqlx::query(
                 "UPDATE blobs SET ref_count = 0, state = 'deleting'
-                 WHERE storage_key = ? AND state = 'derivative'",
+                 WHERE storage_id = ? AND storage_key = ? AND state = 'derivative'",
             )
+            .bind(storage_id)
             .bind(key)
             .execute(&mut *tx)
             .await
@@ -1971,9 +2058,10 @@ impl DriveStore for SqliteStore {
         for derivative in &completed.derivatives {
             sqlx::query(
                 "INSERT INTO media_derivatives(
-                    id, owner_id, asset_id, node_id, node_version_id, profile, storage_key,
-                    mime_type, width, height, duration_ms, size_bytes, status, created_at, updated_at
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?)",
+                    id, owner_id, asset_id, node_id, node_version_id, profile, storage_id,
+                    storage_key, mime_type, width, height, duration_ms, size_bytes, status,
+                    created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?)",
             )
             .bind(uuid::Uuid::now_v7().to_string())
             .bind(&completed.owner_id)
@@ -1981,6 +2069,7 @@ impl DriveStore for SqliteStore {
             .bind(&completed.node_id)
             .bind(&completed.node_version_id)
             .bind(&derivative.profile)
+            .bind(&derivative.storage_id)
             .bind(&derivative.storage_key)
             .bind(&derivative.mime_type)
             .bind(derivative.width)
@@ -1994,11 +2083,12 @@ impl DriveStore for SqliteStore {
             .map_err(database_error)?;
             sqlx::query(
                 "INSERT INTO blobs(
-                    id, storage_key, size_bytes, checksum_sha256, ref_count, state, created_at,
-                    owner_id, space
-                 ) VALUES (?, ?, ?, ?, 1, 'derivative', ?, ?, 'default')",
+                    id, storage_id, storage_key, size_bytes, checksum_sha256, ref_count, state,
+                    created_at, owner_id, space
+                 ) VALUES (?, ?, ?, ?, ?, 1, 'derivative', ?, ?, 'default')",
             )
             .bind(uuid::Uuid::now_v7().to_string())
+            .bind(&derivative.storage_id)
             .bind(&derivative.storage_key)
             .bind(derivative.size_bytes)
             .bind(&derivative.checksum_sha256)
@@ -2125,7 +2215,7 @@ impl DriveStore for SqliteStore {
         profile: &str,
     ) -> Result<Option<StoredDerivative>, AppError> {
         let row = sqlx::query(
-            "SELECT d.storage_key, d.mime_type, d.size_bytes
+            "SELECT d.storage_id, d.storage_key, d.mime_type, d.size_bytes
              FROM media_derivatives d
              JOIN media_assets m ON m.id = d.asset_id
              JOIN nodes n ON n.id = m.primary_file_id
@@ -2151,6 +2241,7 @@ impl DriveStore for SqliteStore {
         row.as_ref()
             .map(|row| {
                 Ok(StoredDerivative {
+                    storage_id: row.try_get("storage_id")?,
                     storage_key: row.try_get("storage_key")?,
                     mime_type: row.try_get("mime_type")?,
                     size_bytes: row.try_get("size_bytes")?,
@@ -2815,14 +2906,15 @@ impl DriveStore for SqliteStore {
              WHERE state = 'derivative' AND ref_count > 0
                AND NOT EXISTS (
                    SELECT 1 FROM media_derivatives d
-                   WHERE d.storage_key = blobs.storage_key
+                   WHERE d.storage_id = blobs.storage_id
+                     AND d.storage_key = blobs.storage_key
                )",
         )
         .execute(&mut *tx)
         .await
         .map_err(database_error)?;
         let zero_refs = sqlx::query(
-            "SELECT id, storage_key FROM blobs
+            "SELECT id, storage_id, storage_key FROM blobs
              WHERE ref_count = 0 AND created_at <= ? AND state IN ('active', 'deleting')
              LIMIT 500",
         )
@@ -2832,13 +2924,16 @@ impl DriveStore for SqliteStore {
         .map_err(database_error)?;
         for row in zero_refs {
             let id: String = row.get("id");
+            let storage_id: String = row.get("storage_id");
             let key: String = row.get("storage_key");
             sqlx::query("UPDATE blobs SET state = 'deleting' WHERE id = ? AND ref_count = 0")
                 .bind(id)
                 .execute(&mut *tx)
                 .await
                 .map_err(database_error)?;
-            report.orphan_object_keys.push(key);
+            report
+                .orphan_object_keys
+                .push(BlobLocator::new(storage_id, key));
         }
 
         let owners: Vec<String> = sqlx::query_scalar("SELECT owner_id FROM sync_sequences")
@@ -2884,15 +2979,17 @@ impl DriveStore for SqliteStore {
         Ok(report)
     }
 
-    async fn confirm_blob_deletions(&self, storage_keys: &[String]) -> Result<u64, AppError> {
+    async fn confirm_blob_deletions(&self, locators: &[BlobLocator]) -> Result<u64, AppError> {
         let mut tx = self.pool.begin().await.map_err(database_error)?;
         let mut removed = 0_u64;
-        for key in storage_keys {
+        for locator in locators {
             removed += sqlx::query(
                 "DELETE FROM blobs
-                 WHERE storage_key = ? AND ref_count = 0 AND state = 'deleting'",
+                 WHERE storage_id = ? AND storage_key = ?
+                   AND ref_count = 0 AND state = 'deleting'",
             )
-            .bind(key)
+            .bind(&locator.storage_id)
+            .bind(&locator.key)
             .execute(&mut *tx)
             .await
             .map_err(database_error)?
@@ -2943,6 +3040,7 @@ fn row_to_upload(row: &sqlx::sqlite::SqliteRow) -> Result<UploadSession, sqlx::E
         owner_id: row.try_get("owner_id")?,
         parent_id: row.try_get("parent_id")?,
         space: NodeSpace::parse(&space).unwrap_or_default(),
+        storage_id: row.try_get("storage_id")?,
         name: row.try_get("name")?,
         size_bytes: row.try_get("size_bytes")?,
         mime_type: row.try_get("mime_type")?,
@@ -3211,11 +3309,12 @@ async fn insert_blob(
 ) -> Result<(), AppError> {
     sqlx::query(
         "INSERT INTO blobs(
-            id, storage_key, size_bytes, checksum_sha256, ref_count, state, created_at,
-            owner_id, space
-         ) VALUES (?, ?, ?, ?, 1, 'active', ?, ?, ?)",
+            id, storage_id, storage_key, size_bytes, checksum_sha256, ref_count, state,
+            created_at, owner_id, space
+         ) VALUES (?, ?, ?, ?, ?, 1, 'active', ?, ?, ?)",
     )
     .bind(&blob.id)
+    .bind(&blob.storage_id)
     .bind(&blob.storage_key)
     .bind(blob.size_bytes)
     .bind(&blob.checksum_sha256)
@@ -3237,13 +3336,15 @@ async fn acquire_blob(
 ) -> Result<(String, bool), AppError> {
     let existing: Option<String> = sqlx::query_scalar(
         "SELECT id FROM blobs
-         WHERE owner_id = ? AND space = ? AND checksum_sha256 = ? AND size_bytes = ?
+         WHERE owner_id = ? AND space = ? AND storage_id = ? AND checksum_sha256 = ?
+           AND size_bytes = ?
            AND state = 'active' AND ref_count > 0
          ORDER BY created_at, id
          LIMIT 1",
     )
     .bind(owner_id)
     .bind(space.as_str())
+    .bind(&blob.storage_id)
     .bind(&blob.checksum_sha256)
     .bind(blob.size_bytes)
     .fetch_optional(&mut **tx)
@@ -3259,11 +3360,12 @@ async fn acquire_blob(
     }
     sqlx::query(
         "INSERT INTO blobs(
-            id, storage_key, size_bytes, checksum_sha256, ref_count, state, created_at,
-            owner_id, space
-         ) VALUES (?, ?, ?, ?, 1, 'active', ?, ?, ?)",
+            id, storage_id, storage_key, size_bytes, checksum_sha256, ref_count, state,
+            created_at, owner_id, space
+         ) VALUES (?, ?, ?, ?, ?, 1, 'active', ?, ?, ?)",
     )
     .bind(&blob.id)
+    .bind(&blob.storage_id)
     .bind(&blob.storage_key)
     .bind(blob.size_bytes)
     .bind(&blob.checksum_sha256)
@@ -3536,17 +3638,18 @@ async fn clear_node_derivatives(
     tx: &mut Transaction<'_, Sqlite>,
     node_id: &str,
 ) -> Result<(), AppError> {
-    let keys: Vec<String> =
-        sqlx::query_scalar("SELECT storage_key FROM media_derivatives WHERE node_id = ?")
+    let objects: Vec<(String, String)> =
+        sqlx::query_as("SELECT storage_id, storage_key FROM media_derivatives WHERE node_id = ?")
             .bind(node_id)
             .fetch_all(&mut **tx)
             .await
             .map_err(database_error)?;
-    for key in keys {
+    for (storage_id, key) in objects {
         sqlx::query(
             "UPDATE blobs SET ref_count = 0, state = 'deleting'
-             WHERE storage_key = ? AND state = 'derivative'",
+             WHERE storage_id = ? AND storage_key = ? AND state = 'derivative'",
         )
+        .bind(storage_id)
         .bind(key)
         .execute(&mut **tx)
         .await
@@ -3564,19 +3667,20 @@ async fn clear_motion_derivatives(
     tx: &mut Transaction<'_, Sqlite>,
     asset_id: &str,
 ) -> Result<(), AppError> {
-    let keys: Vec<String> = sqlx::query_scalar(
-        "SELECT storage_key FROM media_derivatives
+    let objects: Vec<(String, String)> = sqlx::query_as(
+        "SELECT storage_id, storage_key FROM media_derivatives
          WHERE asset_id = ? AND profile IN ('motion_preview', 'motion_poster')",
     )
     .bind(asset_id)
     .fetch_all(&mut **tx)
     .await
     .map_err(database_error)?;
-    for key in keys {
+    for (storage_id, key) in objects {
         sqlx::query(
             "UPDATE blobs SET ref_count = 0, state = 'deleting'
-             WHERE storage_key = ? AND state = 'derivative'",
+             WHERE storage_id = ? AND storage_key = ? AND state = 'derivative'",
         )
+        .bind(storage_id)
         .bind(key)
         .execute(&mut **tx)
         .await
@@ -4031,4 +4135,108 @@ async fn apply_delete_node(
         .await?
         .ok_or_else(|| AppError::NotFound("节点不存在".to_string()))?;
     Ok(SyncApplyResult::Applied { node: root })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn storage_backend_migration_defaults_existing_rows_to_local() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("rdrive.db");
+        let options =
+            SqliteConnectOptions::from_str(&format!("sqlite://{}", path.to_string_lossy()))
+                .unwrap()
+                .create_if_missing(true)
+                .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        for migration in [
+            include_str!("../../../migrations/0001_init.sql"),
+            include_str!("../../../migrations/0002_vault_and_music.sql"),
+            include_str!("../../../migrations/0003_upload_dedup.sql"),
+            include_str!("../../../migrations/0004_media_derivatives.sql"),
+            include_str!("../../../migrations/0005_media_metadata.sql"),
+        ] {
+            sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO blobs(id, storage_key, size_bytes, checksum_sha256, ref_count, state, created_at)
+             VALUES ('legacy-blob', 'blobs/legacy', 0, ?, 0, 'active', ?)",
+        )
+        .bind("0".repeat(64))
+        .bind(Utc::now())
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let store = SqliteStore::connect(&path).await.unwrap();
+        let version: String =
+            sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(version, "7");
+        let storage_id: String =
+            sqlx::query_scalar("SELECT storage_id FROM blobs WHERE id = 'legacy-blob'")
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(storage_id, "local");
+        for table in ["blobs", "media_derivatives", "upload_sessions"] {
+            let column: Option<String> = sqlx::query_scalar(&format!(
+                "SELECT name FROM pragma_table_info('{table}') WHERE name = 'storage_id'"
+            ))
+            .fetch_optional(store.pool())
+            .await
+            .unwrap();
+            assert_eq!(column.as_deref(), Some("storage_id"));
+        }
+    }
+
+    #[tokio::test]
+    async fn storage_settings_persist_and_track_existing_s3_objects() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SqliteStore::connect(directory.path().join("rdrive.db"))
+            .await
+            .unwrap();
+        assert!(store.storage_settings().await.unwrap().is_none());
+        assert!(!store.storage_has_objects("s3").await.unwrap());
+        let settings = StorageSettings {
+            backend: rdrive_application::StorageBackend::S3,
+            s3: Some(rdrive_application::S3StorageSettings {
+                endpoint: "http://127.0.0.1:9000".to_string(),
+                region: "us-east-1".to_string(),
+                bucket: "rdrive".to_string(),
+                prefix: "objects".to_string(),
+                access_key: "access".to_string(),
+                secret_key: "secret".to_string(),
+            }),
+        };
+        let saved = store
+            .save_storage_settings(&settings, Utc::now())
+            .await
+            .unwrap();
+        let loaded = store.storage_settings().await.unwrap().unwrap();
+        assert_eq!(loaded.settings, settings);
+        assert_eq!(loaded.updated_at, saved.updated_at);
+
+        sqlx::query(
+            "INSERT INTO blobs(
+                 id, storage_id, storage_key, size_bytes, checksum_sha256,
+                 ref_count, state, created_at
+             ) VALUES ('s3-blob', 's3', 'blobs/s3', 0, ?, 0, 'active', ?)",
+        )
+        .bind("0".repeat(64))
+        .bind(Utc::now())
+        .execute(store.pool())
+        .await
+        .unwrap();
+        assert!(store.storage_has_objects("s3").await.unwrap());
+    }
 }

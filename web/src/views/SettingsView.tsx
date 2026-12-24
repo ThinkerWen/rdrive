@@ -1,0 +1,438 @@
+import {
+  ArrowsClockwise,
+  CheckCircle,
+  CloudArrowUp,
+  FloppyDisk,
+  GearSix,
+  HardDrives,
+  LockKey,
+  WarningCircle,
+} from '@phosphor-icons/react'
+import { useEffect, useState } from 'react'
+import { api } from '@/api'
+import { Surface, ToolbarActions, ToolbarCard, ToolbarRow, ViewShell } from '@/components/Workspace'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+} from '@/components/ui/card'
+import { Field, FieldDescription, FieldGroup, FieldLabel } from '@/components/ui/field'
+import { Input } from '@/components/ui/input'
+import { Separator } from '@/components/ui/separator'
+import { Skeleton } from '@/components/ui/skeleton'
+import { Spinner } from '@/components/ui/spinner'
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
+import { cn } from '@/lib/utils'
+import type { StorageBackend, StorageSettingsView } from '@/types'
+import { errorMessage, formatDate } from '@/utils'
+
+interface SettingsViewProps {
+  notify: (message: string, tone?: 'success' | 'error') => void
+  onStorageChanged?: (settings: StorageSettingsView) => void
+}
+
+interface S3Draft {
+  endpoint: string
+  region: string
+  bucket: string
+  prefix: string
+  access_key: string
+  secret_key: string
+}
+
+const EMPTY_S3: S3Draft = {
+  endpoint: '',
+  region: 'us-east-1',
+  bucket: '',
+  prefix: '',
+  access_key: '',
+  secret_key: '',
+}
+
+const SOURCE_LABEL: Record<StorageSettingsView['source'], string> = {
+  database: '后台设置',
+  environment: '环境变量',
+  default: '默认配置',
+}
+
+export function SettingsView({ notify, onStorageChanged }: SettingsViewProps) {
+  const [settings, setSettings] = useState<StorageSettingsView | null>(null)
+  const [backend, setBackend] = useState<StorageBackend>('local')
+  const [s3, setS3] = useState<S3Draft>(EMPTY_S3)
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+
+  function applySettings(result: StorageSettingsView) {
+    setSettings(result)
+    setBackend(result.backend)
+    setS3({
+      endpoint: result.s3?.endpoint ?? '',
+      region: result.s3?.region || 'us-east-1',
+      bucket: result.s3?.bucket ?? '',
+      prefix: result.s3?.prefix ?? '',
+      access_key: result.s3?.access_key ?? '',
+      secret_key: '',
+    })
+  }
+
+  async function loadSettings(showSpinner = true) {
+    if (showSpinner) setLoading(true)
+    try {
+      const result = await api.get<StorageSettingsView>('/admin/settings/storage')
+      applySettings(result)
+      onStorageChanged?.(result)
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    } finally {
+      if (showSpinner) setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    void loadSettings()
+  }, [])
+
+  function updateS3(field: keyof S3Draft, value: string) {
+    setS3((current) => ({ ...current, [field]: value }))
+  }
+
+  async function save() {
+    const s3Payload = {
+      endpoint: s3.endpoint.trim(),
+      region: s3.region.trim() || 'us-east-1',
+      bucket: s3.bucket.trim(),
+      prefix: s3.prefix.trim(),
+      access_key: s3.access_key.trim(),
+      secret_key: s3.secret_key.trim() || undefined,
+    }
+    setSaving(true)
+    try {
+      const result = await api.put<StorageSettingsView>('/admin/settings/storage', {
+        backend,
+        s3: backend === 's3' ? s3Payload : null,
+      })
+      applySettings(result)
+      onStorageChanged?.(result)
+      notify(backend === 's3' ? '存储设置已保存，新对象将写入 S3' : '存储设置已保存，新对象将写入本地磁盘')
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const locationLocked = Boolean(settings?.has_s3_objects && settings.s3)
+  const needsSecret = !settings?.s3?.secret_key_configured
+  const s3Ready =
+    s3.endpoint.trim() !== '' &&
+    s3.bucket.trim() !== '' &&
+    s3.access_key.trim() !== '' &&
+    (!needsSecret || s3.secret_key.trim() !== '')
+  const canSave = !loading && !saving && (backend === 'local' || s3Ready)
+
+  return (
+    <ViewShell>
+      <ToolbarRow>
+        <ToolbarCard>
+          <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-accent text-accent-foreground">
+            <GearSix weight="fill" size={18} />
+          </span>
+          <h1 className="shrink-0 text-sm font-semibold">设置</h1>
+          <span className="truncate text-xs text-muted-foreground">存储后端与实例配置</span>
+        </ToolbarCard>
+        <ToolbarActions>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => void loadSettings(false)}
+            disabled={loading || saving}
+          >
+            <ArrowsClockwise data-icon="inline-start" />
+            <span className="hidden sm:inline">刷新</span>
+          </Button>
+        </ToolbarActions>
+      </ToolbarRow>
+
+      <Surface>
+        <div className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto">
+          <div className="mx-auto flex w-full max-w-4xl flex-col gap-4 p-3 sm:p-4 lg:p-6">
+            {loading || !settings ? (
+              <>
+                <Card>
+                  <CardHeader>
+                    <Skeleton className="h-5 w-32" />
+                    <Skeleton className="h-4 w-80 max-w-full" />
+                  </CardHeader>
+                  <CardContent className="flex flex-col gap-4">
+                    <Skeleton className="h-9 w-64" />
+                    <Skeleton className="h-24 w-full" />
+                  </CardContent>
+                </Card>
+                <div className="grid gap-4 md:grid-cols-2">
+                  <Skeleton className="h-40 rounded-xl" />
+                  <Skeleton className="h-40 rounded-xl" />
+                </div>
+              </>
+            ) : (
+              <>
+                <Card>
+                  <CardHeader>
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="flex flex-col gap-1">
+                        <CardTitle className="flex items-center gap-2">
+                          <HardDrives weight="duotone" />
+                          存储后端
+                        </CardTitle>
+                        <CardDescription>
+                          决定新上传文件、文档和媒体派生对象的写入位置，已有对象继续按原位置读取。
+                        </CardDescription>
+                      </div>
+                      <Badge variant="secondary">
+                        {backend === 's3' ? 'S3 兼容存储' : '本地磁盘'}
+                      </Badge>
+                    </div>
+                  </CardHeader>
+                  <CardContent className="flex flex-col gap-5">
+                    <ToggleGroup
+                      type="single"
+                      variant="outline"
+                      value={backend}
+                      onValueChange={(value) => {
+                        if (value === 'local' || value === 's3') setBackend(value)
+                      }}
+                      className="w-full sm:w-fit"
+                      aria-label="选择存储后端"
+                    >
+                      <ToggleGroupItem value="local" className="flex-1 gap-2 px-4 sm:flex-none">
+                        <HardDrives />
+                        本地磁盘
+                      </ToggleGroupItem>
+                      <ToggleGroupItem value="s3" className="flex-1 gap-2 px-4 sm:flex-none">
+                        <CloudArrowUp />
+                        S3 兼容存储
+                      </ToggleGroupItem>
+                    </ToggleGroup>
+
+                    {backend === 'local' ? (
+                      <Alert>
+                        <HardDrives />
+                        <AlertTitle>使用服务器本地磁盘</AlertTitle>
+                        <AlertDescription>
+                          新对象写入 RDRIVE_STORAGE_PATH 对应的数据目录。如果此前使用过 S3，已有 S3
+                          对象仍会按记录的后端继续读取，不会被自动搬迁。
+                        </AlertDescription>
+                      </Alert>
+                    ) : (
+                      <form
+                        id="storage-settings-form"
+                        className="flex flex-col gap-5"
+                        onSubmit={(event) => {
+                          event.preventDefault()
+                          if (canSave) void save()
+                        }}
+                      >
+                        {locationLocked && (
+                          <Alert>
+                            <LockKey />
+                            <AlertTitle>已有 S3 对象，存储位置已锁定</AlertTitle>
+                            <AlertDescription>
+                              可以修改 Region 或轮换 Access Key / Secret Key；Endpoint、Bucket 与
+                              Prefix 暂不支持直接更换，避免已有对象失去关联。
+                            </AlertDescription>
+                          </Alert>
+                        )}
+                        <FieldGroup className="grid gap-5 sm:grid-cols-2">
+                          <Field className="sm:col-span-2">
+                            <FieldLabel htmlFor="s3-endpoint">Endpoint</FieldLabel>
+                            <Input
+                              id="s3-endpoint"
+                              value={s3.endpoint}
+                              disabled={locationLocked}
+                              placeholder="https://s3.example.com"
+                              autoComplete="off"
+                              onChange={(event) => updateS3('endpoint', event.target.value)}
+                            />
+                            <FieldDescription>
+                              支持 S3 兼容服务，例如 RustFS、MinIO、AWS S3 或兼容网关。
+                            </FieldDescription>
+                          </Field>
+                          <Field>
+                            <FieldLabel htmlFor="s3-region">Region</FieldLabel>
+                            <Input
+                              id="s3-region"
+                              value={s3.region}
+                              placeholder="us-east-1"
+                              autoComplete="off"
+                              onChange={(event) => updateS3('region', event.target.value)}
+                            />
+                          </Field>
+                          <Field>
+                            <FieldLabel htmlFor="s3-bucket">Bucket</FieldLabel>
+                            <Input
+                              id="s3-bucket"
+                              value={s3.bucket}
+                              disabled={locationLocked}
+                              placeholder="rdrive"
+                              autoComplete="off"
+                              onChange={(event) => updateS3('bucket', event.target.value)}
+                            />
+                            <FieldDescription>Bucket 需要预先创建。</FieldDescription>
+                          </Field>
+                          <Field>
+                            <FieldLabel htmlFor="s3-prefix">Prefix</FieldLabel>
+                            <Input
+                              id="s3-prefix"
+                              value={s3.prefix}
+                              disabled={locationLocked}
+                              placeholder="objects"
+                              autoComplete="off"
+                              onChange={(event) => updateS3('prefix', event.target.value)}
+                            />
+                          </Field>
+                          <Field>
+                            <FieldLabel htmlFor="s3-access-key">Access Key</FieldLabel>
+                            <Input
+                              id="s3-access-key"
+                              value={s3.access_key}
+                              placeholder="access key"
+                              autoComplete="off"
+                              onChange={(event) => updateS3('access_key', event.target.value)}
+                            />
+                          </Field>
+                          <Field className="sm:col-span-2">
+                            <FieldLabel htmlFor="s3-secret-key">Secret Key</FieldLabel>
+                            <Input
+                              id="s3-secret-key"
+                              type="password"
+                              value={s3.secret_key}
+                              placeholder={
+                                settings.s3?.secret_key_configured
+                                  ? '已保存，留空表示保持不变'
+                                  : '请输入 Secret Key'
+                              }
+                              autoComplete="new-password"
+                              onChange={(event) => updateS3('secret_key', event.target.value)}
+                            />
+                            <FieldDescription>
+                              密钥不会回传到浏览器；保存后仅显示“已配置”状态。
+                            </FieldDescription>
+                          </Field>
+                        </FieldGroup>
+                        <Alert>
+                          <WarningCircle />
+                          <AlertTitle>当前为服务端代理模式</AlertTitle>
+                          <AlertDescription>
+                            上传和读取经由 rdrive 服务端转发到 S3，暂不包含预签名直传与自动迁移；
+                            rdrive 与 rdrive-worker 会共同读取这里保存的配置。
+                          </AlertDescription>
+                        </Alert>
+                      </form>
+                    )}
+                  </CardContent>
+                  <CardFooter className="flex-wrap justify-between gap-3">
+                    <span className="text-xs text-muted-foreground">
+                      保存后立即对后续写入生效，无需重启服务。
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => void loadSettings(false)}
+                        disabled={saving}
+                      >
+                        还原
+                      </Button>
+                      <Button type="button" size="sm" onClick={() => void save()} disabled={!canSave}>
+                        {saving ? (
+                          <Spinner data-icon="inline-start" />
+                        ) : (
+                          <FloppyDisk data-icon="inline-start" />
+                        )}
+                        保存设置
+                      </Button>
+                    </div>
+                  </CardFooter>
+                </Card>
+
+                <div className="grid gap-4 md:grid-cols-2">
+                  <Card>
+                    <CardHeader>
+                      <CardTitle className="flex items-center gap-2">
+                        <CheckCircle weight="fill" />
+                        当前状态
+                      </CardTitle>
+                      <CardDescription>当前生效的存储配置来源与状态。</CardDescription>
+                    </CardHeader>
+                    <CardContent className="flex flex-col gap-3 text-sm">
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-muted-foreground">生效后端</span>
+                        <Badge variant="secondary">
+                          {settings.backend === 's3' ? 'S3 兼容存储' : '本地磁盘'}
+                        </Badge>
+                      </div>
+                      <Separator />
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-muted-foreground">配置来源</span>
+                        <Badge variant="outline">{SOURCE_LABEL[settings.source]}</Badge>
+                      </div>
+                      <Separator />
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-muted-foreground">最近保存</span>
+                        <span className="text-xs text-muted-foreground">
+                          {formatDate(settings.updated_at)}
+                        </span>
+                      </div>
+                      {settings.s3 && (
+                        <>
+                          <Separator />
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="text-muted-foreground">Secret Key</span>
+                            <Badge
+                              variant="secondary"
+                              className={cn(
+                                settings.s3.secret_key_configured
+                                  ? 'bg-success/15 text-success'
+                                  : 'text-muted-foreground',
+                              )}
+                            >
+                              {settings.s3.secret_key_configured ? '已配置' : '未配置'}
+                            </Badge>
+                          </div>
+                        </>
+                      )}
+                    </CardContent>
+                  </Card>
+
+                  <Card>
+                    <CardHeader>
+                      <CardTitle className="flex items-center gap-2">
+                        <CloudArrowUp weight="duotone" />
+                        切换说明
+                      </CardTitle>
+                      <CardDescription>存储后端切换的边界与兼容行为。</CardDescription>
+                    </CardHeader>
+                    <CardContent>
+                      <ul className="flex flex-col gap-2.5 text-sm text-muted-foreground">
+                        <li>· 新上传、文档与媒体派生对象写入当前选择的存储后端。</li>
+                        <li>· 每个对象保留 storage_id，切换后旧对象仍可正常预览与下载。</li>
+                        <li>· 暂不支持自动搬迁已有对象，也不会跨后端合并重复内容。</li>
+                        <li>· 环境变量仅作为未保存后台设置时的启动默认值。</li>
+                      </ul>
+                    </CardContent>
+                  </Card>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      </Surface>
+    </ViewShell>
+  )
+}

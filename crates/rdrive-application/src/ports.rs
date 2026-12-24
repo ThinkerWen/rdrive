@@ -5,15 +5,15 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures_util::Stream;
 use rdrive_domain::{
-    AccessLink, AppError, Collection, Device, FileInfo, MediaAsset, MediaMetadataView, Node,
-    NodeKind, NodeSpace, SyncChange, SyncProfile, UploadConflictPolicy, UploadPart, UploadSession,
-    User,
+    AccessLink, AppError, BlobLocator, Collection, Device, FileInfo, MediaAsset, MediaMetadataView,
+    Node, NodeKind, NodeSpace, SyncChange, SyncProfile, UploadConflictPolicy, UploadPart,
+    UploadSession, User,
 };
 
 use crate::models::{
     CleanupReport, CompletedMediaProcessing, MediaProcessInput, MediaProcessOutput,
-    MediaProcessingJob, NewBlob, StoredDerivative, StoredObject, SyncApplyResult, SyncMutation,
-    UploadCheck, UploadFinalizeResult,
+    MediaProcessingJob, NewBlob, StorageBackend, StorageSettings, StoredDerivative, StoredObject,
+    StoredStorageSettings, SyncApplyResult, SyncMutation, UploadCheck, UploadFinalizeResult,
 };
 
 pub type ChunkStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static>>;
@@ -32,6 +32,18 @@ pub trait PasswordHasher: Send + Sync {
 
 #[async_trait]
 pub trait BlobStore: Send + Sync {
+    fn default_storage_id(&self) -> &str;
+
+    async fn apply_storage_settings(&self, settings: &StorageSettings) -> Result<(), AppError> {
+        if settings.backend == StorageBackend::Local {
+            Ok(())
+        } else {
+            Err(AppError::BadRequest(
+                "当前运行实例不支持切换到该存储后端".to_string(),
+            ))
+        }
+    }
+
     async fn write_part(
         &self,
         session_id: &str,
@@ -44,7 +56,7 @@ pub trait BlobStore: Send + Sync {
         &self,
         session_id: &str,
         part_numbers: &[i64],
-        target_key: &str,
+        target: &BlobLocator,
     ) -> Result<StoredObject, AppError>;
 
     async fn checksum_upload(
@@ -53,20 +65,22 @@ pub trait BlobStore: Send + Sync {
         part_numbers: &[i64],
     ) -> Result<StoredObject, AppError>;
 
-    async fn put_bytes(&self, target_key: &str, bytes: Bytes) -> Result<StoredObject, AppError>;
+    async fn put_bytes(&self, target: &BlobLocator, bytes: Bytes)
+    -> Result<StoredObject, AppError>;
 
-    async fn copy_to_path(&self, storage_key: &str, target: &Path) -> Result<(), AppError>;
+    async fn copy_to_path(&self, source: &BlobLocator, target: &Path) -> Result<(), AppError>;
 
-    async fn put_file(&self, target_key: &str, source: &Path) -> Result<StoredObject, AppError>;
+    async fn put_file(&self, target: &BlobLocator, source: &Path)
+    -> Result<StoredObject, AppError>;
 
     async fn open(
         &self,
-        storage_key: &str,
+        source: &BlobLocator,
         offset: u64,
         length: u64,
     ) -> Result<ByteReader, AppError>;
 
-    async fn delete(&self, storage_key: &str) -> Result<(), AppError>;
+    async fn delete(&self, target: &BlobLocator) -> Result<(), AppError>;
 
     async fn discard_upload(&self, session_id: &str) -> Result<(), AppError>;
 }
@@ -80,6 +94,15 @@ pub trait MediaProcessor: Send + Sync {
 pub trait DriveStore: Send + Sync {
     async fn has_users(&self) -> Result<bool, AppError>;
     async fn create_initial_user(&self, user: &User) -> Result<User, AppError>;
+
+    async fn storage_settings(&self) -> Result<Option<StoredStorageSettings>, AppError>;
+    async fn save_storage_settings(
+        &self,
+        settings: &StorageSettings,
+        now: DateTime<Utc>,
+    ) -> Result<StoredStorageSettings, AppError>;
+    async fn storage_has_objects(&self, storage_id: &str) -> Result<bool, AppError>;
+
     async fn user_by_username(&self, username: &str) -> Result<Option<User>, AppError>;
     async fn insert_session(
         &self,
@@ -197,10 +220,12 @@ pub trait DriveStore: Send + Sync {
         checksum_sha256: &str,
         now: DateTime<Utc>,
     ) -> Result<(), AppError>;
+    #[allow(clippy::too_many_arguments)]
     async fn check_upload_conflicts(
         &self,
         owner_id: &str,
         space: NodeSpace,
+        storage_id: &str,
         parent_id: Option<&str>,
         name: &str,
         size_bytes: i64,
@@ -412,5 +437,5 @@ pub trait DriveStore: Send + Sync {
     ) -> Result<SyncApplyResult, AppError>;
 
     async fn cleanup(&self, now: DateTime<Utc>) -> Result<CleanupReport, AppError>;
-    async fn confirm_blob_deletions(&self, storage_keys: &[String]) -> Result<u64, AppError>;
+    async fn confirm_blob_deletions(&self, locators: &[BlobLocator]) -> Result<u64, AppError>;
 }

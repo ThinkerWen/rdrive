@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use rdrive_domain::{
-    AccessLink, Collection, Device, MediaAsset, MediaMetadata, Node, SyncChange, User,
+    AccessLink, BlobLocator, Collection, Device, MediaAsset, MediaMetadata, Node, SyncChange, User,
 };
 use serde::{Deserialize, Serialize};
 
@@ -73,9 +73,129 @@ pub struct NewUpload {
 #[derive(Debug, Clone)]
 pub struct NewBlob {
     pub id: String,
+    pub storage_id: String,
     pub storage_key: String,
     pub size_bytes: i64,
     pub checksum_sha256: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageBackend {
+    Local,
+    S3,
+}
+
+impl StorageBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::S3 => "s3",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct S3StorageSettings {
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub prefix: String,
+    pub access_key: String,
+    pub secret_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageSettings {
+    pub backend: StorageBackend,
+    #[serde(default)]
+    pub s3: Option<S3StorageSettings>,
+}
+
+impl Default for StorageSettings {
+    fn default() -> Self {
+        Self {
+            backend: StorageBackend::Local,
+            s3: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredStorageSettings {
+    pub settings: StorageSettings,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageSettingsSource {
+    Database,
+    Environment,
+    Default,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct S3StorageSettingsView {
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub prefix: String,
+    pub access_key: String,
+    pub secret_key_configured: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageSettingsView {
+    pub backend: StorageBackend,
+    pub s3: Option<S3StorageSettingsView>,
+    pub source: StorageSettingsSource,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub has_s3_objects: bool,
+}
+
+impl StorageSettingsView {
+    pub fn from_settings(
+        settings: &StorageSettings,
+        source: StorageSettingsSource,
+        updated_at: Option<DateTime<Utc>>,
+        has_s3_objects: bool,
+    ) -> Self {
+        Self {
+            backend: settings.backend,
+            s3: settings.s3.as_ref().map(|s3| S3StorageSettingsView {
+                endpoint: s3.endpoint.clone(),
+                region: s3.region.clone(),
+                bucket: s3.bucket.clone(),
+                prefix: s3.prefix.clone(),
+                access_key: s3.access_key.clone(),
+                secret_key_configured: !s3.secret_key.is_empty(),
+            }),
+            source,
+            updated_at,
+            has_s3_objects,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct S3StorageSettingsUpdate {
+    pub endpoint: String,
+    #[serde(default)]
+    pub region: Option<String>,
+    pub bucket: String,
+    #[serde(default)]
+    pub prefix: Option<String>,
+    pub access_key: String,
+    #[serde(default)]
+    pub secret_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StorageSettingsUpdate {
+    pub backend: StorageBackend,
+    #[serde(default)]
+    pub s3: Option<S3StorageSettingsUpdate>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -231,7 +351,7 @@ pub struct CleanupReport {
     pub expired_grants: u64,
     pub removed_blobs: u64,
     pub removed_changes: u64,
-    pub orphan_object_keys: Vec<String>,
+    pub orphan_object_keys: Vec<BlobLocator>,
 }
 
 #[derive(Debug, Clone)]
@@ -325,6 +445,7 @@ impl MediaProcessOutput {
 #[derive(Debug, Clone)]
 pub struct CompletedDerivative {
     pub profile: String,
+    pub storage_id: String,
     pub storage_key: String,
     pub mime_type: String,
     pub width: Option<i64>,
@@ -357,6 +478,7 @@ pub struct CompletedMediaProcessing {
 
 #[derive(Debug, Clone)]
 pub struct StoredDerivative {
+    pub storage_id: String,
     pub storage_key: String,
     pub mime_type: String,
     pub size_bytes: i64,

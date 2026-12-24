@@ -237,3 +237,22 @@ export interface VaultStatus {
   unlocked: boolean
   expires_at: string | null
 }
+
+export type StorageBackend = 'local' | 's3'
+
+export interface S3StorageSettingsView {
+  endpoint: string
+  region: string
+  bucket: string
+  prefix: string
+  access_key: string
+  secret_key_configured: boolean
+}
+
+export interface StorageSettingsView {
+  backend: StorageBackend
+  s3: S3StorageSettingsView | null
+  source: 'database' | 'environment' | 'default'
+  updated_at: string | null
+  has_s3_objects: boolean
+}

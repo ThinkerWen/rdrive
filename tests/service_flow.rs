@@ -3,12 +3,14 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures_util::stream;
 use rdrive_application::{
-    AppConfig, ChunkStream, CollectionInput, CreateLink, DocumentInput, DriveService,
-    InitializeOwner, LoginRequest, NewUpload, PairDeviceInput, SyncApplyResult, SyncMutation,
+    AppConfig, ChunkStream, CollectionInput, CreateLink, DocumentInput, DriveService, DriveStore,
+    InitializeOwner, LoginRequest, NewUpload, PairDeviceInput, S3StorageSettingsUpdate,
+    StorageBackend, StorageSettingsUpdate, SyncApplyResult, SyncMutation,
 };
-use rdrive_domain::{AppError, NodeKind, NodeSpace, UploadConflictPolicy};
+use rdrive_domain::{AppError, LOCAL_STORAGE_ID, NodeKind, NodeSpace, UploadConflictPolicy};
 use rdrive_infra::{
-    Argon2PasswordHasher, LocalBlobStore, LocalMediaProcessor, SqliteStore, SystemClock,
+    Argon2PasswordHasher, LocalBlobStore, LocalMediaProcessor, SqliteStore, StorageRouter,
+    SystemClock,
 };
 use tokio::io::AsyncReadExt;
 
@@ -892,6 +894,83 @@ async fn vault_is_isolated_and_music_is_classified() {
         service.authenticate_vault(owner, &grant.token).await,
         Err(AppError::Unauthorized)
     ));
+}
+
+#[tokio::test]
+async fn storage_settings_block_relocating_existing_s3_objects() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        SqliteStore::connect(directory.path().join("rdrive.db"))
+            .await
+            .unwrap(),
+    );
+    let local = Arc::new(
+        LocalBlobStore::new(directory.path().join("objects"))
+            .await
+            .unwrap(),
+    );
+    let blobs = Arc::new(StorageRouter::new(local, LOCAL_STORAGE_ID, Vec::new()).unwrap());
+    let service_store: Arc<dyn DriveStore> = store.clone();
+    let service = DriveService::new(
+        service_store,
+        blobs,
+        Arc::new(Argon2PasswordHasher),
+        Arc::new(SystemClock),
+        Arc::new(LocalMediaProcessor::new()),
+        AppConfig::default(),
+    );
+    service
+        .initialize_owner(InitializeOwner {
+            username: "storage-owner".to_string(),
+            password: "correct-horse".to_string(),
+        })
+        .await
+        .unwrap();
+    let s3_update = |bucket: &str, secret_key: Option<&str>| StorageSettingsUpdate {
+        backend: StorageBackend::S3,
+        s3: Some(S3StorageSettingsUpdate {
+            endpoint: "http://127.0.0.1:1".to_string(),
+            region: Some("us-east-1".to_string()),
+            bucket: bucket.to_string(),
+            prefix: Some("objects".to_string()),
+            access_key: "access".to_string(),
+            secret_key: secret_key.map(ToOwned::to_owned),
+        }),
+    };
+    service
+        .update_storage_settings(s3_update("rdrive", Some("secret")))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO blobs(
+             id, storage_id, storage_key, size_bytes, checksum_sha256,
+             ref_count, state, created_at
+         ) VALUES ('existing-s3', 's3', 'blobs/existing', 0, ?, 0, 'active', ?)",
+    )
+    .bind("0".repeat(64))
+    .bind(chrono::Utc::now())
+    .execute(store.pool())
+    .await
+    .unwrap();
+
+    let blocked = service
+        .update_storage_settings(s3_update("other-bucket", Some("secret")))
+        .await
+        .unwrap_err();
+    assert!(matches!(blocked, AppError::BadRequest(_)));
+    assert!(blocked.to_string().contains("Endpoint"));
+
+    let rotated = service
+        .update_storage_settings(s3_update("rdrive", None))
+        .await
+        .unwrap();
+    assert_eq!(rotated.backend, StorageBackend::S3);
+    assert!(
+        rotated
+            .s3
+            .as_ref()
+            .is_some_and(|settings| settings.secret_key_configured)
+    );
 }
 
 fn blob_file_count(directory: &tempfile::TempDir) -> usize {

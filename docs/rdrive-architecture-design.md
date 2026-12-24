@@ -297,7 +297,7 @@ rdrive（入口与组合根）
 | --- | --- | --- |
 | HTTP | `axum` + `tower-http` | 提取器、路由和中间件组合成熟，异步生态完整 |
 | 数据库 | `sqlx` | 显式 SQL、异步、事务和版本化迁移，可同时覆盖 SQLite/PostgreSQL |
-| 对象存储 | `opendal`（封装为 `BlobStore`） | Local/S3 起步，能力与预签名由适配器自检，不泄漏到领域层 |
+| 对象存储 | `minio-rs`（封装为 `BlobStore`） | Local/S3 起步，能力与预签名由适配器自检，不泄漏到领域层；当前 S3 采用服务端代理上传/读取 |
 | 并发与流 | `tokio`、`bytes`、`futures` | 固定缓冲区流式 I/O、取消、有界并发 |
 | 安全 | `argon2`、`secrecy`、`hmac`、`subtle`、`rand` | 密码、密钥保管、签名和常量时间比较 |
 | 媒体 | `image`、`nom-exif`，可选 `ffmpeg`/`ffprobe` 子进程 | `nom-exif` 纯 Rust 解析图片 EXIF、HEIC/AVIF/RAW 与 MOV/MP4/WebM/MKV 轨道标签；ffprobe 补充编码/码率/帧率/色彩等技术参数，所有任务设资源与超时上限 |
@@ -383,14 +383,21 @@ erDiagram
 
 #### `blobs`
 
-- `id`、`storage_backend_id`、`object_key`、`size_bytes`、`checksum_sha256`。
+- `id`、`storage_id`、`object_key`、`size_bytes`、`checksum_sha256`。
 - `encryption_key_id`、`encryption_metadata`（可选）。
 - `state`：`staging | ready | delete_pending | deleted`。
 - `ref_count`、`created_at`、`ready_at`、`last_verified_at`。
 
-`object_key` 是随机生成、不可变的存储键，例如 `objects/2026/12/{uuid}`，不包含用户名、目录名或原文件名。当前 v0.2 的物理去重键是 `(owner_id, space, checksum_sha256, size_bytes)`：只在同一所有者的同一空间内复用 `state='active'` 且仍有引用的 Blob，默认不跨 owner、不跨 `default/private` 空间，避免哈希存在性侧信道和私密内容泄露。未来接入对象存储/加密时再扩展 `storage_backend_id` 与 `encryption_key_id`。
+`object_key` 是随机生成、不可变的存储键，例如 `blobs/{uuid}`，不包含用户名、目录名或原文件名；`BlobLocator(storage_id, key)` 把对象位置与具体后端解耦，S3 前缀只在适配器内拼接，不进入业务键。当前 v0.2 的物理去重键是 `(owner_id, space, storage_id, checksum_sha256, size_bytes)`：只在同一所有者的同一空间、同一存储后端内复用 `state='active'` 且仍有引用的 Blob，默认不跨 owner、不跨 `default/private`，也不会把一个后端的对象键误用到另一个后端。旧数据迁移后 `storage_id='local'`，切到 S3 后仍由本地适配器回放。未来引入客户端加密时再扩展 `encryption_key_id`。
 
 `ref_count` 与 `node_versions` 的引用一一对应：新增节点版本或文档版本引用 Blob 时加一；覆盖文件时保留旧版本历史，因此旧版本 Blob 的引用不会因新版本写入而减少；节点彻底清除时按该节点全部版本逐条递减，归零后才能进入 GC。覆盖同一内容时新旧版本可指向同一 Blob，引用计数仍然准确累加/递减。
+
+#### 存储设置与运行时切换
+
+- `app_settings(key='storage')` 以 JSON 保存后端选择与 S3 非敏感配置/凭据；后台“设置”页通过 `GET/PUT /admin/settings/storage` 读写，仅允许浏览器所有者会话访问。接口只返回 `secret_key_configured`，不回传 Secret Key。
+- 环境变量是数据库尚无配置时的启动默认值，后台保存后以数据库为准；`rdrive` 与 `rdrive-worker` 共用同一数据库，并在写入默认后端、媒体处理与清理前刷新配置。
+- `StorageRouter` 维护本地与 S3 适配器，`default_storage_id` 决定新对象写入位置；读取与删除始终按对象自身的 `BlobLocator.storage_id` 路由，因此切换不会使旧对象失联。
+- S3 已有对象时禁止直接更换 Endpoint、Bucket 或 Prefix，允许修改 Region 和轮换凭据；对象自动迁移、预签名直传与 WebDAV 明确不在 v0.2 范围内。
 
 #### 回收站
 
@@ -538,13 +545,13 @@ stateDiagram-v2
 ```
 
 1. `POST /uploads` 校验父目录、名称、MIME、大小和配额，创建 session 并返回 `upload_id`、分片大小、上限、过期时间。
-2. 本机/中转模式：`PUT /uploads/{id}/parts/{n}` 流式写入暂存文件或对象存储 multipart part，同时增量计算校验和。每片记录大小与校验和；允许重复上传、乱序到达和有限并发。
-3. 直传模式：服务端向 S3 兼容存储申请预签名 multipart，完成时校验 ETag/大小并读取对象元数据。无论哪种模式，数据库只在服务端确认后变为 `committed`。
+2. 本机/中转模式：`PUT /uploads/{id}/parts/{n}` 流式写入本地 staging，同时增量计算校验和。每片记录大小与校验和；允许重复上传、乱序到达和有限并发。当前 S3 也与本机模式共用 staging，避免网络抖动影响分片接收。
+3. 提升到 S3：complete 前在本地合并并复核整体 SHA-256，再用 `minio-rs` 的流式 `PutObjectContent` 写入目标 `BlobLocator`；大对象由 SDK 自动拆分 Multipart，服务端不整文件读入内存。直传模式（预签名 multipart）保留为后续优化，不改变数据库与客户端契约。
 4. `POST /uploads/{id}/check` 在合并前顺序读取暂存分片并计算整体 SHA-256（固定缓冲区，不占内存全文），缓存到 session；返回 `name_conflict`、`content_duplicate`、`suggested_name`、`overwrite_target`。冲突检测只读，不创建节点；`content_duplicate` 仅匹配同 owner/space 中当前版本内容一致的可见文件。
 5. 前端冲突弹窗统一提供：`skip`（取消上传并释放预留，不调用 complete）、`keep_both`（内容重复仍保存为独立逻辑节点；同名时在事务内生成 `name (1).ext` 并用 `renamed=true` 返回）、`overwrite`（仅同名目标是文件时允许，更新已有节点的版本而不是新建节点）。complete 使用 `?policy=strict|keep_both|overwrite`，默认 `strict` 保持旧客户端兼容：同名冲突返回 409，内容重复仍复用 Blob。
 6. `POST /uploads/{id}/complete` 是幂等操作。用 SQLite `BEGIN IMMEDIATE` 写事务串行化提交：
    - 校验 part 集合、总大小、分片长度；若 check 缓存了整体 hash，则复核合并结果一致，防止检测后重传分片绕过策略。
-   - 将暂存内容提升为不可变正式对象；同文件系统用原子 rename，对象存储用 multipart complete。
+   - 将暂存内容提升为不可变正式对象；本地后端用同文件系统原子 rename，S3 后端用流式 PutObject/Multipart 完成。
    - 在一个数据库事务内按冲突策略查找/复用或创建 Blob、创建节点或覆盖版本、同步媒体投影、按差额更新配额、将 session 标为完成、写 outbox。
    - 复用已有物理 Blob 时，服务层删除本次刚合并出的临时目标对象，只保留数据库引用的原对象；复用仍在逻辑配额中按节点大小计入。
    - 返回 `{ node, blob_reused, overwritten, renamed }`；响应丢失后重试 complete 返回同一结果。冲突返回 409 时保留 session 与暂存分片，允许用户重新选择策略或 cancel，不自动丢弃。
@@ -1109,7 +1116,7 @@ Sync Engine（纯协议状态机）：
 
 ### M2：分片上传、分享与安全
 
-- 持久化 upload session/parts、S3 适配器、预签名直传、幂等 complete、过期清理。
+- 持久化 upload session/parts、S3 适配器、服务端代理上传/读取、幂等 complete、过期清理；预签名直传作为后续传输优化。
 - 通用 access links、Argon2id、unlock grant、次数原子消费、公共访问 API、限流和 CSRF。
 - 异步扫描/补偿/GC 对账。
 

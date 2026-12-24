@@ -5,9 +5,11 @@ use axum::{
     http::{Method, Request, StatusCode, header},
 };
 use rdrive_application::{AppConfig, DriveService};
+use rdrive_domain::LOCAL_STORAGE_ID;
 use rdrive_http::{HttpOptions, build_router};
 use rdrive_infra::{
-    Argon2PasswordHasher, LocalBlobStore, LocalMediaProcessor, SqliteStore, SystemClock,
+    Argon2PasswordHasher, LocalBlobStore, LocalMediaProcessor, SqliteStore, StorageRouter,
+    SystemClock,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -17,9 +19,12 @@ async fn app() -> axum::Router {
     let store = SqliteStore::connect(directory.join("rdrive.db"))
         .await
         .unwrap();
-    let blobs = LocalBlobStore::new(directory.join("objects"))
-        .await
-        .unwrap();
+    let local = Arc::new(
+        LocalBlobStore::new(directory.join("objects"))
+            .await
+            .unwrap(),
+    );
+    let blobs = StorageRouter::new(local, LOCAL_STORAGE_ID, Vec::new()).unwrap();
     let service = Arc::new(DriveService::new(
         Arc::new(store),
         Arc::new(blobs),
@@ -435,4 +440,174 @@ async fn http_transport_supports_stream_range_share_and_etag() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
     assert_eq!(json(response).await["error"]["code"], "precondition_failed");
+}
+
+#[tokio::test]
+async fn storage_settings_api_switches_backend_without_exposing_secret() {
+    let app = app().await;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/initialize")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username": "settings-owner", "password": "correct-horse"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let token = json(response).await["token"].as_str().unwrap().to_string();
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/admin/settings/storage")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/admin/settings/storage")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let initial = json(response).await;
+    assert_eq!(initial["backend"], "local");
+    assert_eq!(initial["source"], "default");
+    assert!(initial["s3"].is_null());
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/admin/settings/storage")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "backend": "s3",
+                        "s3": {
+                            "endpoint": "http://127.0.0.1:1/",
+                            "region": "us-east-1",
+                            "bucket": "rdrive",
+                            "prefix": "/objects/",
+                            "access_key": "access-value",
+                            "secret_key": "secret-value"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated = json(response).await;
+    assert_eq!(updated["backend"], "s3");
+    assert_eq!(updated["source"], "database");
+    assert_eq!(updated["s3"]["endpoint"], "http://127.0.0.1:1");
+    assert_eq!(updated["s3"]["prefix"], "objects");
+    assert_eq!(updated["s3"]["secret_key_configured"], true);
+    assert!(!updated.to_string().contains("secret-value"));
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/admin/settings/storage")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "backend": "s3",
+                        "s3": {
+                            "endpoint": "http://127.0.0.1:1",
+                            "region": "us-east-1",
+                            "bucket": "rdrive",
+                            "prefix": "objects",
+                            "access_key": "access-value"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json(response).await["s3"]["secret_key_configured"], true);
+
+    let upload_body = json!({
+        "parent_id": null,
+        "name": "settings-s3.txt",
+        "size_bytes": 5,
+        "mime_type": "text/plain"
+    });
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/uploads")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(upload_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json(response).await["state"], "initialized");
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/admin/settings/storage")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"backend": "local", "s3": null}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let local = json(response).await;
+    assert_eq!(local["backend"], "local");
+    assert_eq!(local["s3"]["bucket"], "rdrive");
+    assert_eq!(local["s3"]["secret_key_configured"], true);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/uploads")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(upload_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json(response).await["state"], "initialized");
 }
