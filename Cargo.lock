@@ -2024,6 +2024,7 @@ dependencies = [
  "rdrive-jobs",
  "rdrive-migration",
  "serde_json",
+ "sha2",
  "sqlx",
  "tempfile",
  "tokio",

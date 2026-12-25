@@ -38,6 +38,6 @@ export function uploadSuccessMessage(
 ): string {
   if (result.overwritten) return `${result.node.name} 已覆盖原文件`
   if (result.renamed) return `${result.node.name} 已保存（同名已自动重命名）`
-  if (result.blob_reused) return `${result.node.name} 已保存，复用已有物理内容`
+  if (result.blob_reused) return `${result.node.name} 已保存，已引用云端已有文件`
   return completedMessage
 }

@@ -1,3 +1,4 @@
+import { createSHA256 } from 'hash-wasm'
 import type {
   ImagebedUploadResponse,
   UploadCheck,
@@ -5,6 +6,17 @@ import type {
   UploadFinalizeResult,
   UploadSession,
 } from './types'
+
+async function sha256File(file: File): Promise<string> {
+  const hasher = await createSHA256()
+  hasher.init()
+  const chunkSize = 4 * 1024 * 1024
+  for (let offset = 0; offset < file.size; offset += chunkSize) {
+    const chunk = file.slice(offset, Math.min(file.size, offset + chunkSize))
+    hasher.update(new Uint8Array(await chunk.arrayBuffer()))
+  }
+  return hasher.digest('hex')
+}
 
 export class ApiError extends Error {
   code: string
@@ -84,11 +96,47 @@ export async function uploadFile(
   } = {},
 ): Promise<UploadFinalizeResult | null> {
   const basePath = options.basePath ?? '/uploads'
+  const mimeType = inferMimeType(file)
+  let checksum = ''
+  try {
+    checksum = await sha256File(file)
+    onProgress(2)
+    const lookup = {
+      parent_id: parentId,
+      name: file.name,
+      size_bytes: file.size,
+      mime_type: mimeType,
+      checksum_sha256: checksum,
+    }
+    const preflight = await api.post<UploadCheck>(`${basePath}/preflight`, lookup)
+    if (preflight.content_duplicate) {
+      const policy: UploadConflictPolicy = options.onConflict
+        ? await options.onConflict(file, preflight)
+        : 'reuse'
+      if (policy === 'skip') return null
+      try {
+        const result = await api.post<UploadFinalizeResult>(
+          `${basePath}/instant?policy=${policy}`,
+          lookup,
+        )
+        onProgress(100)
+        return result
+      } catch (cause) {
+        if (
+          !(cause instanceof ApiError && (cause.status === 404 || cause.status === 409))
+        ) {
+          throw cause
+        }
+      }
+    }
+  } catch {
+    // 哈希或预检失败时回退到普通上传，最终仍会在服务端按内容复用 blob。
+  }
   const session = await api.post<UploadSession>(basePath, {
     parent_id: parentId,
     name: file.name,
     size_bytes: file.size,
-    mime_type: inferMimeType(file),
+    mime_type: mimeType,
   })
   let finished = false
   try {
@@ -120,7 +168,7 @@ export async function uploadFile(
           ? await options.onConflict(file, check)
           : check.name_conflict
             ? 'strict'
-            : 'keep_both'
+            : 'reuse'
         : 'strict'
       if (policy === 'skip') {
         await api.delete(`${basePath}/${session.id}`)

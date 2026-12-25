@@ -5,9 +5,9 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures_util::Stream;
 use rdrive_domain::{
-    AccessLink, AppError, BlobLocator, Collection, Device, FileInfo, MediaAsset, MediaMetadataView,
-    Node, NodeKind, NodeSpace, SyncChange, SyncProfile, UploadConflictPolicy, UploadPart,
-    UploadSession, User,
+    AccessLink, AppError, BlobLocator, Collection, Device, FileInfo, MediaAsset,
+    MediaDuplicateItem, MediaMetadataView, MediaSearchFilter, Node, NodeKind, NodeSpace,
+    SyncChange, SyncProfile, UploadConflictPolicy, UploadPart, UploadSession, User,
 };
 
 use crate::models::{
@@ -110,6 +110,9 @@ pub trait DriveStore: Send + Sync {
         enabled: bool,
         now: DateTime<Utc>,
     ) -> Result<(), AppError>;
+    async fn instance_id(&self) -> Result<Option<String>, AppError>;
+    async fn save_instance_id(&self, instance_id: &str, now: DateTime<Utc>)
+    -> Result<(), AppError>;
 
     async fn user_by_username(&self, username: &str) -> Result<Option<User>, AppError>;
     async fn user_by_id(&self, user_id: &str) -> Result<Option<User>, AppError>;
@@ -286,7 +289,6 @@ pub trait DriveStore: Send + Sync {
         &self,
         owner_id: &str,
         space: NodeSpace,
-        storage_id: &str,
         parent_id: Option<&str>,
         name: &str,
         size_bytes: i64,
@@ -297,6 +299,18 @@ pub trait DriveStore: Send + Sync {
         owner_id: &str,
         session_id: &str,
         blob: &NewBlob,
+        policy: UploadConflictPolicy,
+        now: DateTime<Utc>,
+    ) -> Result<UploadFinalizeResult, AppError>;
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_reference(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        parent_id: Option<&str>,
+        name: &str,
+        size_bytes: i64,
+        checksum_sha256: &str,
         policy: UploadConflictPolicy,
         now: DateTime<Utc>,
     ) -> Result<UploadFinalizeResult, AppError>;
@@ -377,13 +391,36 @@ pub trait DriveStore: Send + Sync {
     async fn list_media(
         &self,
         owner_id: &str,
-        asset_kind: Option<&str>,
+        filter: &MediaSearchFilter,
     ) -> Result<Vec<MediaAsset>, AppError>;
+    async fn list_media_page(
+        &self,
+        owner_id: &str,
+        filter: &MediaSearchFilter,
+        offset: i64,
+        limit: i64,
+    ) -> Result<(Vec<MediaAsset>, bool), AppError>;
+    async fn list_duplicate_media_items(
+        &self,
+        owner_id: &str,
+    ) -> Result<Vec<MediaDuplicateItem>, AppError>;
+    async fn media_node_statuses(
+        &self,
+        owner_id: &str,
+        node_ids: &[String],
+    ) -> Result<(Vec<String>, Vec<String>), AppError>;
     async fn get_media_metadata(
         &self,
         owner_id: &str,
         node_id: &str,
     ) -> Result<Option<MediaMetadataView>, AppError>;
+    async fn finalize_live_photo_group(
+        &self,
+        owner_id: &str,
+        image_node_id: &str,
+        motion_node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
     async fn claim_media_jobs(
         &self,
         limit: i64,

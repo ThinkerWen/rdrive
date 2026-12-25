@@ -20,6 +20,9 @@ importers:
       cn:
         specifier: ^0.5.2
         version: 0.5.2
+      hash-wasm:
+        specifier: ^4.13.0
+        version: 4.13.0
       highlight.js:
         specifier: ^11.13.0
         version: 11.13.0
@@ -1800,6 +1803,9 @@ packages:
 
   graceful-fs@4.2.12:
     resolution: {integrity: sha512-iuyGF2E4oafQfPsRrG2wtY2ILupMhvtdrhzrxB+0VcjsPpSPttpfYdjnGFGsTi5MaJFjI1jOKHPQ6UTbTj9TAw==}
+
+  hash-wasm@4.13.0:
+    resolution: {integrity: sha512-GrWl7wsV46fKIXQZB5ebskLZLAmKL6d9RS0fspCxDeQyjoNu1AfTJTMLPOJyfzaQm0ldFiwFN21/w+sE/kgEFQ==}
 
   hast-util-to-jsx-runtime@2.3.7:
     resolution: {integrity: sha512-F7DNV2NMcTxA4GqPVHnXzX+mpoPHAIY9rJAVH3CZ1FdBZOcBUEjUuvMkMpHVs/sicEtznh9tMGj5WUR9S4E2rg==}
@@ -4439,6 +4445,8 @@ snapshots:
       is-glob: 4.0.3
 
   graceful-fs@4.2.12: {}
+
+  hash-wasm@4.13.0: {}
 
   hast-util-to-jsx-runtime@2.3.7:
     dependencies:

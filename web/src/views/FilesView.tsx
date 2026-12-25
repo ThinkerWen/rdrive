@@ -63,6 +63,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Spinner } from '@/components/ui/spinner'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { inferDocumentFormat, isTextPreviewable } from '@/lib/document-preview'
+import { uploadDropHandlers } from '@/lib/upload-drop'
 import { cn } from '@/lib/utils'
 import type { AccessLink, Node } from '@/types'
 import {
@@ -436,6 +437,7 @@ export function FilesView({ notify }: FilesViewProps) {
 
   const allSelected = items.length > 0 && selected.size === items.length
   const someSelected = selected.size > 0 && selected.size < items.length
+  const uploadDrop = uploadDropHandlers((files) => void handleFiles(files))
   const sharedUrl = createdLink ? `${window.location.origin}/s/${createdLink.token}` : ''
   const previewFormat = previewTarget
     ? inferDocumentFormat({
@@ -520,7 +522,7 @@ export function FilesView({ notify }: FilesViewProps) {
             <FolderPlus data-icon="inline-start" />
             <span className="hidden md:inline">新建文件夹</span>
           </Button>
-          <Button size="sm" onClick={() => uploadInput.current?.click()}>
+          <Button size="sm" onClick={() => uploadInput.current?.click()} {...uploadDrop}>
             <UploadSimple data-icon="inline-start" />
             <span className="hidden sm:inline">上传文件</span>
           </Button>
@@ -625,7 +627,7 @@ export function FilesView({ notify }: FilesViewProps) {
                   : '上传文件或新建文件夹，内容会进入统一的版本与同步模型。'
               }
               action={!search && (
-                <Button size="sm" onClick={() => uploadInput.current?.click()}>
+                <Button size="sm" onClick={() => uploadInput.current?.click()} {...uploadDrop}>
                   <UploadSimple data-icon="inline-start" />
                   选择文件
                 </Button>

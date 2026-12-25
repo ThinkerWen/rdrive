@@ -57,6 +57,7 @@ import { Input } from '@/components/ui/input'
 import { Progress } from '@/components/ui/progress'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Spinner } from '@/components/ui/spinner'
+import { uploadDropHandlers } from '@/lib/upload-drop'
 import { cn } from '@/lib/utils'
 import type { Node, VaultStatus } from '@/types'
 import { errorMessage, formatBytes, formatDate, uploadSuccessMessage } from '@/utils'
@@ -411,6 +412,7 @@ export function VaultView({ notify }: VaultViewProps) {
   }
 
   const list = mode === 'trash' ? trash : items
+  const uploadDrop = uploadDropHandlers((files) => void handleFiles(files))
 
   return (
     <ViewShell>
@@ -484,7 +486,7 @@ export function VaultView({ notify }: VaultViewProps) {
                 <FolderPlus data-icon="inline-start" />
                 <span className="hidden md:inline">新建文件夹</span>
               </Button>
-              <Button size="sm" onClick={() => uploadInput.current?.click()}>
+              <Button size="sm" onClick={() => uploadInput.current?.click()} {...uploadDrop}>
                 <UploadSimple data-icon="inline-start" />
                 <span className="hidden sm:inline">上传文件</span>
               </Button>
@@ -575,7 +577,7 @@ export function VaultView({ notify }: VaultViewProps) {
                     : '上传文件或新建文件夹。这里的内容不会出现在工作台的其他视图。'
               }
               action={mode === 'files' && !search && (
-                <Button size="sm" onClick={() => uploadInput.current?.click()}>
+                <Button size="sm" onClick={() => uploadInput.current?.click()} {...uploadDrop}>
                   <UploadSimple data-icon="inline-start" />
                   选择文件
                 </Button>

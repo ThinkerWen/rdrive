@@ -17,6 +17,7 @@
 - **媒体分类与相册**：按 MIME 自动投影为相册（`image/*`）、视频（`video/*`）、音乐（`audio/*`）。仅相册保留集合与成员增删，移出集合不影响原文件；视频提供弹窗播放，音乐提供列表与底部播放器。媒体资产仅从默认空间生成，私密文件不会出现在任何媒体列表。
 - **HEIC 与实况照片**：上传后保留原始 Blob 不可变，由后台媒体任务生成 `preview_web`、`thumb_md` JPEG 派生图和实况动态片段。HEIC/HEIF 通过 `heif-convert` 或 macOS `sips` 解码；Apple Live Photo 首版按同目录、同基名的 HEIC/JPG + MOV 自动配对，Android Motion Photo 识别 XMP `MicroVideoOffset` 或尾部内嵌 `ftyp` MP4。动态片段统一转为 H.264/AAC MP4（最长 30 秒），相册显示 `LIVE` 标识并支持悬停、长按和弹窗播放。派生对象不计入逻辑配额，随原文件版本失效并异步回收。
 - **媒体元数据**：Worker 使用纯 Rust 的 `nom-exif` 解析 JPEG/HEIC/AVIF/RAW 等图片 EXIF 与 MOV/MP4/WebM/MKV 轨道标签，并用 `ffprobe` 补充编码、码率、帧率、色彩、采样率、声道等媒体技术参数；音频封面不会被误当作视频流。结果按 `node_version_id` 写入 `media_metadata` 异步缓存，读取只回放当前版本，覆盖文件后旧结果立即不可见并重新抽取。相册/视频/音乐列表返回精简摘要，详情接口返回完整字段；拍摄时间会同步到 `media_assets.capture_time` 参与排序。元数据不计逻辑配额。
+- **媒体发现与整理（Phase 4）**：`GET /api/v1/media` 支持关键词、时间范围与带位置筛选，关键词同时匹配文件名及相机/镜头/创作者/标题/专辑/描述元数据，并覆盖全局去重后同一文件实体的所有可见引用名；新增 `/media/map` 按 zoom + bbox 返回地图聚簇、`/media/stacks` 归组 RAW+JPEG 与连拍、`/media/duplicates` 展示相同内容的不同目录入口（只移除引用，不自动删文件）、`/media/memories` 返回那年今日与往月回忆。`/capabilities` 同步声明 `timeline_search`、`map_clusters`、`stacks`、`duplicate_groups`、`memories`。
 - **文档片段**：文本文件共享 Blob/版本/回收站/同步模型，支持 Markdown/CSV/代码高亮预览、语言识别、不可变新版本和 `If-Match`/ETag 并发保护。
 - **同步协议**：一次性配对码、设备凭据、单事务 bootstrap 快照、单调 `sync_seq` 增量流、墓碑、过期游标 `resync_required`、离线 mutation 幂等与版本冲突。
 - **可靠性**：所有可见状态写入在同一 SQLite 事务中记录同步变更；过期上传释放预留；零引用 Blob 经 24 小时宽限期和两阶段状态机回收；增量日志保留最近 100,000 条。
@@ -244,7 +245,7 @@ cargo test --workspace
 cd web && pnpm build
 ```
 
-当前测试使用真实 SQLite 与临时对象目录，覆盖完整服务链路和 HTTP 传输，包括：所有者初始化、同级重名、分片上传与幂等完成、内容重复检测与物理 Blob 复用、逻辑配额、跳过/保留副本/覆盖策略、覆盖版本与文件夹保护、跨空间去重隔离、Range、回收站、密码分享与 grant、ETag、相册成员语义、设备配对/吊销、增量同步、幂等 mutation、流式 HTTP 上传和 `206` 响应，以及音乐分类、EXIF/GPS/拍摄参数抽取、元数据版本化回放与覆盖失效、音乐/位置容器标签映射、私密空间隔离/独立密码流程、图床 Token 重置、上传幂等、`/i` 不可变短链和 PicGo 兼容响应。`rdrive-infra/tests/s3_storage.rs` 在提供 `RDRIVE_TEST_S3_*` 环境变量时会连接真实 S3 兼容服务，验证上传、Range、合并、派生对象、空对象与幂等删除。
+当前测试使用真实 SQLite 与临时对象目录，覆盖完整服务链路和 HTTP 传输，包括：所有者初始化、同级重名、分片上传与幂等完成、内容重复检测与物理 Blob 复用、逻辑配额、跳过/保留副本/覆盖策略、覆盖版本与文件夹保护、跨空间去重隔离、Range、回收站、密码分享与 grant、ETag、相册成员语义、设备配对/吊销、增量同步、幂等 mutation、流式 HTTP 上传和 `206` 响应，以及音乐分类、EXIF/GPS/拍摄参数抽取、元数据版本化回放与覆盖失效、音乐/位置容器标签映射、私密空间隔离/独立密码流程、图床 Token 重置、上传幂等、`/i` 不可变短链和 PicGo 兼容响应、媒体搜索/位置筛选（含引用别名搜索）、RAW 资产组、重复组、地图聚簇与 Memories 端点。`rdrive-infra/tests/s3_storage.rs` 在提供 `RDRIVE_TEST_S3_*` 环境变量时会连接真实 S3 兼容服务，验证上传、Range、合并、派生对象、空对象与幂等删除。
 
 ## v0.2 边界
 
@@ -254,6 +255,7 @@ cd web && pnpm build
 - 图床初版支持 PNG、JPEG、GIF、WebP 与 AVIF，默认拒绝 SVG 和 HEIC；它直接发布上传的原始字节，尚未自动移除 EXIF/GPS 等元数据，也没有 WebP/AVIF 动态转换。公开上传前应自行确认图片元数据。
 - 实况照片首版支持 Apple 同目录同基名配对与 Android 常见 XMP 内嵌格式；Apple content identifier 精确配对、更多厂商私有 Motion Photo 变体、Live Photo 编辑版本合并尚未实现，无法识别的图片会安全降级为普通照片。HEIC 与动态片段转换依赖本机外部工具，缺少工具时只标记状态而不会修改原始文件。
 - 元数据已覆盖 EXIF 相机/镜头/曝光/GPS/时间、容器创作者/版权/音乐标签和 ffprobe 音视频技术参数；厂商私有 MakerNote 的逐项标准化、反向地理编码、人脸/物体识别不在当前范围，未知容器标签保留在 `extra`。详情页展开地理位置时会由浏览器直接加载 OpenStreetMap 瓦片，不经过 rdrive 服务端；外部地图需联网访问。
+- 媒体发现已提供搜索、时间/位置筛选、地图聚类、Stacks、重复引用组与 Memories；人脸识别、自动 Tag、OCR、语义/向量搜索等依赖模型的能力不在当前范围，共享相册、反向地理编码与双向同步仍后置。重复项只提供人工移除引用入口，不会自动删除文件。
 - 旧数据迁移目前只有只读预检，**不会写入或导入数据**；正式导入需要停止旧服务后按设计文档的迁移阶段执行。
 - 同步已支持 bootstrap、delta、墓碑和离线 mutation；服务器主动唤醒通道（APNs/FCM/WebSocket）尚未接入，客户端先使用前台/周期 delta。
 - Flutter App 不在本仓库内；`docs/openapi.yaml`、独立设备凭据、配对流程、同步接口和移动上传能力已经为它固定边界。

@@ -64,6 +64,7 @@ import { Progress } from '@/components/ui/progress'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Spinner } from '@/components/ui/spinner'
 import { Textarea } from '@/components/ui/textarea'
+import { uploadDropHandlers } from '@/lib/upload-drop'
 import { cn } from '@/lib/utils'
 import type {
   Collection,
@@ -349,6 +350,7 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
 
   const activeName = collections.find((item) => item.id === activeCollection)?.name
   const showAside = config.supportsCollections && kind === 'photo'
+  const uploadDrop = uploadDropHandlers((files) => void uploadMedia(files))
 
   return (
     <ViewShell>
@@ -407,7 +409,7 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
               <span className="hidden md:inline">新建集合</span>
             </Button>
           )}
-          <Button size="sm" onClick={() => fileInput.current?.click()}>
+          <Button size="sm" onClick={() => fileInput.current?.click()} {...uploadDrop}>
             <UploadSimple data-icon="inline-start" />
             <span className="hidden sm:inline">{config.uploadLabel}</span>
           </Button>
@@ -467,7 +469,7 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
                   title={config.emptyTitle}
                   description={config.emptyDescription}
                   action={(
-                    <Button size="sm" onClick={() => fileInput.current?.click()}>
+                    <Button size="sm" onClick={() => fileInput.current?.click()} {...uploadDrop}>
                       <UploadSimple data-icon="inline-start" />
                       {config.uploadLabel}
                     </Button>
@@ -705,7 +707,7 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
                         查看全部照片
                       </Button>
                     ) : (
-                      <Button size="sm" onClick={() => fileInput.current?.click()}>
+                      <Button size="sm" onClick={() => fileInput.current?.click()} {...uploadDrop}>
                         <UploadSimple data-icon="inline-start" />
                         {config.uploadLabel}
                       </Button>

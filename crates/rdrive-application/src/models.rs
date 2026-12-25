@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use rdrive_domain::{
-    AccessLink, BlobLocator, Collection, Device, MediaAsset, MediaMetadata, Node, SyncChange, User,
+    AccessLink, BlobLocator, Collection, Device, MediaAsset, MediaDuplicateItem, MediaMetadata,
+    Node, SyncChange, User,
 };
 use serde::{Deserialize, Serialize};
 
@@ -213,6 +214,16 @@ pub struct NewUpload {
     pub size_bytes: i64,
     pub mime_type: String,
     pub chunk_size: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadLookupInput {
+    pub parent_id: Option<String>,
+    pub name: String,
+    pub size_bytes: i64,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    pub checksum_sha256: String,
 }
 
 #[derive(Debug, Clone)]
@@ -631,6 +642,47 @@ pub struct StoredDerivative {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MediaPage {
+    pub items: Vec<MediaAsset>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaMapCluster {
+    pub id: String,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub count: usize,
+    pub min_latitude: f64,
+    pub min_longitude: f64,
+    pub max_latitude: f64,
+    pub max_longitude: f64,
+    pub cover: MediaAsset,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaStackGroup {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub cover: MediaAsset,
+    pub items: Vec<MediaAsset>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaDuplicateGroup {
+    pub id: String,
+    pub checksum_sha256: String,
+    pub size_bytes: i64,
+    pub reclaimable_bytes: i64,
+    pub items: Vec<MediaDuplicateItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaMemoryGroup {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
     pub items: Vec<MediaAsset>,
 }
 

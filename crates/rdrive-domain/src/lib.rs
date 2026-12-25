@@ -72,6 +72,7 @@ pub enum UploadConflictPolicy {
     Strict,
     KeepBoth,
     Overwrite,
+    Reuse,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,6 +280,27 @@ pub struct MediaMetadataSummary {
     pub artist: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MediaSearchFilter {
+    pub asset_kind: Option<String>,
+    pub query: Option<String>,
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+    pub has_location: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaDuplicateItem {
+    pub file_id: String,
+    pub checksum_sha256: String,
+    pub node_id: String,
+    pub parent_id: Option<String>,
+    pub name: String,
+    pub size_bytes: i64,
+    pub mime_type: String,
+    pub created_at: DateTime<Utc>,
 }
 
 impl MediaMetadataSummary {

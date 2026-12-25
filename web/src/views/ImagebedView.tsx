@@ -36,6 +36,7 @@ import { Field, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Spinner } from '@/components/ui/spinner'
+import { uploadDropHandlers } from '@/lib/upload-drop'
 import type { ImagebedImageView } from '@/types'
 import { errorMessage, formatBytes, relativeTime } from '@/utils'
 
@@ -120,6 +121,10 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
   }
 
   const totalSize = images.reduce((sum, image) => sum + image.size_bytes, 0)
+  const uploadDrop = uploadDropHandlers(
+    (files) => void uploadImages(files),
+    Boolean(uploading),
+  )
 
   return (
     <ViewShell>
@@ -149,6 +154,7 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
             size="sm"
             disabled={Boolean(uploading)}
             onClick={() => fileInput.current?.click()}
+            {...uploadDrop}
           >
             {uploading ? (
               <Spinner data-icon="inline-start" />
@@ -196,7 +202,7 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
             title="还没有图片"
             description="上传图片后会自动生成公开短链。"
             action={(
-              <Button size="sm" onClick={() => fileInput.current?.click()}>
+              <Button size="sm" onClick={() => fileInput.current?.click()} {...uploadDrop}>
                 <UploadSimple data-icon="inline-start" />
                 上传图片
               </Button>

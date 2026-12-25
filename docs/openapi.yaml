@@ -573,6 +573,30 @@ paths:
           name: kind
           schema: { type: string, enum: [photo, video, music] }
           description: 图片归入 photo，video/* 归入 video，audio/* 归入 music；仅返回默认空间资产
+        - in: query
+          name: limit
+          schema: { type: integer }
+          description: 传入 limit 或任一筛选参数时启用游标分页
+        - in: query
+          name: cursor
+          schema: { type: string }
+          description: 上一页返回的 next_cursor
+        - in: query
+          name: q
+          schema: { type: string }
+          description: 匹配任意未删除非图床入口的文件名，以及媒体元数据中的相机/镜头/创作者/标题/专辑/描述
+        - in: query
+          name: from
+          schema: { type: string, format: date-time }
+          description: 拍摄时间（无拍摄时间时使用创建时间）下限，RFC 3339
+        - in: query
+          name: to
+          schema: { type: string, format: date-time }
+          description: 拍摄时间（无拍摄时间时使用创建时间）上限，RFC 3339
+        - in: query
+          name: has_location
+          schema: { type: boolean }
+          description: 仅返回带有效 GPS 坐标的媒体
       responses:
         "200":
           description: 媒体列表
@@ -584,6 +608,81 @@ paths:
                   items:
                     type: array
                     items: { $ref: "#/components/schemas/MediaAsset" }
+                  next_cursor: { type: string, nullable: true }
+                  has_more: { type: boolean }
+  /media/map:
+    get:
+      tags: [media]
+      summary: 查询地图聚类媒体
+      parameters:
+        - in: query
+          name: zoom
+          schema: { type: integer, minimum: 0, maximum: 22 }
+        - in: query
+          name: bbox
+          schema: { type: string }
+          description: minLon,minLat,maxLon,maxLat；不传时按全球聚合
+      responses:
+        "200":
+          description: 位置聚簇及每簇封面
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  clusters:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        latitude: { type: number }
+                        longitude: { type: number }
+                        count: { type: integer }
+                        min_latitude: { type: number }
+                        min_longitude: { type: number }
+                        max_latitude: { type: number }
+                        max_longitude: { type: number }
+                        cover: { $ref: "#/components/schemas/MediaAsset" }
+  /media/stacks:
+    get:
+      tags: [media]
+      summary: 列出资产组（RAW+JPEG、连拍）
+      responses:
+        "200":
+          description: 资产组列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array }
+  /media/duplicates:
+    get:
+      tags: [media]
+      summary: 列出相同内容的多个目录入口
+      responses:
+        "200":
+          description: 重复组列表；不会自动删除任何引用
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array }
+  /media/memories:
+    get:
+      tags: [media]
+      summary: 列出那年今日与往月回忆
+      responses:
+        "200":
+          description: 回忆分组列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array }
   /collections:
     get:
       tags: [media]

@@ -10,11 +10,12 @@ use rdrive_application::{
 };
 use rdrive_domain::{
     AccessLink, AppError, Blob, BlobLocator, Collection, Device, FileInfo, MediaAsset,
-    MediaMetadata, MediaMetadataView, Node, NodeKind, NodeSpace, SyncChange, SyncProfile,
-    UploadConflictPolicy, UploadPart, UploadSession, User, clean_name, media_kind, name_key,
+    MediaDuplicateItem, MediaMetadata, MediaMetadataView, MediaSearchFilter, Node, NodeKind,
+    NodeSpace, SyncChange, SyncProfile, UploadConflictPolicy, UploadPart, UploadSession, User,
+    clean_name, media_kind, name_key,
 };
 use sqlx::{
-    Row, Sqlite, SqlitePool, Transaction,
+    Connection, QueryBuilder, Row, Sqlite, SqlitePool, Transaction,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 
@@ -118,11 +119,238 @@ impl SqliteStore {
                 .map_err(database_error)?;
             tx.commit().await.map_err(database_error)?;
         }
+        if schema_version < 9 {
+            let mut tx = pool.begin().await.map_err(database_error)?;
+            sqlx::raw_sql(include_str!("../../../migrations/0009_video_posters.sql"))
+                .execute(&mut *tx)
+                .await
+                .map_err(database_error)?;
+            tx.commit().await.map_err(database_error)?;
+        }
+        if schema_version < 10 {
+            let mut connection = pool.acquire().await.map_err(database_error)?;
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut *connection)
+                .await
+                .map_err(database_error)?;
+            let migration: Result<(), AppError> = async {
+                let mut tx = connection.begin().await.map_err(database_error)?;
+                sqlx::raw_sql(include_str!("../../../migrations/0010_global_files.sql"))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(database_error)?;
+                tx.commit().await.map_err(database_error)?;
+                let violations = sqlx::query("PRAGMA foreign_key_check")
+                    .fetch_all(&mut *connection)
+                    .await
+                    .map_err(database_error)?;
+                if !violations.is_empty() {
+                    return Err(AppError::Internal(format!(
+                        "数据库迁移后存在 {} 条外键冲突",
+                        violations.len()
+                    )));
+                }
+                Ok(())
+            }
+            .await;
+            let restored = sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&mut *connection)
+                .await;
+            restored.map_err(database_error)?;
+            migration?;
+        }
+        if schema_version < 11 {
+            let mut tx = pool.begin().await.map_err(database_error)?;
+            sqlx::raw_sql(include_str!(
+                "../../../migrations/0011_hide_imagebed_folder.sql"
+            ))
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+            tx.commit().await.map_err(database_error)?;
+        }
+        if schema_version < 12 {
+            let mut tx = pool.begin().await.map_err(database_error)?;
+            sqlx::raw_sql(include_str!(
+                "../../../migrations/0012_live_photo_groups.sql"
+            ))
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+            tx.commit().await.map_err(database_error)?;
+        }
         Ok(Self { pool })
     }
 
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+}
+
+impl SqliteStore {
+    async fn query_media(
+        &self,
+        owner_id: &str,
+        filter: &MediaSearchFilter,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<MediaAsset>, AppError> {
+        let mut query = QueryBuilder::<Sqlite>::new(
+            "SELECT m.id, m.owner_id, n.id AS primary_file_id, m.asset_kind, m.capture_time,
+                    m.created_at, n.name, n.size_bytes, n.mime_type,
+                    m.subtype,
+                    (
+                        SELECT mn.id FROM nodes mn
+                        WHERE mn.file_id = m.motion_file_id AND mn.owner_id = m.owner_id
+                          AND mn.in_trash = 0
+                        ORDER BY mn.created_at, mn.id
+                        LIMIT 1
+                    ) AS motion_node_id,
+                    m.width, m.height, m.motion_duration_ms,
+                    m.processing_status, m.processing_error,
+                    CASE
+                        WHEN m.processing_status IN ('pending', 'processing') THEN 'pending'
+                        ELSE COALESCE(md.status, CASE m.processing_status
+                            WHEN 'failed' THEN 'failed'
+                            ELSE 'unsupported'
+                        END)
+                    END AS metadata_status,
+                    md.metadata_json AS metadata_json,
+                    COALESCE((
+                        SELECT GROUP_CONCAT(d.profile)
+                        FROM media_derivatives d
+                        WHERE d.asset_id = m.id AND d.status = 'ready'
+                          AND (
+                              d.profile NOT IN ('motion_preview', 'motion_poster')
+                              OR m.motion_source = 'embedded'
+                              OR EXISTS (
+                                  SELECT 1 FROM nodes mn
+                                  WHERE mn.file_id = m.motion_file_id AND mn.in_trash = 0
+                              )
+                          )
+                    ), '') AS available_profiles
+             FROM media_assets m
+             JOIN files f ON f.id = m.file_id AND f.space = 'default'
+             JOIN nodes n ON n.id = (
+                 SELECT n2.id FROM nodes n2
+                 WHERE n2.file_id = m.file_id AND n2.owner_id = m.owner_id
+                   AND n2.space = 'default' AND n2.in_trash = 0 AND n2.kind = 'file'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM image_publications p
+                       WHERE p.node_id = n2.id
+                   )
+                 ORDER BY n2.created_at, n2.id
+                 LIMIT 1
+             )
+             LEFT JOIN media_metadata md ON md.asset_id = m.id
+             WHERE m.owner_id = ",
+        );
+        query.push_bind(owner_id);
+        if let Some(kind) = filter
+            .asset_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            query.push(" AND m.asset_kind = ").push_bind(kind);
+        }
+        if let Some(search) = filter
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let pattern = format!("%{}%", search.to_lowercase());
+            query
+                .push(
+                    " AND (EXISTS ( \
+                        SELECT 1 FROM nodes sn \
+                        WHERE sn.file_id = m.file_id AND sn.owner_id = m.owner_id \
+                          AND sn.space = 'default' AND sn.in_trash = 0 AND sn.kind = 'file' \
+                          AND NOT EXISTS ( \
+                              SELECT 1 FROM image_publications sp WHERE sp.node_id = sn.id \
+                          ) \
+                          AND LOWER(sn.name) LIKE ",
+                )
+                .push_bind(pattern.clone())
+                .push(") ")
+                .push(
+                    " OR (md.status = 'ready' AND ( \
+                       LOWER(COALESCE(json_extract(md.metadata_json, '$.creator'), '')) LIKE ",
+                )
+                .push_bind(pattern.clone())
+                .push(
+                    " OR LOWER(COALESCE(json_extract(md.metadata_json, '$.make'), '')) LIKE ",
+                )
+                .push_bind(pattern.clone())
+                .push(
+                    " OR LOWER(COALESCE(json_extract(md.metadata_json, '$.model'), '')) LIKE ",
+                )
+                .push_bind(pattern.clone())
+                .push(
+                    " OR LOWER(COALESCE(json_extract(md.metadata_json, '$.lens_model'), '')) LIKE ",
+                )
+                .push_bind(pattern.clone())
+                .push(
+                    " OR LOWER(COALESCE(json_extract(md.metadata_json, '$.artist'), '')) LIKE ",
+                )
+                .push_bind(pattern.clone())
+                .push(
+                    " OR LOWER(COALESCE(json_extract(md.metadata_json, '$.album'), '')) LIKE ",
+                )
+                .push_bind(pattern.clone())
+                .push(
+                    " OR LOWER(COALESCE(json_extract(md.metadata_json, '$.title'), '')) LIKE ",
+                )
+                .push_bind(pattern.clone())
+                .push(
+                    " OR LOWER(COALESCE(json_extract(md.metadata_json, '$.description'), '')) LIKE ",
+                )
+                .push_bind(pattern)
+                .push(")))");
+        }
+        if let Some(from) = filter.from {
+            query
+                .push(" AND COALESCE(m.capture_time, n.created_at) >= ")
+                .push_bind(from.to_rfc3339());
+        }
+        if let Some(to) = filter.to {
+            query
+                .push(" AND COALESCE(m.capture_time, n.created_at) <= ")
+                .push_bind(to.to_rfc3339());
+        }
+        if filter.has_location {
+            query.push(
+                " AND md.status = 'ready' \
+                  AND json_extract(md.metadata_json, '$.latitude') IS NOT NULL \
+                  AND json_extract(md.metadata_json, '$.longitude') IS NOT NULL \
+                  AND NOT (COALESCE(json_extract(md.metadata_json, '$.latitude'), 0) = 0 \
+                    AND COALESCE(json_extract(md.metadata_json, '$.longitude'), 0) = 0)",
+            );
+        }
+        query
+            .push(
+                " AND NOT EXISTS (
+                   SELECT 1 FROM media_assets live
+                   WHERE live.owner_id = m.owner_id
+                     AND live.motion_file_id = m.file_id
+                     AND live.subtype IN ('live_photo', 'motion_photo')
+               )
+             ORDER BY COALESCE(m.capture_time, n.created_at) DESC, m.id DESC
+             LIMIT ",
+            )
+            .push_bind(limit)
+            .push(" OFFSET ")
+            .push_bind(offset);
+        let rows = query
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(database_error)?;
+        rows.iter()
+            .map(row_to_media)
+            .collect::<Result<_, _>>()
+            .map_err(database_error)
     }
 }
 
@@ -226,6 +454,31 @@ impl DriveStore for SqliteStore {
                  updated_at = excluded.updated_at",
         )
         .bind(value)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(database_error)?;
+        Ok(())
+    }
+
+    async fn instance_id(&self) -> Result<Option<String>, AppError> {
+        sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'instance_id'")
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(database_error)
+    }
+
+    async fn save_instance_id(
+        &self,
+        instance_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            "INSERT INTO app_settings(key, value, updated_at)
+             VALUES ('instance_id', ?, ?)
+             ON CONFLICT(key) DO NOTHING",
+        )
+        .bind(instance_id)
         .bind(now)
         .execute(&self.pool)
         .await
@@ -1124,7 +1377,6 @@ impl DriveStore for SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<Vec<String>, AppError> {
         let mut tx = self.pool.begin().await.map_err(database_error)?;
-        let mut released_bytes = 0_i64;
         for root_id in node_ids {
             let is_root: Option<i64> = sqlx::query_scalar(
                 "SELECT 1 FROM nodes
@@ -1157,11 +1409,6 @@ impl DriveStore for SqliteStore {
                 let node = node_in_tx(&mut tx, owner_id, id, true)
                     .await?
                     .ok_or_else(|| AppError::NotFound("节点不存在".to_string()))?;
-                clear_node_derivatives(&mut tx, id).await?;
-                detach_motion_dependents(&mut tx, id, now).await?;
-                if node.kind == NodeKind::File {
-                    released_bytes = released_bytes.saturating_add(node.size_bytes);
-                }
                 let blob_ids: Vec<String> =
                     sqlx::query_scalar("SELECT blob_id FROM node_versions WHERE node_id = ?")
                         .bind(id)
@@ -1198,12 +1445,8 @@ impl DriveStore for SqliteStore {
                     .map_err(database_error)?;
             }
         }
-        sqlx::query("UPDATE users SET used_bytes = MAX(used_bytes - ?, 0) WHERE id = ?")
-            .bind(released_bytes)
-            .bind(owner_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(database_error)?;
+        cleanup_orphan_files(&mut tx, owner_id, now).await?;
+        recompute_used_bytes(&mut tx, owner_id).await?;
         tx.commit().await.map_err(database_error)?;
         Ok(Vec::new())
     }
@@ -1364,7 +1607,6 @@ impl DriveStore for SqliteStore {
         &self,
         owner_id: &str,
         space: NodeSpace,
-        storage_id: &str,
         parent_id: Option<&str>,
         name: &str,
         size_bytes: i64,
@@ -1385,7 +1627,7 @@ impl DriveStore for SqliteStore {
              FROM blobs b
              JOIN node_versions v ON v.blob_id = b.id
              JOIN nodes n ON n.current_version_id = v.id
-             WHERE b.owner_id = ? AND b.space = ? AND b.storage_id = ?
+             WHERE b.owner_id = ? AND b.space = ?
                AND b.checksum_sha256 = ?
                AND b.size_bytes = ? AND b.state = 'active'
                AND n.owner_id = ? AND n.space = ? AND n.in_trash = 0 AND n.kind = 'file'
@@ -1394,7 +1636,6 @@ impl DriveStore for SqliteStore {
         )
         .bind(owner_id)
         .bind(space.as_str())
-        .bind(storage_id)
         .bind(checksum_sha256)
         .bind(size_bytes)
         .bind(owner_id)
@@ -1470,12 +1711,71 @@ impl DriveStore for SqliteStore {
             &upload.name,
         )
         .await?;
+        let reused = match policy {
+            UploadConflictPolicy::Reuse => {
+                find_active_content_child(
+                    &mut *tx,
+                    owner_id,
+                    upload.space,
+                    upload.parent_id.as_deref(),
+                    &blob.checksum_sha256,
+                    blob.size_bytes,
+                )
+                .await?
+            }
+            UploadConflictPolicy::KeepBoth => match existing.as_ref() {
+                Some(node)
+                    if node.kind == NodeKind::File
+                        && node_content_matches(
+                            &mut *tx,
+                            &node.id,
+                            &blob.checksum_sha256,
+                            blob.size_bytes,
+                        )
+                        .await? =>
+                {
+                    Some(node.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(reused) = reused {
+            sqlx::query(
+                "UPDATE users
+                 SET reserved_bytes = MAX(reserved_bytes - ?, 0)
+                 WHERE id = ?",
+            )
+            .bind(upload.reserved_bytes)
+            .bind(owner_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+            sqlx::query(
+                "UPDATE upload_sessions
+                 SET state = 'completed', reserved_bytes = 0, result_node_id = ?, updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(&reused.id)
+            .bind(now)
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+            tx.commit().await.map_err(database_error)?;
+            return Ok(UploadFinalizeResult {
+                renamed: reused.name != upload.name,
+                node: reused,
+                blob_reused: true,
+                overwritten: false,
+            });
+        }
         let mut final_name = upload.name.clone();
         match policy {
             UploadConflictPolicy::Strict if existing.is_some() => {
                 return Err(AppError::Conflict("同级目录已存在同名项目".to_string()));
             }
-            UploadConflictPolicy::KeepBoth if existing.is_some() => {
+            UploadConflictPolicy::KeepBoth | UploadConflictPolicy::Reuse if existing.is_some() => {
                 let names = sibling_names(
                     &mut *tx,
                     owner_id,
@@ -1497,7 +1797,17 @@ impl DriveStore for SqliteStore {
         let seq = next_seq(&mut tx, owner_id, now).await?;
         let (blob_id, blob_reused) =
             acquire_blob(&mut tx, owner_id, upload.space, blob, now).await?;
-        let previous_size = existing.as_ref().map(|node| node.size_bytes).unwrap_or(0);
+        let (file_id, _file_created) = ensure_file_for_blob(
+            &mut tx,
+            owner_id,
+            upload.space,
+            &blob_id,
+            blob.size_bytes,
+            &upload.mime_type,
+            &upload.name,
+            now,
+        )
+        .await?;
         let overwrite_current = if policy == UploadConflictPolicy::Overwrite {
             existing.clone().filter(|node| node.kind == NodeKind::File)
         } else {
@@ -1521,10 +1831,11 @@ impl DriveStore for SqliteStore {
             .map_err(database_error)?;
             sqlx::query(
                 "UPDATE nodes
-                 SET current_version_id = ?, size_bytes = ?, mime_type = ?,
+                 SET file_id = ?, current_version_id = ?, size_bytes = ?, mime_type = ?,
                      version = version + 1, change_seq = ?, updated_at = ?
                  WHERE id = ? AND owner_id = ?",
             )
+            .bind(&file_id)
             .bind(&version_id)
             .bind(blob.size_bytes)
             .bind(&upload.mime_type)
@@ -1535,17 +1846,6 @@ impl DriveStore for SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(database_error)?;
-            clear_node_derivatives(&mut tx, &current.id).await?;
-            sync_media_after_overwrite(
-                &mut tx,
-                owner_id,
-                &current.id,
-                upload.space,
-                &upload.mime_type,
-                now,
-            )
-            .await?;
-            refresh_motion_dependents(&mut tx, &current.id, now).await?;
             node_in_tx(&mut tx, owner_id, &current.id, false)
                 .await?
                 .ok_or_else(|| AppError::Internal("覆盖后的节点不可用".to_string()))?
@@ -1569,6 +1869,12 @@ impl DriveStore for SqliteStore {
                 updated_at: now,
             };
             insert_node(&mut tx, &node, &name_key(&node.name)).await?;
+            sqlx::query("UPDATE nodes SET file_id = ? WHERE id = ?")
+                .bind(&file_id)
+                .bind(&node_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(database_error)?;
             sqlx::query(
                 "INSERT INTO node_versions(id, node_id, version, blob_id, created_at)
                  VALUES (?, ?, 1, ?, ?)",
@@ -1580,47 +1886,23 @@ impl DriveStore for SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(database_error)?;
-            if upload.space == NodeSpace::Default
-                && let Some(kind) = media_kind(&upload.mime_type)
-            {
-                insert_media_asset(&mut tx, owner_id, &node_id, kind, now).await?;
-            }
             node
         };
         if upload.space == NodeSpace::Default {
             refresh_live_photo_pair_candidates(&mut tx, owner_id, &node, now).await?;
         }
-        if overwritten {
-            let delta = blob.size_bytes - previous_size;
-            let updated = sqlx::query(
-                "UPDATE users
-                 SET reserved_bytes = MAX(reserved_bytes - ?, 0), used_bytes = used_bytes + ?
-                 WHERE id = ? AND used_bytes + ? >= 0",
-            )
-            .bind(upload.reserved_bytes)
-            .bind(delta)
-            .bind(owner_id)
-            .bind(delta)
-            .execute(&mut *tx)
-            .await
-            .map_err(database_error)?
-            .rows_affected();
-            if updated == 0 {
-                return Err(AppError::QuotaExceeded("存储配额不足".to_string()));
-            }
-        } else {
-            sqlx::query(
-                "UPDATE users
-                 SET reserved_bytes = MAX(reserved_bytes - ?, 0), used_bytes = used_bytes + ?
-                 WHERE id = ?",
-            )
-            .bind(upload.reserved_bytes)
-            .bind(blob.size_bytes)
-            .bind(owner_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(database_error)?;
-        }
+        cleanup_orphan_files(&mut tx, owner_id, now).await?;
+        sqlx::query(
+            "UPDATE users
+             SET reserved_bytes = MAX(reserved_bytes - ?, 0)
+             WHERE id = ?",
+        )
+        .bind(upload.reserved_bytes)
+        .bind(owner_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        recompute_used_bytes(&mut tx, owner_id).await?;
         sqlx::query(
             "UPDATE upload_sessions
              SET state = 'completed', reserved_bytes = 0, result_node_id = ?, updated_at = ?
@@ -1648,6 +1930,223 @@ impl DriveStore for SqliteStore {
         Ok(UploadFinalizeResult {
             node,
             blob_reused,
+            overwritten,
+            renamed,
+        })
+    }
+
+    async fn finalize_reference(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        parent_id: Option<&str>,
+        name: &str,
+        size_bytes: i64,
+        checksum_sha256: &str,
+        policy: UploadConflictPolicy,
+        now: DateTime<Utc>,
+    ) -> Result<UploadFinalizeResult, AppError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(database_error)?;
+        let existing_file: Option<(String, String, i64, String)> = sqlx::query_as(
+            "SELECT f.id, f.blob_id, f.size_bytes, f.mime_type
+             FROM files f
+             JOIN blobs b ON b.id = f.blob_id
+             WHERE f.owner_id = ? AND f.space = ?
+               AND b.checksum_sha256 = ? AND b.size_bytes = ? AND b.state = 'active'
+               AND EXISTS (
+                   SELECT 1 FROM nodes fn
+                   WHERE fn.file_id = f.id AND fn.in_trash = 0 AND fn.kind = 'file'
+               )
+             ORDER BY f.created_at, f.id
+             LIMIT 1",
+        )
+        .bind(owner_id)
+        .bind(space.as_str())
+        .bind(checksum_sha256)
+        .bind(size_bytes)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        let Some((file_id, blob_id, file_size, file_mime)) = existing_file else {
+            return Err(AppError::NotFound("云端不存在相同内容的文件".to_string()));
+        };
+        validate_parent(&mut tx, owner_id, parent_id, space).await?;
+        let existing = find_active_child(&mut *tx, owner_id, space, parent_id, name).await?;
+        let reused = if policy == UploadConflictPolicy::Reuse {
+            find_active_file_child(&mut *tx, owner_id, space, parent_id, &file_id).await?
+        } else if policy == UploadConflictPolicy::KeepBoth
+            && let Some(current) = existing.as_ref().filter(|node| node.kind == NodeKind::File)
+        {
+            let current_file_id: Option<String> =
+                sqlx::query_scalar("SELECT file_id FROM nodes WHERE id = ?")
+                    .bind(&current.id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(database_error)?;
+            (current_file_id.as_deref() == Some(file_id.as_str())).then(|| current.clone())
+        } else {
+            None
+        };
+        if let Some(reused) = reused {
+            tx.rollback().await.map_err(database_error)?;
+            return Ok(UploadFinalizeResult {
+                node: reused,
+                blob_reused: true,
+                overwritten: false,
+                renamed: false,
+            });
+        }
+        let mut final_name = clean_name(name);
+        match policy {
+            UploadConflictPolicy::Strict if existing.is_some() => {
+                return Err(AppError::Conflict("同级目录已存在同名项目".to_string()));
+            }
+            UploadConflictPolicy::Reuse if existing.is_some() => {
+                let existing = existing.as_ref().expect("checked above");
+                if existing.kind == NodeKind::File {
+                    let existing_file_id: Option<String> =
+                        sqlx::query_scalar("SELECT file_id FROM nodes WHERE id = ?")
+                            .bind(&existing.id)
+                            .fetch_optional(&mut *tx)
+                            .await
+                            .map_err(database_error)?;
+                    if existing_file_id.as_deref() == Some(file_id.as_str()) {
+                        tx.rollback().await.map_err(database_error)?;
+                        return Ok(UploadFinalizeResult {
+                            node: existing.clone(),
+                            blob_reused: true,
+                            overwritten: false,
+                            renamed: false,
+                        });
+                    }
+                }
+                let names = sibling_names(&mut *tx, owner_id, space, parent_id).await?;
+                final_name = next_available_name(&names, &final_name);
+            }
+            UploadConflictPolicy::KeepBoth if existing.is_some() => {
+                let names = sibling_names(&mut *tx, owner_id, space, parent_id).await?;
+                final_name = next_available_name(&names, &final_name);
+            }
+            UploadConflictPolicy::Overwrite
+                if existing
+                    .as_ref()
+                    .is_some_and(|node| node.kind == NodeKind::Folder) =>
+            {
+                return Err(AppError::Conflict("同名文件夹不能被文件覆盖".to_string()));
+            }
+            _ => {}
+        }
+        let seq = next_seq(&mut tx, owner_id, now).await?;
+        sqlx::query("UPDATE blobs SET ref_count = ref_count + 1 WHERE id = ?")
+            .bind(&blob_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+        let overwrite_current = if policy == UploadConflictPolicy::Overwrite {
+            existing.clone().filter(|node| node.kind == NodeKind::File)
+        } else {
+            None
+        };
+        let overwritten = overwrite_current.is_some();
+        let renamed = final_name != clean_name(name);
+        let node = if let Some(current) = overwrite_current {
+            let version_id = uuid::Uuid::now_v7().to_string();
+            sqlx::query(
+                "INSERT INTO node_versions(id, node_id, version, blob_id, created_at)
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(&version_id)
+            .bind(&current.id)
+            .bind(current.version + 1)
+            .bind(&blob_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+            sqlx::query(
+                "UPDATE nodes
+                 SET file_id = ?, current_version_id = ?, size_bytes = ?, mime_type = ?,
+                     version = version + 1, change_seq = ?, updated_at = ?
+                 WHERE id = ? AND owner_id = ?",
+            )
+            .bind(&file_id)
+            .bind(&version_id)
+            .bind(file_size)
+            .bind(&file_mime)
+            .bind(seq)
+            .bind(now)
+            .bind(&current.id)
+            .bind(owner_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+            node_in_tx(&mut tx, owner_id, &current.id, false)
+                .await?
+                .ok_or_else(|| AppError::Internal("覆盖后的节点不可用".to_string()))?
+        } else {
+            let node_id = uuid::Uuid::now_v7().to_string();
+            let version_id = uuid::Uuid::now_v7().to_string();
+            let node = Node {
+                id: node_id.clone(),
+                owner_id: owner_id.to_string(),
+                parent_id: parent_id.map(ToOwned::to_owned),
+                space,
+                name: final_name,
+                kind: NodeKind::File,
+                size_bytes: file_size,
+                mime_type: file_mime,
+                current_version_id: Some(version_id.clone()),
+                version: 1,
+                change_seq: seq,
+                in_trash: false,
+                created_at: now,
+                updated_at: now,
+            };
+            insert_node(&mut tx, &node, &name_key(&node.name)).await?;
+            sqlx::query("UPDATE nodes SET file_id = ? WHERE id = ?")
+                .bind(&file_id)
+                .bind(&node_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(database_error)?;
+            sqlx::query(
+                "INSERT INTO node_versions(id, node_id, version, blob_id, created_at)
+                 VALUES (?, ?, 1, ?, ?)",
+            )
+            .bind(&version_id)
+            .bind(&node_id)
+            .bind(&blob_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+            node
+        };
+        if space == NodeSpace::Default {
+            refresh_live_photo_pair_candidates(&mut tx, owner_id, &node, now).await?;
+        }
+        cleanup_orphan_files(&mut tx, owner_id, now).await?;
+        recompute_used_bytes(&mut tx, owner_id).await?;
+        record_change(
+            &mut tx,
+            owner_id,
+            seq,
+            node_entity_type(space),
+            &node.id,
+            if overwritten { "update" } else { "create" },
+            node.version,
+            Some(&node),
+            now,
+        )
+        .await?;
+        tx.commit().await.map_err(database_error)?;
+        Ok(UploadFinalizeResult {
+            node,
+            blob_reused: true,
             overwritten,
             renamed,
         })
@@ -1783,6 +2282,17 @@ impl DriveStore for SqliteStore {
         let seq = next_seq(&mut tx, owner_id, now).await?;
         let version_id = uuid::Uuid::now_v7().to_string();
         insert_blob(&mut tx, owner_id, NodeSpace::Default, blob, now).await?;
+        let (file_id, _) = ensure_file_for_blob(
+            &mut tx,
+            owner_id,
+            NodeSpace::Default,
+            &blob.id,
+            blob.size_bytes,
+            mime_type,
+            &clean_name(name),
+            now,
+        )
+        .await?;
         let node = Node {
             id: node_id.to_string(),
             owner_id: owner_id.to_string(),
@@ -1800,6 +2310,12 @@ impl DriveStore for SqliteStore {
             updated_at: now,
         };
         insert_node(&mut tx, &node, &name_key(&node.name)).await?;
+        sqlx::query("UPDATE nodes SET file_id = ? WHERE id = ?")
+            .bind(&file_id)
+            .bind(node_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
         sqlx::query(
             "INSERT INTO node_versions(id, node_id, version, blob_id, created_at)
              VALUES (?, ?, 1, ?, ?)",
@@ -1862,6 +2378,17 @@ impl DriveStore for SqliteStore {
         let seq = next_seq(&mut tx, owner_id, now).await?;
         let version_id = uuid::Uuid::now_v7().to_string();
         insert_blob(&mut tx, owner_id, current.space, blob, now).await?;
+        let (file_id, _) = ensure_file_for_blob(
+            &mut tx,
+            owner_id,
+            current.space,
+            &blob.id,
+            blob.size_bytes,
+            mime_type,
+            &current.name,
+            now,
+        )
+        .await?;
         sqlx::query(
             "INSERT INTO node_versions(id, node_id, version, blob_id, created_at)
              VALUES (?, ?, ?, ?, ?)",
@@ -1876,10 +2403,11 @@ impl DriveStore for SqliteStore {
         .map_err(database_error)?;
         sqlx::query(
             "UPDATE nodes
-             SET current_version_id = ?, size_bytes = ?, mime_type = ?,
+             SET file_id = ?, current_version_id = ?, size_bytes = ?, mime_type = ?,
                  version = version + 1, change_seq = ?, updated_at = ?
              WHERE id = ? AND owner_id = ?",
         )
+        .bind(&file_id)
         .bind(&version_id)
         .bind(blob.size_bytes)
         .bind(mime_type)
@@ -1890,6 +2418,8 @@ impl DriveStore for SqliteStore {
         .execute(&mut *tx)
         .await
         .map_err(database_error)?;
+        cleanup_orphan_files(&mut tx, owner_id, now).await?;
+        recompute_used_bytes(&mut tx, owner_id).await?;
         let node = node_in_tx(&mut tx, owner_id, node_id, false)
             .await?
             .ok_or_else(|| AppError::NotFound("文件不存在".to_string()))?;
@@ -2105,58 +2635,103 @@ impl DriveStore for SqliteStore {
     async fn list_media(
         &self,
         owner_id: &str,
-        asset_kind: Option<&str>,
+        filter: &MediaSearchFilter,
     ) -> Result<Vec<MediaAsset>, AppError> {
+        self.query_media(owner_id, filter, 0, -1).await
+    }
+
+    async fn list_media_page(
+        &self,
+        owner_id: &str,
+        filter: &MediaSearchFilter,
+        offset: i64,
+        limit: i64,
+    ) -> Result<(Vec<MediaAsset>, bool), AppError> {
+        let mut rows = self
+            .query_media(owner_id, filter, offset.max(0), limit + 1)
+            .await?;
+        let has_more = rows.len() as i64 > limit;
+        rows.truncate(limit as usize);
+        Ok((rows, has_more))
+    }
+
+    async fn list_duplicate_media_items(
+        &self,
+        owner_id: &str,
+    ) -> Result<Vec<MediaDuplicateItem>, AppError> {
         let rows = sqlx::query(
-            "SELECT m.id, m.owner_id, m.primary_file_id, m.asset_kind, m.capture_time,
-                    m.created_at, n.name, n.size_bytes, n.mime_type,
-                    m.subtype, m.motion_node_id, m.width, m.height, m.motion_duration_ms,
-                    m.processing_status, m.processing_error,
-                    CASE
-                        WHEN m.processing_status IN ('pending', 'processing') THEN 'pending'
-                        ELSE COALESCE(md.status, CASE m.processing_status
-                            WHEN 'failed' THEN 'failed'
-                            ELSE 'unsupported'
-                        END)
-                    END AS metadata_status,
-                    md.metadata_json AS metadata_json,
-                    COALESCE((
-                        SELECT GROUP_CONCAT(d.profile)
-                        FROM media_derivatives d
-                        WHERE d.asset_id = m.id AND d.status = 'ready'
-                          AND d.node_version_id = n.current_version_id
-                          AND (
-                              d.profile NOT IN ('motion_preview', 'motion_poster')
-                              OR m.motion_node_id IS NULL
-                              OR EXISTS (
-                                  SELECT 1 FROM nodes mn
-                                  WHERE mn.id = m.motion_node_id AND mn.in_trash = 0
-                              )
-                          )
-                    ), '') AS available_profiles
-             FROM media_assets m JOIN nodes n ON n.id = m.primary_file_id
-             LEFT JOIN media_metadata md
-               ON md.asset_id = m.id AND md.node_version_id = n.current_version_id
-             WHERE m.owner_id = ? AND (m.asset_kind = ? OR ? IS NULL)
-               AND n.space = 'default' AND n.in_trash = 0
+            "SELECT f.id AS file_id, b.checksum_sha256, n.id AS node_id, n.parent_id,
+                    n.name, n.size_bytes, n.mime_type, n.created_at
+             FROM nodes n
+             JOIN files f ON f.id = n.file_id AND f.space = 'default'
+             JOIN blobs b ON b.id = f.blob_id
+             WHERE n.owner_id = ? AND n.space = 'default'
+               AND n.kind = 'file' AND n.in_trash = 0
+               AND (n.mime_type LIKE 'image/%' OR n.mime_type LIKE 'video/%')
                AND NOT EXISTS (
-                   SELECT 1 FROM media_assets live
-                   WHERE live.owner_id = m.owner_id
-                     AND live.motion_node_id = m.primary_file_id
-                     AND live.subtype IN ('live_photo', 'motion_photo')
+                   SELECT 1 FROM image_publications p WHERE p.node_id = n.id
                )
-             ORDER BY COALESCE(m.capture_time, n.created_at) DESC, m.id DESC",
+               AND n.file_id IN (
+                   SELECT n2.file_id
+                   FROM nodes n2
+                   WHERE n2.owner_id = ? AND n2.space = 'default'
+                     AND n2.kind = 'file' AND n2.in_trash = 0
+                     AND n2.file_id IS NOT NULL
+                     AND NOT EXISTS (
+                         SELECT 1 FROM image_publications p2 WHERE p2.node_id = n2.id
+                     )
+                   GROUP BY n2.file_id
+                   HAVING COUNT(*) > 1
+               )
+             ORDER BY f.id, n.created_at, n.id",
         )
         .bind(owner_id)
-        .bind(asset_kind)
-        .bind(asset_kind)
+        .bind(owner_id)
         .fetch_all(&self.pool)
         .await
         .map_err(database_error)?;
         rows.iter()
-            .map(row_to_media)
-            .collect::<Result<_, _>>()
+            .map(|row| {
+                Ok(MediaDuplicateItem {
+                    file_id: row.try_get("file_id")?,
+                    checksum_sha256: row.try_get("checksum_sha256")?,
+                    node_id: row.try_get("node_id")?,
+                    parent_id: row.try_get("parent_id")?,
+                    name: row.try_get("name")?,
+                    size_bytes: row.try_get("size_bytes")?,
+                    mime_type: row.try_get("mime_type")?,
+                    created_at: row.try_get("created_at")?,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()
             .map_err(database_error)
+    }
+
+    async fn media_node_statuses(
+        &self,
+        owner_id: &str,
+        node_ids: &[String],
+    ) -> Result<(Vec<String>, Vec<String>), AppError> {
+        let mut active = Vec::new();
+        let mut missing = Vec::new();
+        for node_id in node_ids.iter().take(500) {
+            let found: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM nodes
+                 WHERE id = ? AND owner_id = ? AND space = 'default'
+                   AND in_trash = 0 AND kind = 'file'",
+            )
+            .bind(node_id)
+            .bind(owner_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(database_error)?;
+            if found.is_some() {
+                active.push(node_id.clone());
+            } else {
+                missing.push(node_id.clone());
+            }
+        }
+        Ok((active, missing))
     }
 
     async fn get_media_metadata(
@@ -2176,10 +2751,10 @@ impl DriveStore for SqliteStore {
                     md.error AS metadata_error,
                     md.metadata_json,
                     md.extracted_at
-             FROM media_assets m
-             JOIN nodes n ON n.id = m.primary_file_id
-             LEFT JOIN media_metadata md
-               ON md.asset_id = m.id AND md.node_version_id = n.current_version_id
+             FROM nodes n
+             JOIN files f ON f.id = n.file_id AND f.space = 'default'
+             JOIN media_assets m ON m.file_id = f.id AND m.owner_id = n.owner_id
+             LEFT JOIN media_metadata md ON md.asset_id = m.id
              WHERE m.owner_id = ? AND n.id = ? AND n.space = 'default'
                AND n.in_trash = 0 AND n.current_version_id IS NOT NULL",
         )
@@ -2210,6 +2785,88 @@ impl DriveStore for SqliteStore {
         }))
     }
 
+    async fn finalize_live_photo_group(
+        &self,
+        owner_id: &str,
+        image_node_id: &str,
+        motion_node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let image = sqlx::query(
+            "SELECT file_id, mime_type FROM nodes
+             WHERE id = ? AND owner_id = ? AND space = 'default'
+               AND in_trash = 0 AND kind = 'file'",
+        )
+        .bind(image_node_id)
+        .bind(owner_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(database_error)?;
+        let motion = sqlx::query(
+            "SELECT file_id, mime_type FROM nodes
+             WHERE id = ? AND owner_id = ? AND space = 'default'
+               AND in_trash = 0 AND kind = 'file'",
+        )
+        .bind(motion_node_id)
+        .bind(owner_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(database_error)?;
+        let (Some(image), Some(motion)) = (image, motion) else {
+            return Err(AppError::NotFound(
+                "实况照片的图片或动态文件不存在".to_string(),
+            ));
+        };
+        let image_mime: String = image.try_get("mime_type").map_err(database_error)?;
+        let motion_mime: String = motion.try_get("mime_type").map_err(database_error)?;
+        if !image_mime.to_lowercase().starts_with("image/")
+            || !motion_mime.to_lowercase().starts_with("video/")
+        {
+            return Err(AppError::BadRequest(
+                "实况照片组必须由图片和视频组成".to_string(),
+            ));
+        }
+        let image_file_id: String = image.try_get("file_id").map_err(database_error)?;
+        let motion_file_id: String = motion.try_get("file_id").map_err(database_error)?;
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        sqlx::query(
+            "INSERT INTO live_photo_groups(
+                owner_id, image_node_id, motion_node_id, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(owner_id, image_node_id, motion_node_id) DO UPDATE SET
+                updated_at = excluded.updated_at",
+        )
+        .bind(owner_id)
+        .bind(image_node_id)
+        .bind(motion_node_id)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        sqlx::query(
+            "UPDATE media_assets
+             SET motion_file_id = ?,
+                 subtype = 'live_photo',
+                 processing_status = 'pending',
+                 processing_error = NULL,
+                 processing_attempts = 0,
+                 updated_at = ?
+             WHERE owner_id = ? AND file_id = ?
+               AND (motion_file_id IS NULL OR motion_file_id <> ? OR subtype IS NULL)",
+        )
+        .bind(&motion_file_id)
+        .bind(now)
+        .bind(owner_id)
+        .bind(&image_file_id)
+        .bind(&motion_file_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        tx.commit().await.map_err(database_error)?;
+        Ok(())
+    }
+
     async fn claim_media_jobs(
         &self,
         limit: i64,
@@ -2229,13 +2886,39 @@ impl DriveStore for SqliteStore {
         .await
         .map_err(database_error)?;
         let rows = sqlx::query(
-            "SELECT m.id AS asset_id, m.owner_id, m.primary_file_id,
+            "SELECT m.id AS asset_id, m.owner_id, n.id AS primary_file_id,
                     n.current_version_id AS node_version_id, m.asset_kind, n.name,
-                    n.mime_type, m.motion_node_id, m.processing_attempts
+                    n.mime_type,
+                    COALESCE(
+                        (
+                            SELECT g.motion_node_id FROM live_photo_groups g
+                            JOIN nodes mn ON mn.id = g.motion_node_id
+                            WHERE g.owner_id = m.owner_id
+                              AND g.image_node_id = n.id
+                              AND mn.in_trash = 0
+                            ORDER BY g.updated_at DESC
+                            LIMIT 1
+                        ),
+                        (
+                            SELECT mn.id FROM nodes mn
+                            WHERE mn.file_id = m.motion_file_id AND mn.owner_id = m.owner_id
+                              AND mn.in_trash = 0
+                            ORDER BY mn.created_at, mn.id
+                            LIMIT 1
+                        )
+                    ) AS motion_node_id,
+                    m.processing_attempts
              FROM media_assets m
-             JOIN nodes n ON n.id = m.primary_file_id
+             JOIN files f ON f.id = m.file_id
+             JOIN nodes n ON n.id = (
+                 SELECT n2.id FROM nodes n2
+                 WHERE n2.file_id = m.file_id AND n2.owner_id = m.owner_id
+                   AND n2.space = 'default' AND n2.in_trash = 0 AND n2.kind = 'file'
+                 ORDER BY n2.created_at, n2.id
+                 LIMIT 1
+             )
              WHERE m.processing_status = 'pending'
-               AND n.space = 'default' AND n.in_trash = 0
+               AND f.space = 'default'
                AND n.current_version_id IS NOT NULL
              ORDER BY m.created_at, m.id
              LIMIT ?",
@@ -2343,19 +3026,6 @@ impl DriveStore for SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<bool, AppError> {
         let mut tx = self.pool.begin().await.map_err(database_error)?;
-        let current_version: Option<String> = sqlx::query_scalar(
-            "SELECT n.current_version_id FROM nodes n
-             WHERE n.id = ? AND n.owner_id = ? AND n.space = 'default' AND n.in_trash = 0",
-        )
-        .bind(&completed.node_id)
-        .bind(&completed.owner_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(database_error)?;
-        if current_version.as_deref() != Some(completed.node_version_id.as_str()) {
-            tx.rollback().await.map_err(database_error)?;
-            return Ok(false);
-        }
         let processing_state: Option<(String, i64)> = sqlx::query_as(
             "SELECT processing_status, processing_attempts FROM media_assets WHERE id = ?",
         )
@@ -2393,16 +3063,14 @@ impl DriveStore for SqliteStore {
         for derivative in &completed.derivatives {
             sqlx::query(
                 "INSERT INTO media_derivatives(
-                    id, owner_id, asset_id, node_id, node_version_id, profile, storage_id,
+                    id, owner_id, asset_id, profile, storage_id,
                     storage_key, mime_type, width, height, duration_ms, size_bytes, status,
                     created_at, updated_at
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?)",
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?)",
             )
             .bind(uuid::Uuid::now_v7().to_string())
             .bind(&completed.owner_id)
             .bind(&completed.asset_id)
-            .bind(&completed.node_id)
-            .bind(&completed.node_version_id)
             .bind(&derivative.profile)
             .bind(&derivative.storage_id)
             .bind(&derivative.storage_key)
@@ -2435,7 +3103,12 @@ impl DriveStore for SqliteStore {
         }
         sqlx::query(
             "UPDATE media_assets
-             SET subtype = ?, motion_node_id = ?, motion_source = ?,
+             SET subtype = ?,
+                 motion_file_id = (
+                     SELECT file_id FROM nodes
+                     WHERE id = ? AND owner_id = ?
+                 ),
+                 motion_source = ?,
                  width = ?, height = ?, motion_duration_ms = ?,
                  processing_status = ?, processing_error = ?, capture_time = ?,
                  updated_at = ?
@@ -2443,6 +3116,7 @@ impl DriveStore for SqliteStore {
         )
         .bind(&completed.subtype)
         .bind(&completed.motion_node_id)
+        .bind(&completed.owner_id)
         .bind(&completed.motion_source)
         .bind(completed.width)
         .bind(completed.height)
@@ -2455,9 +3129,8 @@ impl DriveStore for SqliteStore {
         .execute(&mut *tx)
         .await
         .map_err(database_error)?;
-        sqlx::query("DELETE FROM media_metadata WHERE asset_id = ? OR node_version_id = ?")
+        sqlx::query("DELETE FROM media_metadata WHERE asset_id = ?")
             .bind(&completed.asset_id)
-            .bind(&completed.node_version_id)
             .execute(&mut *tx)
             .await
             .map_err(database_error)?;
@@ -2469,15 +3142,13 @@ impl DriveStore for SqliteStore {
             .map(|message| message.chars().take(1000).collect::<String>());
         sqlx::query(
             "INSERT INTO media_metadata(
-                id, owner_id, asset_id, node_id, node_version_id, status, error,
+                id, owner_id, asset_id, status, error,
                 metadata_json, extracted_at, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(uuid::Uuid::now_v7().to_string())
         .bind(&completed.owner_id)
         .bind(&completed.asset_id)
-        .bind(&completed.node_id)
-        .bind(&completed.node_version_id)
         .bind(&completed.metadata_status)
         .bind(metadata_error)
         .bind(metadata_json)
@@ -2487,24 +3158,6 @@ impl DriveStore for SqliteStore {
         .execute(&mut *tx)
         .await
         .map_err(database_error)?;
-        sqlx::query("DELETE FROM media_asset_files WHERE asset_id = ? AND role = 'motion'")
-            .bind(&completed.asset_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(database_error)?;
-        if completed.subtype.as_deref() == Some("live_photo")
-            && let Some(motion_node_id) = &completed.motion_node_id
-        {
-            sqlx::query(
-                "INSERT OR IGNORE INTO media_asset_files(asset_id, node_id, role)
-                 VALUES (?, ?, 'motion')",
-            )
-            .bind(&completed.asset_id)
-            .bind(motion_node_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(database_error)?;
-        }
         tx.commit().await.map_err(database_error)?;
         Ok(true)
     }
@@ -2512,7 +3165,7 @@ impl DriveStore for SqliteStore {
     async fn fail_media_processing(
         &self,
         asset_id: &str,
-        node_version_id: &str,
+        _node_version_id: &str,
         attempt: i64,
         status: &str,
         error: &str,
@@ -2524,18 +3177,13 @@ impl DriveStore for SqliteStore {
              SET processing_status = ?, processing_error = ?, updated_at = ?
              WHERE id = ?
                AND processing_status = 'processing' AND processing_attempts = ?
-               AND EXISTS (
-                   SELECT 1 FROM nodes n
-                   WHERE n.id = media_assets.primary_file_id
-                     AND n.current_version_id = ?
-               )",
+            ",
         )
         .bind(status)
         .bind(message)
         .bind(now)
         .bind(asset_id)
         .bind(attempt)
-        .bind(node_version_id)
         .execute(&self.pool)
         .await
         .map_err(database_error)?;
@@ -2551,18 +3199,18 @@ impl DriveStore for SqliteStore {
     ) -> Result<Option<StoredDerivative>, AppError> {
         let row = sqlx::query(
             "SELECT d.storage_id, d.storage_key, d.mime_type, d.size_bytes
-             FROM media_derivatives d
-             JOIN media_assets m ON m.id = d.asset_id
-             JOIN nodes n ON n.id = m.primary_file_id
-             JOIN node_versions v ON v.id = n.current_version_id
+             FROM nodes n
+             JOIN files f ON f.id = n.file_id
+             JOIN media_assets m ON m.file_id = f.id
+             JOIN media_derivatives d ON d.asset_id = m.id
              WHERE n.id = ? AND n.owner_id = ? AND n.space = ? AND n.in_trash = 0
-               AND d.node_version_id = v.id AND d.profile = ? AND d.status = 'ready'
+               AND d.profile = ? AND d.status = 'ready'
                AND (
                    d.profile NOT IN ('motion_preview', 'motion_poster')
                    OR m.motion_source = 'embedded'
                    OR EXISTS (
                        SELECT 1 FROM nodes mn
-                       WHERE mn.id = m.motion_node_id AND mn.in_trash = 0
+                       WHERE mn.file_id = m.motion_file_id AND mn.in_trash = 0
                    )
                )",
         )
@@ -2659,8 +3307,9 @@ impl DriveStore for SqliteStore {
         let mut tx = self.pool.begin().await.map_err(database_error)?;
         ensure_collection(&mut tx, owner_id, collection_id).await?;
         let is_media: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM media_assets m JOIN nodes n ON n.id = m.primary_file_id
-             WHERE m.owner_id = ? AND m.primary_file_id = ?
+            "SELECT 1 FROM nodes n
+             JOIN media_assets m ON m.file_id = n.file_id AND m.owner_id = n.owner_id
+             WHERE n.owner_id = ? AND n.id = ?
                AND n.space = 'default' AND n.in_trash = 0",
         )
         .bind(owner_id)
@@ -2767,9 +3416,17 @@ impl DriveStore for SqliteStore {
             return Err(AppError::NotFound("集合不存在".to_string()));
         }
         let rows = sqlx::query(
-            "SELECT m.id, m.owner_id, m.primary_file_id, m.asset_kind, m.capture_time,
+            "SELECT m.id, m.owner_id, n.id AS primary_file_id, m.asset_kind, m.capture_time,
                     m.created_at, n.name, n.size_bytes, n.mime_type,
-                    m.subtype, m.motion_node_id, m.width, m.height, m.motion_duration_ms,
+                    m.subtype,
+                    (
+                        SELECT mn.id FROM nodes mn
+                        WHERE mn.file_id = m.motion_file_id AND mn.owner_id = m.owner_id
+                          AND mn.in_trash = 0
+                        ORDER BY mn.created_at, mn.id
+                        LIMIT 1
+                    ) AS motion_node_id,
+                    m.width, m.height, m.motion_duration_ms,
                     m.processing_status, m.processing_error,
                     CASE
                         WHEN m.processing_status IN ('pending', 'processing') THEN 'pending'
@@ -2783,24 +3440,37 @@ impl DriveStore for SqliteStore {
                         SELECT GROUP_CONCAT(d.profile)
                         FROM media_derivatives d
                         WHERE d.asset_id = m.id AND d.status = 'ready'
-                          AND d.node_version_id = n.current_version_id
                           AND (
                               d.profile NOT IN ('motion_preview', 'motion_poster')
-                              OR m.motion_node_id IS NULL
+                              OR m.motion_source = 'embedded'
                               OR EXISTS (
                                   SELECT 1 FROM nodes mn
-                                  WHERE mn.id = m.motion_node_id AND mn.in_trash = 0
+                                  WHERE mn.file_id = m.motion_file_id AND mn.in_trash = 0
                               )
                           )
                     ), '') AS available_profiles
-             FROM collection_items ci
-             JOIN media_assets m ON m.primary_file_id = ci.node_id
-             JOIN nodes n ON n.id = m.primary_file_id
-             LEFT JOIN media_metadata md
-               ON md.asset_id = m.id AND md.node_version_id = n.current_version_id
-             WHERE ci.collection_id = ? AND n.space = 'default' AND n.in_trash = 0
-             ORDER BY ci.added_at DESC, ci.node_id",
+             FROM media_assets m
+             JOIN files f ON f.id = m.file_id AND f.space = 'default'
+             JOIN nodes n ON n.id = (
+                 SELECT n2.id FROM nodes n2
+                 WHERE n2.file_id = m.file_id AND n2.owner_id = m.owner_id
+                   AND n2.space = 'default' AND n2.in_trash = 0 AND n2.kind = 'file'
+                 ORDER BY n2.created_at, n2.id
+                 LIMIT 1
+             )
+             LEFT JOIN media_metadata md ON md.asset_id = m.id
+             WHERE EXISTS (
+                 SELECT 1 FROM collection_items ci
+                 JOIN nodes cn ON cn.id = ci.node_id
+                 WHERE ci.collection_id = ? AND cn.file_id = m.file_id AND cn.in_trash = 0
+             )
+             ORDER BY (
+                 SELECT MAX(ci.added_at) FROM collection_items ci
+                 JOIN nodes cn ON cn.id = ci.node_id
+                 WHERE ci.collection_id = ? AND cn.file_id = m.file_id
+             ) DESC, m.id",
         )
+        .bind(collection_id)
         .bind(collection_id)
         .fetch_all(&self.pool)
         .await
@@ -3787,6 +4457,102 @@ where
         .map_err(database_error)
 }
 
+async fn find_active_content_child<'e, E>(
+    executor: E,
+    owner_id: &str,
+    space: NodeSpace,
+    parent_id: Option<&str>,
+    checksum_sha256: &str,
+    size_bytes: i64,
+) -> Result<Option<Node>, AppError>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
+    let row = sqlx::query(
+        "SELECT n.* FROM nodes n
+         JOIN files f ON f.id = n.file_id
+         JOIN blobs b ON b.id = f.blob_id
+         WHERE n.owner_id = ? AND n.space = ?
+           AND COALESCE(n.parent_id, '') = COALESCE(?, '')
+           AND n.in_trash = 0 AND n.kind = 'file'
+           AND f.owner_id = ? AND f.space = ?
+           AND b.checksum_sha256 = ? AND b.size_bytes = ? AND b.state = 'active'
+         ORDER BY n.created_at, n.id
+         LIMIT 1",
+    )
+    .bind(owner_id)
+    .bind(space.as_str())
+    .bind(parent_id)
+    .bind(owner_id)
+    .bind(space.as_str())
+    .bind(checksum_sha256)
+    .bind(size_bytes)
+    .fetch_optional(executor)
+    .await
+    .map_err(database_error)?;
+    row.as_ref()
+        .map(row_to_node)
+        .transpose()
+        .map_err(database_error)
+}
+
+async fn node_content_matches<'e, E>(
+    executor: E,
+    node_id: &str,
+    checksum_sha256: &str,
+    size_bytes: i64,
+) -> Result<bool, AppError>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
+    let matched: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM nodes n
+         JOIN files f ON f.id = n.file_id
+         JOIN blobs b ON b.id = f.blob_id
+         WHERE n.id = ? AND b.checksum_sha256 = ? AND b.size_bytes = ?
+           AND b.state = 'active'
+         LIMIT 1",
+    )
+    .bind(node_id)
+    .bind(checksum_sha256)
+    .bind(size_bytes)
+    .fetch_optional(executor)
+    .await
+    .map_err(database_error)?;
+    Ok(matched.is_some())
+}
+
+async fn find_active_file_child<'e, E>(
+    executor: E,
+    owner_id: &str,
+    space: NodeSpace,
+    parent_id: Option<&str>,
+    file_id: &str,
+) -> Result<Option<Node>, AppError>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
+    let row = sqlx::query(
+        "SELECT * FROM nodes
+         WHERE owner_id = ? AND space = ?
+           AND COALESCE(parent_id, '') = COALESCE(?, '')
+           AND in_trash = 0 AND kind = 'file' AND file_id = ?
+         ORDER BY created_at, id
+         LIMIT 1",
+    )
+    .bind(owner_id)
+    .bind(space.as_str())
+    .bind(parent_id)
+    .bind(file_id)
+    .fetch_optional(executor)
+    .await
+    .map_err(database_error)?;
+    row.as_ref()
+        .map(row_to_node)
+        .transpose()
+        .map_err(database_error)
+}
+
 async fn sibling_names<'e, E>(
     executor: E,
     owner_id: &str,
@@ -3852,32 +4618,122 @@ fn file_stem_key(name: &str) -> String {
 async fn insert_media_asset(
     tx: &mut Transaction<'_, Sqlite>,
     owner_id: &str,
-    node_id: &str,
+    file_id: &str,
     kind: &str,
     now: DateTime<Utc>,
 ) -> Result<(), AppError> {
     let asset_id = uuid::Uuid::now_v7().to_string();
     sqlx::query(
-        "INSERT INTO media_assets(
-            id, owner_id, primary_file_id, asset_kind, created_at,
+        "INSERT OR IGNORE INTO media_assets(
+            id, owner_id, file_id, asset_kind, created_at,
             processing_status, updated_at
          ) VALUES (?, ?, ?, ?, ?, 'pending', ?)",
     )
     .bind(&asset_id)
     .bind(owner_id)
-    .bind(node_id)
+    .bind(file_id)
     .bind(kind)
     .bind(now)
     .bind(now)
     .execute(&mut **tx)
     .await
     .map_err(database_error)?;
-    sqlx::query("INSERT INTO media_asset_files(asset_id, node_id, role) VALUES (?, ?, 'primary')")
-        .bind(asset_id)
-        .bind(node_id)
-        .execute(&mut **tx)
-        .await
-        .map_err(database_error)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_file_for_blob(
+    tx: &mut Transaction<'_, Sqlite>,
+    owner_id: &str,
+    space: NodeSpace,
+    blob_id: &str,
+    size_bytes: i64,
+    mime_type: &str,
+    name: &str,
+    now: DateTime<Utc>,
+) -> Result<(String, bool), AppError> {
+    if let Some(existing) = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM files WHERE owner_id = ? AND space = ? AND blob_id = ?",
+    )
+    .bind(owner_id)
+    .bind(space.as_str())
+    .bind(blob_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(database_error)?
+    {
+        return Ok((existing, false));
+    }
+    let file_id = uuid::Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO files(
+            id, owner_id, space, blob_id, size_bytes, mime_type, name, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&file_id)
+    .bind(owner_id)
+    .bind(space.as_str())
+    .bind(blob_id)
+    .bind(size_bytes)
+    .bind(mime_type)
+    .bind(name)
+    .bind(now)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(database_error)?;
+    if space == NodeSpace::Default
+        && let Some(kind) = media_kind(mime_type)
+    {
+        insert_media_asset(tx, owner_id, &file_id, kind, now).await?;
+    }
+    Ok((file_id, true))
+}
+
+async fn recompute_used_bytes(
+    tx: &mut Transaction<'_, Sqlite>,
+    owner_id: &str,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "UPDATE users
+         SET used_bytes = COALESCE(
+             (SELECT SUM(size_bytes) FROM files WHERE owner_id = ?), 0
+         )
+         WHERE id = ?",
+    )
+    .bind(owner_id)
+    .bind(owner_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(database_error)?;
+    Ok(())
+}
+
+async fn cleanup_orphan_files(
+    tx: &mut Transaction<'_, Sqlite>,
+    owner_id: &str,
+    now: DateTime<Utc>,
+) -> Result<(), AppError> {
+    let orphan_files: Vec<String> = sqlx::query_scalar(
+        "SELECT f.id FROM files f
+         WHERE f.owner_id = ?
+           AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.file_id = f.id)",
+    )
+    .bind(owner_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(database_error)?;
+    for file_id in &orphan_files {
+        detach_motion_for_file(tx, file_id, now).await?;
+    }
+    for file_id in orphan_files {
+        sqlx::query("DELETE FROM files WHERE id = ? AND owner_id = ?")
+            .bind(&file_id)
+            .bind(owner_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(database_error)?;
+    }
     Ok(())
 }
 
@@ -3937,8 +4793,11 @@ async fn refresh_live_photo_pair_candidates(
         sqlx::query(
             "UPDATE media_assets
              SET processing_status = 'pending', processing_error = NULL, updated_at = ?
-             WHERE primary_file_id = ?
-               AND (motion_node_id IS NULL OR motion_node_id <> ?)",
+             WHERE file_id = (SELECT file_id FROM nodes WHERE id = ?)
+               AND (
+                   motion_file_id IS NULL
+                   OR motion_file_id <> (SELECT file_id FROM nodes WHERE id = ?)
+               )",
         )
         .bind(now)
         .bind(photo_id)
@@ -3947,98 +4806,6 @@ async fn refresh_live_photo_pair_candidates(
         .await
         .map_err(database_error)?;
     }
-    Ok(())
-}
-
-async fn sync_media_after_overwrite(
-    tx: &mut Transaction<'_, Sqlite>,
-    owner_id: &str,
-    node_id: &str,
-    space: NodeSpace,
-    mime_type: &str,
-    now: DateTime<Utc>,
-) -> Result<(), AppError> {
-    let old_kind: Option<String> =
-        sqlx::query_scalar("SELECT asset_kind FROM media_assets WHERE primary_file_id = ?")
-            .bind(node_id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(database_error)?;
-    let new_kind = if space == NodeSpace::Default {
-        media_kind(mime_type)
-    } else {
-        None
-    };
-    match (old_kind, new_kind) {
-        (Some(_), Some(kind)) => {
-            sqlx::query(
-                "UPDATE media_assets
-                 SET asset_kind = ?, subtype = NULL, motion_node_id = NULL,
-                     motion_source = NULL, width = NULL, height = NULL,
-                     motion_duration_ms = NULL, capture_time = NULL,
-                     processing_status = 'pending',
-                     processing_error = NULL, updated_at = ?
-                 WHERE primary_file_id = ?",
-            )
-            .bind(kind)
-            .bind(now)
-            .bind(node_id)
-            .execute(&mut **tx)
-            .await
-            .map_err(database_error)?;
-        }
-        (Some(_), None) => {
-            clear_node_derivatives(tx, node_id).await?;
-            sqlx::query("DELETE FROM media_assets WHERE primary_file_id = ?")
-                .bind(node_id)
-                .execute(&mut **tx)
-                .await
-                .map_err(database_error)?;
-            sqlx::query("DELETE FROM media_asset_files WHERE node_id = ?")
-                .bind(node_id)
-                .execute(&mut **tx)
-                .await
-                .map_err(database_error)?;
-            sqlx::query("DELETE FROM collection_items WHERE node_id = ?")
-                .bind(node_id)
-                .execute(&mut **tx)
-                .await
-                .map_err(database_error)?;
-        }
-        (None, Some(kind)) => {
-            insert_media_asset(tx, owner_id, node_id, kind, now).await?;
-        }
-        (None, None) => {}
-    }
-    Ok(())
-}
-
-async fn clear_node_derivatives(
-    tx: &mut Transaction<'_, Sqlite>,
-    node_id: &str,
-) -> Result<(), AppError> {
-    let objects: Vec<(String, String)> =
-        sqlx::query_as("SELECT storage_id, storage_key FROM media_derivatives WHERE node_id = ?")
-            .bind(node_id)
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(database_error)?;
-    for (storage_id, key) in objects {
-        sqlx::query(
-            "UPDATE blobs SET ref_count = 0, state = 'deleting'
-             WHERE storage_id = ? AND storage_key = ? AND state = 'derivative'",
-        )
-        .bind(storage_id)
-        .bind(key)
-        .execute(&mut **tx)
-        .await
-        .map_err(database_error)?;
-    }
-    sqlx::query("DELETE FROM media_derivatives WHERE node_id = ?")
-        .bind(node_id)
-        .execute(&mut **tx)
-        .await
-        .map_err(database_error)?;
     Ok(())
 }
 
@@ -4076,14 +4843,14 @@ async fn clear_motion_derivatives(
     Ok(())
 }
 
-async fn refresh_motion_dependents(
+async fn detach_motion_for_file(
     tx: &mut Transaction<'_, Sqlite>,
-    motion_node_id: &str,
+    motion_file_id: &str,
     now: DateTime<Utc>,
 ) -> Result<(), AppError> {
     let assets: Vec<String> =
-        sqlx::query_scalar("SELECT id FROM media_assets WHERE motion_node_id = ?")
-            .bind(motion_node_id)
+        sqlx::query_scalar("SELECT id FROM media_assets WHERE motion_file_id = ?")
+            .bind(motion_file_id)
             .fetch_all(&mut **tx)
             .await
             .map_err(database_error)?;
@@ -4091,34 +4858,7 @@ async fn refresh_motion_dependents(
         clear_motion_derivatives(tx, &asset_id).await?;
         sqlx::query(
             "UPDATE media_assets
-             SET processing_status = 'pending', processing_error = NULL, updated_at = ?
-             WHERE id = ?",
-        )
-        .bind(now)
-        .bind(&asset_id)
-        .execute(&mut **tx)
-        .await
-        .map_err(database_error)?;
-    }
-    Ok(())
-}
-
-async fn detach_motion_dependents(
-    tx: &mut Transaction<'_, Sqlite>,
-    motion_node_id: &str,
-    now: DateTime<Utc>,
-) -> Result<(), AppError> {
-    let assets: Vec<String> =
-        sqlx::query_scalar("SELECT id FROM media_assets WHERE motion_node_id = ?")
-            .bind(motion_node_id)
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(database_error)?;
-    for asset_id in assets {
-        clear_motion_derivatives(tx, &asset_id).await?;
-        sqlx::query(
-            "UPDATE media_assets
-             SET subtype = NULL, motion_node_id = NULL, motion_source = NULL,
+             SET subtype = NULL, motion_file_id = NULL, motion_source = NULL,
                  motion_duration_ms = NULL, processing_status = 'pending',
                  processing_error = NULL, updated_at = ?
              WHERE id = ?",
@@ -4560,7 +5300,7 @@ mod tests {
                 .fetch_one(store.pool())
                 .await
                 .unwrap();
-        assert_eq!(version, "8");
+        assert_eq!(version, "12");
         let storage_id: String =
             sqlx::query_scalar("SELECT storage_id FROM blobs WHERE id = 'legacy-blob'")
                 .fetch_one(store.pool())

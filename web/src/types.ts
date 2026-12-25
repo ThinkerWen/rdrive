@@ -37,7 +37,7 @@ export interface UploadSession {
   expires_at: string
 }
 
-export type UploadConflictPolicy = 'strict' | 'keep_both' | 'overwrite' | 'skip'
+export type UploadConflictPolicy = 'strict' | 'keep_both' | 'overwrite' | 'reuse' | 'skip'
 
 export interface UploadCheck {
   name_conflict: Node | null

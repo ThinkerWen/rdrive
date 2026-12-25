@@ -15,16 +15,17 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use rdrive_application::{
     AccessLinkView, ChunkStream, CollectionInput, CreateLink, DeviceSession, DocumentInput,
     DriveService, InitializeOwner, LoginRequest, NewUpload, PairDeviceInput, StorageSettingsUpdate,
     StorageSettingsView, SyncMutation, SyncProfileInput, UploadCheck, UploadFinalizeResult,
+    UploadLookupInput,
 };
 use rdrive_domain::{
-    AppError, Collection, Device, Document, MediaAsset, MediaMetadataView, Node, NodeKind,
-    NodeSpace, UploadConflictPolicy,
+    AppError, Collection, Device, Document, MediaAsset, MediaMetadataView, MediaSearchFilter, Node,
+    NodeKind, NodeSpace, UploadConflictPolicy,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -96,6 +97,9 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         .route("/trash/restore", post(restore_trash))
         .route("/trash/purge", post(purge_trash))
         .route("/uploads", post(initialize_upload))
+        .route("/uploads/preflight", post(preflight_upload))
+        .route("/uploads/plan", post(upload_plan))
+        .route("/uploads/instant", post(instant_upload))
         .route("/uploads/{id}", get(get_upload).delete(cancel_upload))
         .route("/uploads/{id}/parts/{part_no}", put(upload_part))
         .route("/uploads/{id}/check", post(check_upload))
@@ -104,6 +108,12 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         .route("/shares/{id}", delete(revoke_link))
         .route("/shares/{id}/password", put(update_link_password))
         .route("/media", get(list_media))
+        .route("/media/map", get(media_map))
+        .route("/media/stacks", get(media_stacks))
+        .route("/media/duplicates", get(media_duplicates))
+        .route("/media/memories", get(media_memories))
+        .route("/media/reconcile", post(reconcile_media))
+        .route("/media/live-photo/finalize", post(finalize_live_photo))
         .route(
             "/collections",
             get(list_collections).post(create_collection),
@@ -121,6 +131,7 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         .route("/devices", get(list_devices))
         .route("/devices/pairing-codes", post(create_pairing_code))
         .route("/devices/pair", post(pair_device))
+        .route("/devices/register", post(register_device))
         .route("/devices/{id}", delete(revoke_device))
         .route("/devices/sync/bootstrap", get(sync_bootstrap))
         .route("/devices/sync/delta", get(sync_delta))
@@ -148,6 +159,8 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         .route("/vault/trash/restore", post(vault_restore_trash))
         .route("/vault/trash/purge", post(vault_purge_trash))
         .route("/vault/uploads", post(vault_initialize_upload))
+        .route("/vault/uploads/preflight", post(vault_preflight_upload))
+        .route("/vault/uploads/instant", post(vault_instant_upload))
         .route(
             "/vault/uploads/{id}",
             get(vault_get_upload).delete(vault_cancel_upload),
@@ -279,18 +292,22 @@ type ApiResult<T> = Result<T, ApiError>;
 struct HealthView {
     status: &'static str,
     version: &'static str,
+    instance_id: String,
 }
 
-async fn health() -> Json<HealthView> {
-    Json(HealthView {
+async fn health(State(state): State<HttpState>) -> ApiResult<Json<HealthView>> {
+    Ok(Json(HealthView {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
-    })
+        instance_id: state.service.instance_id().await?,
+    }))
 }
 
-async fn capabilities(State(state): State<HttpState>) -> Json<Value> {
+async fn capabilities(State(state): State<HttpState>) -> ApiResult<Json<Value>> {
     let config = state.service.config();
-    Json(json!({
+    Ok(Json(json!({
+        "instance_id": state.service.instance_id().await?,
+        "sync_protocol_version": 1,
         "api_version": "v1",
         "server_version": env!("CARGO_PKG_VERSION"),
         "features": {
@@ -305,6 +322,17 @@ async fn capabilities(State(state): State<HttpState>) -> Json<Value> {
             "gallery": ["collections", "media", "photo", "video", "music"],
             "documents": ["text", "etag"],
             "sync": ["device_pairing", "bootstrap", "delta", "offline_mutations"],
+            "media": [
+                "pagination",
+                "remote_reconcile",
+                "upload_plan",
+                "live_photo_grouping",
+                "timeline_search",
+                "map_clusters",
+                "stacks",
+                "duplicate_groups",
+                "memories"
+            ],
             "workspace": ["files", "gallery", "videos", "music", "snippets"],
             "vault": ["independent_password", "session_grants", "isolated_space"],
             "imagebed": [
@@ -323,7 +351,7 @@ async fn capabilities(State(state): State<HttpState>) -> Json<Value> {
             "default_quota_bytes": config.default_quota_bytes,
             "max_document_bytes": config.max_document_bytes
         }
-    }))
+    })))
 }
 
 async fn initialize(
@@ -677,6 +705,106 @@ async fn check_upload(
     ))
 }
 
+async fn preflight_upload(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<UploadLookupInput>,
+) -> ApiResult<Json<UploadCheck>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    Ok(Json(
+        state
+            .service
+            .preflight_upload(&owner_id, NodeSpace::Default, input)
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct UploadPlanInput {
+    parent_id: Option<String>,
+    name: String,
+    size_bytes: i64,
+    mime_type: Option<String>,
+    checksum_sha256: String,
+    chunk_size: Option<i64>,
+}
+
+async fn upload_plan(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<UploadPlanInput>,
+) -> ApiResult<Json<Value>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let mime_type = input
+        .mime_type
+        .clone()
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let check = state
+        .service
+        .preflight_upload(
+            &owner_id,
+            NodeSpace::Default,
+            UploadLookupInput {
+                parent_id: input.parent_id.clone(),
+                name: input.name.clone(),
+                size_bytes: input.size_bytes,
+                mime_type: Some(mime_type.clone()),
+                checksum_sha256: input.checksum_sha256,
+            },
+        )
+        .await?;
+    if check.content_duplicate.is_some() {
+        return Ok(Json(json!({
+            "mode": "reuse",
+            "check": check
+        })));
+    }
+    let session = state
+        .service
+        .initialize_upload(
+            &owner_id,
+            NodeSpace::Default,
+            NewUpload {
+                parent_id: input.parent_id,
+                name: input.name,
+                size_bytes: input.size_bytes,
+                mime_type,
+                chunk_size: input.chunk_size,
+            },
+        )
+        .await?;
+    Ok(Json(json!({
+        "mode": "upload",
+        "check": check,
+        "upload_session": session
+    })))
+}
+
+async fn instant_upload(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(query): Query<CompleteUploadQuery>,
+    Json(input): Json<UploadLookupInput>,
+) -> ApiResult<Json<UploadFinalizeResult>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let result = state
+        .service
+        .instant_upload(
+            &owner_id,
+            NodeSpace::Default,
+            input,
+            query.policy.unwrap_or_default(),
+        )
+        .await?;
+    let service = Arc::clone(&state.service);
+    tokio::spawn(async move {
+        if let Err(error) = service.process_pending_media(8).await {
+            tracing::warn!(%error, "触发媒体预处理失败");
+        }
+    });
+    Ok(Json(result))
+}
+
 async fn complete_upload(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -871,18 +999,181 @@ async fn list_media(
     State(state): State<HttpState>,
     headers: HeaderMap,
     Query(query): Query<MediaQuery>,
-) -> ApiResult<Json<Items<MediaAsset>>> {
+) -> ApiResult<Json<Value>> {
     let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
-    let items = state
-        .service
-        .list_media(&owner_id, query.kind.as_deref())
-        .await?;
-    Ok(Json(Items { items }))
+    let has_filter = query
+        .q
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+        || query.from.is_some()
+        || query.to.is_some()
+        || query.has_location.unwrap_or(false);
+    if query.limit.is_some() || has_filter {
+        let offset = query
+            .cursor
+            .as_deref()
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0);
+        let filter = MediaSearchFilter {
+            asset_kind: query
+                .kind
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned),
+            query: query
+                .q
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned),
+            from: parse_media_time(query.from.as_deref(), "from")?,
+            to: parse_media_time(query.to.as_deref(), "to")?,
+            has_location: query.has_location.unwrap_or(false),
+        };
+        let page = state
+            .service
+            .search_media_page(&owner_id, &filter, offset, query.limit.unwrap_or(200))
+            .await?;
+        Ok(Json(json!(page)))
+    } else {
+        let items = state
+            .service
+            .list_media(&owner_id, query.kind.as_deref())
+            .await?;
+        Ok(Json(json!({ "items": items })))
+    }
 }
 
 #[derive(Deserialize)]
 struct MediaQuery {
     kind: Option<String>,
+    limit: Option<i64>,
+    cursor: Option<String>,
+    q: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    has_location: Option<bool>,
+}
+
+fn parse_media_time(raw: Option<&str>, field: &str) -> Result<Option<DateTime<Utc>>, AppError> {
+    let Some(value) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    DateTime::parse_from_rfc3339(value)
+        .map(|value| Some(value.with_timezone(&Utc)))
+        .map_err(|_| AppError::BadRequest(format!("无效的 {field} 时间参数")))
+}
+
+#[derive(Deserialize)]
+struct MediaMapQuery {
+    bbox: Option<String>,
+    zoom: Option<u8>,
+}
+
+async fn media_map(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(query): Query<MediaMapQuery>,
+) -> ApiResult<Json<Value>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let bbox = match query.bbox.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            let values = raw
+                .split(',')
+                .map(|part| part.trim().parse::<f64>())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| AppError::BadRequest("无效的 bbox 参数".to_string()))?;
+            if values.len() != 4
+                || values.iter().any(|value| !value.is_finite())
+                || values[0] > values[2]
+                || values[1] > values[3]
+            {
+                return Err(AppError::BadRequest("无效的 bbox 参数".to_string()).into());
+            }
+            Some((values[0], values[1], values[2], values[3]))
+        }
+        _ => None,
+    };
+    let clusters = state
+        .service
+        .media_map_clusters(&owner_id, query.zoom.unwrap_or(3), bbox)
+        .await?;
+    Ok(Json(json!({ "clusters": clusters })))
+}
+
+async fn media_stacks(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let stacks = state.service.media_stacks(&owner_id).await?;
+    Ok(Json(json!({ "items": stacks })))
+}
+
+async fn media_memories(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let items = state.service.media_memories(&owner_id).await?;
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn media_duplicates(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let items = state.service.media_duplicates(&owner_id).await?;
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Deserialize)]
+struct ReconcileMediaInput {
+    node_ids: Vec<String>,
+}
+
+async fn reconcile_media(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<ReconcileMediaInput>,
+) -> ApiResult<Json<Value>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let (active_ids, missing_ids) = state
+        .service
+        .reconcile_media(&owner_id, &input.node_ids)
+        .await?;
+    Ok(Json(json!({
+        "active_ids": active_ids,
+        "missing_ids": missing_ids
+    })))
+}
+
+#[derive(Deserialize)]
+struct LivePhotoGroupInput {
+    image_node_id: String,
+    motion_node_id: String,
+}
+
+async fn finalize_live_photo(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<LivePhotoGroupInput>,
+) -> ApiResult<StatusCode> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    state
+        .service
+        .finalize_live_photo_group(&owner_id, &input.image_node_id, &input.motion_node_id)
+        .await?;
+    let service = Arc::clone(&state.service);
+    tokio::spawn(async move {
+        if let Err(error) = service.process_pending_media(8).await {
+            tracing::warn!(%error, "触发实况照片媒体处理失败");
+        }
+    });
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_collections(
@@ -1023,6 +1314,27 @@ async fn pair_device(
     Json(input): Json<PairDeviceInput>,
 ) -> ApiResult<Json<DeviceSession>> {
     Ok(Json(state.service.pair_device(input).await?))
+}
+
+#[derive(Deserialize)]
+struct RegisterDeviceInput {
+    name: String,
+    platform: String,
+    app_version: String,
+}
+
+async fn register_device(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<RegisterDeviceInput>,
+) -> ApiResult<Json<DeviceSession>> {
+    let owner_id = authenticate_user(&state, &headers).await?.id;
+    Ok(Json(
+        state
+            .service
+            .register_device(&owner_id, input.name, input.platform, input.app_version)
+            .await?,
+    ))
 }
 
 async fn list_devices(
@@ -1457,6 +1769,42 @@ async fn vault_check_upload(
         state
             .service
             .check_upload(&owner_id, NodeSpace::Private, &id)
+            .await?,
+    ))
+}
+
+async fn vault_preflight_upload(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<UploadLookupInput>,
+) -> ApiResult<Json<UploadCheck>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    require_vault(&state, &headers, &owner_id).await?;
+    Ok(Json(
+        state
+            .service
+            .preflight_upload(&owner_id, NodeSpace::Private, input)
+            .await?,
+    ))
+}
+
+async fn vault_instant_upload(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(query): Query<CompleteUploadQuery>,
+    Json(input): Json<UploadLookupInput>,
+) -> ApiResult<Json<UploadFinalizeResult>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    require_vault(&state, &headers, &owner_id).await?;
+    Ok(Json(
+        state
+            .service
+            .instant_upload(
+                &owner_id,
+                NodeSpace::Private,
+                input,
+                query.policy.unwrap_or_default(),
+            )
             .await?,
     ))
 }

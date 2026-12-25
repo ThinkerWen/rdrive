@@ -208,6 +208,43 @@ impl LocalMediaProcessor {
             output.motion_duration_ms = extraction.metadata.duration_ms;
         }
         attach_metadata(&mut output, extraction);
+        let dimensions = output.width.zip(output.height).and_then(|(width, height)| {
+            let width = u32::try_from(width).ok()?;
+            let height = u32::try_from(height).ok()?;
+            (width > 0 && height > 0).then_some((width, height))
+        });
+        for (profile, max_edge) in [("preview_web", 2048_u32), ("thumb_md", 512_u32)] {
+            let target = input.work_dir.join(format!("{profile}.jpg"));
+            if let Err(error) = self
+                .resize_image(&input.source_path, &target, max_edge)
+                .await
+            {
+                tracing::debug!(%error, name = %input.name, "视频海报生成失败");
+                continue;
+            }
+            if !file_within_limit(&target, MAX_IMAGE_DERIVATIVE_BYTES).await? {
+                continue;
+            }
+            let (width, height) = self
+                .image_dimensions(&target)
+                .await
+                .map(|(w, h)| (i64::from(w), i64::from(h)))
+                .or_else(|| {
+                    dimensions
+                        .map(|(width, height)| fit_within(width, height, max_edge))
+                        .map(|(w, h)| (i64::from(w), i64::from(h)))
+                })
+                .map(|(w, h)| (Some(w), Some(h)))
+                .unwrap_or((None, None));
+            output.derivatives.push(ProcessedDerivative {
+                profile: profile.to_string(),
+                path: target,
+                mime_type: "image/jpeg".to_string(),
+                width,
+                height,
+                duration_ms: None,
+            });
+        }
         Ok(output)
     }
 

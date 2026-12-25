@@ -4,14 +4,16 @@ use bytes::Bytes;
 use futures_util::stream;
 use rdrive_application::{
     AppConfig, ChunkStream, CollectionInput, CreateLink, DocumentInput, DriveService, DriveStore,
-    InitializeOwner, LoginRequest, NewUpload, PairDeviceInput, S3StorageSettingsUpdate,
-    StorageBackend, StorageSettingsUpdate, SyncApplyResult, SyncMutation,
+    ImagebedSettingsUpdate, ImagebedUploadInput, InitializeOwner, LoginRequest, NewUpload,
+    PairDeviceInput, S3StorageSettingsUpdate, StorageBackend, StorageSettingsUpdate,
+    SyncApplyResult, SyncMutation, UploadLookupInput,
 };
 use rdrive_domain::{AppError, LOCAL_STORAGE_ID, NodeKind, NodeSpace, UploadConflictPolicy};
 use rdrive_infra::{
     Argon2PasswordHasher, LocalBlobStore, LocalMediaProcessor, SqliteStore, StorageRouter,
     SystemClock,
 };
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
 async fn test_service(quota_bytes: i64) -> (DriveService, tempfile::TempDir) {
@@ -982,7 +984,7 @@ fn blob_file_count(directory: &tempfile::TempDir) -> usize {
 }
 
 #[tokio::test]
-async fn upload_dedup_reuses_blob_but_keeps_logical_quota() {
+async fn upload_dedup_reuses_blob_and_counts_unique_content_once() {
     let (service, directory) = test_service(1_000_000).await;
     let auth = service
         .initialize_owner(InitializeOwner {
@@ -1044,7 +1046,367 @@ async fn upload_dedup_reuses_blob_but_keeps_logical_quota() {
     assert_ne!(completed.node.id, first.id);
     assert_eq!(blob_file_count(&directory), 1);
     let user = service.authenticate_session(&auth.token).await.unwrap();
-    assert_eq!(user.used_bytes, 2 * content.len() as i64);
+    assert_eq!(user.used_bytes, content.len() as i64);
+}
+
+#[tokio::test]
+async fn instant_upload_references_existing_content_without_uploading_again() {
+    let (service, directory) = test_service(1_000_000).await;
+    let auth = service
+        .initialize_owner(InitializeOwner {
+            username: "instant-owner".to_string(),
+            password: "correct-horse".to_string(),
+        })
+        .await
+        .unwrap();
+    let owner = &auth.user.id;
+    let content = b"shared-instant-content";
+    let first = upload(&service, owner, None, "first.txt", "text/plain", content).await;
+    let checksum = hex::encode(Sha256::digest(content));
+    let input = UploadLookupInput {
+        parent_id: None,
+        name: "reference.txt".to_string(),
+        size_bytes: content.len() as i64,
+        mime_type: Some("text/plain".to_string()),
+        checksum_sha256: checksum.clone(),
+    };
+    let preflight = service
+        .preflight_upload(owner, NodeSpace::Default, input.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        preflight
+            .content_duplicate
+            .as_ref()
+            .map(|node| node.id.as_str()),
+        Some(first.id.as_str())
+    );
+
+    let referenced = service
+        .instant_upload(
+            owner,
+            NodeSpace::Default,
+            input,
+            UploadConflictPolicy::Strict,
+        )
+        .await
+        .unwrap();
+    assert!(referenced.blob_reused);
+    assert!(!referenced.overwritten);
+    assert_ne!(referenced.node.id, first.id);
+    assert_eq!(referenced.node.name, "reference.txt");
+    assert_eq!(blob_file_count(&directory), 1);
+    let user = service.authenticate_session(&auth.token).await.unwrap();
+    assert_eq!(user.used_bytes, content.len() as i64);
+
+    service
+        .trash_nodes(owner, NodeSpace::Default, std::slice::from_ref(&first.id))
+        .await
+        .unwrap();
+    service
+        .purge_nodes(owner, NodeSpace::Default, std::slice::from_ref(&first.id))
+        .await
+        .unwrap();
+    assert_eq!(blob_file_count(&directory), 1);
+    let remaining = service
+        .get_node(owner, NodeSpace::Default, &referenced.node.id)
+        .await
+        .unwrap();
+    assert_eq!(remaining.name, "reference.txt");
+}
+
+#[tokio::test]
+async fn auto_backup_reuse_policy_keeps_single_reference_in_same_directory() {
+    let (service, directory) = test_service(1_000_000).await;
+    let auth = service
+        .initialize_owner(InitializeOwner {
+            username: "backup-reuse-owner".to_string(),
+            password: "correct-horse".to_string(),
+        })
+        .await
+        .unwrap();
+    let owner = &auth.user.id;
+    let content = b"backup-photo-content";
+    let first = upload(&service, owner, None, "IMG_0001.jpg", "image/jpeg", content).await;
+    let checksum = hex::encode(Sha256::digest(content));
+    let input = UploadLookupInput {
+        parent_id: None,
+        name: "IMG_0001.jpg".to_string(),
+        size_bytes: content.len() as i64,
+        mime_type: Some("image/jpeg".to_string()),
+        checksum_sha256: checksum.clone(),
+    };
+    let reused = service
+        .instant_upload(
+            owner,
+            NodeSpace::Default,
+            input,
+            UploadConflictPolicy::Reuse,
+        )
+        .await
+        .unwrap();
+    assert!(reused.blob_reused);
+    assert_eq!(reused.node.id, first.id);
+    assert!(!reused.renamed);
+    assert_eq!(
+        service
+            .list_nodes(owner, NodeSpace::Default, None, None, None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        service
+            .list_media(owner, Some("photo"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(blob_file_count(&directory), 1);
+
+    let folder = service
+        .create_folder(owner, NodeSpace::Default, None, "相册")
+        .await
+        .unwrap();
+    let referenced = service
+        .instant_upload(
+            owner,
+            NodeSpace::Default,
+            UploadLookupInput {
+                parent_id: Some(folder.id.clone()),
+                name: "album.jpg".to_string(),
+                size_bytes: content.len() as i64,
+                mime_type: Some("image/jpeg".to_string()),
+                checksum_sha256: checksum.clone(),
+            },
+            UploadConflictPolicy::Reuse,
+        )
+        .await
+        .unwrap();
+    assert_ne!(referenced.node.id, first.id);
+    assert_eq!(
+        referenced.node.parent_id.as_deref(),
+        Some(folder.id.as_str())
+    );
+    assert_eq!(blob_file_count(&directory), 1);
+    assert_eq!(
+        service
+            .list_media(owner, Some("photo"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let changed = b"backup-photo-changed";
+    let changed_node = upload_owned(
+        &service,
+        owner,
+        None,
+        "IMG_0001.jpg",
+        "image/jpeg",
+        changed.to_vec(),
+        UploadConflictPolicy::KeepBoth,
+    )
+    .await;
+    assert_eq!(changed_node.name, "IMG_0001 (1).jpg");
+    let repeated = service
+        .instant_upload(
+            owner,
+            NodeSpace::Default,
+            UploadLookupInput {
+                parent_id: None,
+                name: "IMG_0001.jpg".to_string(),
+                size_bytes: changed.len() as i64,
+                mime_type: Some("image/jpeg".to_string()),
+                checksum_sha256: hex::encode(Sha256::digest(changed)),
+            },
+            UploadConflictPolicy::Reuse,
+        )
+        .await
+        .unwrap();
+    assert_eq!(repeated.node.id, changed_node.id);
+    let root_names = service
+        .list_nodes(owner, NodeSpace::Default, None, Some(NodeKind::File), None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|node| node.name)
+        .collect::<Vec<_>>();
+    assert_eq!(root_names.len(), 2);
+    assert!(root_names.contains(&"IMG_0001.jpg".to_string()));
+    assert!(root_names.contains(&"IMG_0001 (1).jpg".to_string()));
+}
+
+#[tokio::test]
+async fn reuse_policy_regular_upload_reuses_existing_node_without_extra_reference() {
+    let (service, directory) = test_service(1_000_000).await;
+    let auth = service
+        .initialize_owner(InitializeOwner {
+            username: "regular-reuse-owner".to_string(),
+            password: "correct-horse".to_string(),
+        })
+        .await
+        .unwrap();
+    let owner = &auth.user.id;
+    let content = b"regular-reuse-content";
+    let first = upload(&service, owner, None, "same.jpg", "image/jpeg", content).await;
+    let session = service
+        .initialize_upload(
+            owner,
+            NodeSpace::Default,
+            NewUpload {
+                parent_id: None,
+                name: "same.jpg".to_string(),
+                size_bytes: content.len() as i64,
+                mime_type: "image/jpeg".to_string(),
+                chunk_size: None,
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .stage_part(owner, NodeSpace::Default, &session.id, 1, chunks(content))
+        .await
+        .unwrap();
+    let completed = service
+        .complete_upload(
+            owner,
+            NodeSpace::Default,
+            &session.id,
+            UploadConflictPolicy::Reuse,
+        )
+        .await
+        .unwrap();
+    assert!(completed.blob_reused);
+    assert_eq!(completed.node.id, first.id);
+    assert_eq!(blob_file_count(&directory), 1);
+    assert_eq!(
+        service
+            .list_nodes(owner, NodeSpace::Default, None, None, None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let repeated = service
+        .complete_upload(
+            owner,
+            NodeSpace::Default,
+            &session.id,
+            UploadConflictPolicy::Reuse,
+        )
+        .await
+        .unwrap();
+    assert_eq!(repeated.node.id, first.id);
+}
+
+#[tokio::test]
+async fn imagebed_uploads_stay_in_hidden_folder_and_out_of_media_album() {
+    let (service, directory) = test_service(1_000_000).await;
+    let auth = service
+        .initialize_owner(InitializeOwner {
+            username: "imagebed-hidden-owner".to_string(),
+            password: "correct-horse".to_string(),
+        })
+        .await
+        .unwrap();
+    let owner = &auth.user.id;
+    service
+        .update_imagebed_settings(owner, ImagebedSettingsUpdate { enabled: true })
+        .await
+        .unwrap();
+    let imagebed_bytes = b"imagebed-png-content".to_vec();
+    let source = directory.path().join("pixel.png");
+    std::fs::write(&source, &imagebed_bytes).unwrap();
+    let checksum = hex::encode(Sha256::digest(&imagebed_bytes));
+    let uploaded = service
+        .upload_imagebed(
+            owner,
+            ImagebedUploadInput {
+                name: "pixel.png".to_string(),
+                mime_type: "image/png".to_string(),
+                extension: "png".to_string(),
+                size_bytes: imagebed_bytes.len() as i64,
+                checksum_sha256: Some(checksum.clone()),
+                source_path: source,
+                expires_at: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(uploaded.name, "pixel.png");
+
+    let images = service.list_imagebed_images(owner).await.unwrap();
+    assert_eq!(images.len(), 1);
+    let imagebed_node = service
+        .get_node(owner, NodeSpace::Default, &images[0].node_id)
+        .await
+        .unwrap();
+    let folder = service
+        .get_node(
+            owner,
+            NodeSpace::Default,
+            imagebed_node.parent_id.as_deref().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(folder.name, ".图床");
+    assert!(
+        service
+            .list_nodes(owner, NodeSpace::Default, None, None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        service
+            .list_media(owner, Some("photo"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let normal = upload(
+        &service,
+        owner,
+        None,
+        "normal.png",
+        "image/png",
+        b"normal-image-content",
+    )
+    .await;
+    let media = service.list_media(owner, Some("photo")).await.unwrap();
+    assert_eq!(media.len(), 1);
+    assert_eq!(media[0].primary_file_id, normal.id);
+    let root_nodes = service
+        .list_nodes(owner, NodeSpace::Default, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(root_nodes.len(), 1);
+    assert_eq!(root_nodes[0].id, normal.id);
+
+    let shared = upload_owned(
+        &service,
+        owner,
+        None,
+        "shared.png",
+        "image/png",
+        imagebed_bytes,
+        UploadConflictPolicy::Strict,
+    )
+    .await;
+    let media = service.list_media(owner, Some("photo")).await.unwrap();
+    assert_eq!(media.len(), 2);
+    let shared_media = media
+        .iter()
+        .find(|asset| asset.name == "shared.png")
+        .expect("normal upload of imagebed content should appear in album");
+    assert_eq!(shared_media.primary_file_id, shared.id);
+    assert_eq!(blob_file_count(&directory), 2);
 }
 
 #[tokio::test]

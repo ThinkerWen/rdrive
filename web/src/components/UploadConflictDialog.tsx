@@ -79,12 +79,12 @@ export function UploadConflictDialog({ pending, onChoose }: UploadConflictDialog
         : '发现内容重复的文件'
   const description =
     nameConflict && duplicate
-      ? '目标位置已有同名项目，并且检测到内容完全一致的文件。'
+      ? '目标位置已有同名项目，并且云端已有内容完全一致的文件。'
       : isFolderConflict
         ? '同名文件夹不能被文件覆盖，可以跳过或使用自动重命名保留。'
         : nameConflict
-          ? '目标位置已有同名文件，请选择跳过、保留副本或覆盖原文件。'
-          : '已有内容完全相同的文件；物理内容可以复用，逻辑配额仍按文件计算。'
+          ? '目标位置已有同名文件，请选择跳过、保留两项或覆盖原文件。'
+          : '云端已存在内容完全相同的文件。引用只会在当前目录增加入口，不会重复上传或占用额外空间。'
 
   return (
     <Modal
@@ -99,7 +99,11 @@ export function UploadConflictDialog({ pending, onChoose }: UploadConflictDialog
             跳过
           </Button>
           <Button variant="outline" onClick={() => onChoose('keep_both')}>
-            仍然保留
+            {duplicate
+              ? nameConflict
+                ? '引用并保留'
+                : '引用到当前目录'
+              : '仍然保留'}
           </Button>
           {check.overwrite_target && (
             <Button variant="destructive" onClick={() => onChoose('overwrite')}>
@@ -149,7 +153,7 @@ export function UploadConflictDialog({ pending, onChoose }: UploadConflictDialog
             </div>
             <ConflictItem node={duplicate} label="已有相同内容" />
             <p className="mt-3 text-xs leading-5 text-muted-foreground">
-              保留副本时不会重复写入物理对象，但会按文件大小计入逻辑配额。
+              引用已有文件不会重新上传数据，多个目录共享同一份文件内容。
             </p>
           </div>
         )}
