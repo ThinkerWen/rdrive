@@ -8,6 +8,7 @@
 
 - **统一工作台**：文件、相册、视频、音乐、文档片段、私密空间、分享、回收站、设备与同步共用导航与 API 客户端；前端基于 React 19、Tailwind CSS v4 与 shadcn/ui，视觉语言参考 Cloudreve 的中性灰画布、白色圆角表面、紧凑列表和圆润图标体系，物品右键菜单也使用统一的 shadcn `ContextMenu`；代码与素材均为独立实现。
 - **身份与安全**：首个所有者初始化、Argon2id 密码、可撤销浏览器会话、HttpOnly Cookie、Bearer 会话、独立设备凭据、所有者管理操作与设备凭据隔离。
+- **账户头像**：网页端与 App 共用 `GET/PUT/DELETE /api/v1/auth/avatar`，支持 PNG、JPEG、GIF 与 WebP，默认上限 5 MiB。头像单独保存在 `user_avatars` 与 `avatars/` 对象路径中，不创建文件节点、不进入媒体索引，也不占用云盘配额。
 - **私密空间**：独立的 `space=private` 命名空间，需要单独设置访问密码才能进入；密码使用 Argon2id（每次哈希随机盐）保存，解锁后签发 30 分钟有效的随机 grant（数据库只存哈希），浏览器使用 `Path=/api/v1/vault` 的 HttpOnly Cookie，Flutter/原生客户端可使用 `X-Vault-Token`。私密目录、私密回收站和私密上传接口与文件搜索、相册/视频/音乐、文档、分享、默认回收站及设备同步严格隔离。
 - **文件内核**：逻辑节点、不可变版本、随机 Blob 键、同级命名唯一约束、移动/重命名不触碰物理对象、递归回收与恢复、配额预留与结算。
 - **流式传输**：分片会话、流式落盘、分片校验和、整体 SHA-256 检测、合并、幂等完成、取消、单段 Range 下载，不在内存中缓存整个文件。
@@ -181,6 +182,7 @@ picgo use uploader rdrive
 | `RDRIVE_DEFAULT_CHUNK_BYTES` | 4 MiB | 默认分片大小 |
 | `RDRIVE_MAX_PART_BYTES` | 32 MiB | 单分片上限 |
 | `RDRIVE_MAX_IMAGEBED_BYTES` | 50 MiB | 单张图床图片上限 |
+| `RDRIVE_MAX_AVATAR_BYTES` | 5 MiB | 账户头像上传上限 |
 | `RDRIVE_PUBLIC_BASE_URL` | 未设置 | 图床返回的规范公网基地址，例如 `https://drive.example.com` |
 | `RDRIVE_COOKIE_SECURE` | `false` | HTTPS 部署时必须设为 `true` |
 | `RDRIVE_CORS_ORIGIN` | 未设置 | 跨源部署时允许的精确 Origin |

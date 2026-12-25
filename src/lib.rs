@@ -91,6 +91,9 @@ impl ServerConfig {
         if let Ok(value) = std::env::var("RDRIVE_MAX_IMAGEBED_BYTES") {
             app.max_imagebed_bytes = value.parse()?;
         }
+        if let Ok(value) = std::env::var("RDRIVE_MAX_AVATAR_BYTES") {
+            app.max_avatar_bytes = value.parse()?;
+        }
         app.public_base_url = std::env::var("RDRIVE_PUBLIC_BASE_URL")
             .ok()
             .map(|value| value.trim().trim_end_matches('/').to_string())

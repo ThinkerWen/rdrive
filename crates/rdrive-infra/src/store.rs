@@ -5,8 +5,8 @@ use chrono::{DateTime, Utc};
 use rdrive_application::{
     ApiTokenRecord, CleanupReport, CompletedMediaProcessing, DriveStore, MediaProcessingJob,
     NewBlob, NewImagePublication, StorageSettings, StoredDerivative, StoredImagePublication,
-    StoredImagebedRequest, StoredStorageSettings, SyncApplyResult, SyncMutation, UploadCheck,
-    UploadFinalizeResult,
+    StoredImagebedRequest, StoredStorageSettings, StoredUserAvatar, SyncApplyResult, SyncMutation,
+    UploadCheck, UploadFinalizeResult,
 };
 use rdrive_domain::{
     AccessLink, AppError, Blob, BlobLocator, Collection, Device, FileInfo, MediaAsset,
@@ -177,6 +177,14 @@ impl SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(database_error)?;
+            tx.commit().await.map_err(database_error)?;
+        }
+        if schema_version < 13 {
+            let mut tx = pool.begin().await.map_err(database_error)?;
+            sqlx::raw_sql(include_str!("../../../migrations/0013_user_avatars.sql"))
+                .execute(&mut *tx)
+                .await
+                .map_err(database_error)?;
             tx.commit().await.map_err(database_error)?;
         }
         Ok(Self { pool })
@@ -412,8 +420,10 @@ impl DriveStore for SqliteStore {
             "SELECT CASE
                  WHEN EXISTS (SELECT 1 FROM blobs WHERE storage_id = ?)
                    OR EXISTS (SELECT 1 FROM media_derivatives WHERE storage_id = ?)
+                   OR EXISTS (SELECT 1 FROM user_avatars WHERE storage_id = ?)
                  THEN 1 ELSE 0 END",
         )
+        .bind(storage_id)
         .bind(storage_id)
         .bind(storage_id)
         .fetch_one(&self.pool)
@@ -521,11 +531,17 @@ impl DriveStore for SqliteStore {
     }
 
     async fn user_by_username(&self, username: &str) -> Result<Option<User>, AppError> {
-        let row = sqlx::query("SELECT * FROM users WHERE username = ?")
-            .bind(username)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(database_error)?;
+        let row = sqlx::query(
+            "SELECT u.*,
+                    (SELECT a.updated_at FROM user_avatars a WHERE a.owner_id = u.id)
+                        AS avatar_updated_at
+             FROM users u
+             WHERE u.username = ?",
+        )
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(database_error)?;
         row.as_ref()
             .map(row_to_user)
             .transpose()
@@ -533,15 +549,106 @@ impl DriveStore for SqliteStore {
     }
 
     async fn user_by_id(&self, user_id: &str) -> Result<Option<User>, AppError> {
-        let row = sqlx::query("SELECT * FROM users WHERE id = ?")
-            .bind(user_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(database_error)?;
+        let row = sqlx::query(
+            "SELECT u.*,
+                    (SELECT a.updated_at FROM user_avatars a WHERE a.owner_id = u.id)
+                        AS avatar_updated_at
+             FROM users u
+             WHERE u.id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(database_error)?;
         row.as_ref()
             .map(row_to_user)
             .transpose()
             .map_err(database_error)
+    }
+
+    async fn user_avatar(&self, owner_id: &str) -> Result<Option<StoredUserAvatar>, AppError> {
+        let row = sqlx::query(
+            "SELECT owner_id, storage_id, storage_key, mime_type, size_bytes, updated_at
+             FROM user_avatars
+             WHERE owner_id = ?",
+        )
+        .bind(owner_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(database_error)?;
+        row.as_ref()
+            .map(row_to_user_avatar)
+            .transpose()
+            .map_err(database_error)
+    }
+
+    async fn replace_user_avatar(
+        &self,
+        avatar: &StoredUserAvatar,
+    ) -> Result<Option<StoredUserAvatar>, AppError> {
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        let previous = sqlx::query(
+            "SELECT owner_id, storage_id, storage_key, mime_type, size_bytes, updated_at
+             FROM user_avatars
+             WHERE owner_id = ?",
+        )
+        .bind(&avatar.owner_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(database_error)?
+        .as_ref()
+        .map(row_to_user_avatar)
+        .transpose()
+        .map_err(database_error)?;
+        sqlx::query(
+            "INSERT INTO user_avatars(
+                 owner_id, storage_id, storage_key, mime_type, size_bytes, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(owner_id) DO UPDATE SET
+                 storage_id = excluded.storage_id,
+                 storage_key = excluded.storage_key,
+                 mime_type = excluded.mime_type,
+                 size_bytes = excluded.size_bytes,
+                 updated_at = excluded.updated_at",
+        )
+        .bind(&avatar.owner_id)
+        .bind(&avatar.storage_id)
+        .bind(&avatar.storage_key)
+        .bind(&avatar.mime_type)
+        .bind(avatar.size_bytes)
+        .bind(avatar.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        tx.commit().await.map_err(database_error)?;
+        Ok(previous)
+    }
+
+    async fn delete_user_avatar(
+        &self,
+        owner_id: &str,
+    ) -> Result<Option<StoredUserAvatar>, AppError> {
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        let previous = sqlx::query(
+            "SELECT owner_id, storage_id, storage_key, mime_type, size_bytes, updated_at
+             FROM user_avatars
+             WHERE owner_id = ?",
+        )
+        .bind(owner_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(database_error)?
+        .as_ref()
+        .map(row_to_user_avatar)
+        .transpose()
+        .map_err(database_error)?;
+        sqlx::query("DELETE FROM user_avatars WHERE owner_id = ?")
+            .bind(owner_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+        tx.commit().await.map_err(database_error)?;
+        Ok(previous)
     }
 
     async fn insert_session(
@@ -574,7 +681,11 @@ impl DriveStore for SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<Option<User>, AppError> {
         let row = sqlx::query(
-            "SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
+            "SELECT u.*,
+                    (SELECT a.updated_at FROM user_avatars a WHERE a.owner_id = u.id)
+                        AS avatar_updated_at
+             FROM sessions s
+             JOIN users u ON u.id = s.user_id
              WHERE s.token_hash = ? AND s.expires_at > ?",
         )
         .bind(token_hash)
@@ -4019,6 +4130,18 @@ fn row_to_user(row: &sqlx::sqlite::SqliteRow) -> Result<User, sqlx::Error> {
         used_bytes: row.try_get("used_bytes")?,
         reserved_bytes: row.try_get("reserved_bytes")?,
         created_at: row.try_get("created_at")?,
+        avatar_updated_at: row.try_get("avatar_updated_at").ok().flatten(),
+    })
+}
+
+fn row_to_user_avatar(row: &sqlx::sqlite::SqliteRow) -> Result<StoredUserAvatar, sqlx::Error> {
+    Ok(StoredUserAvatar {
+        owner_id: row.try_get("owner_id")?,
+        storage_id: row.try_get("storage_id")?,
+        storage_key: row.try_get("storage_key")?,
+        mime_type: row.try_get("mime_type")?,
+        size_bytes: row.try_get("size_bytes")?,
+        updated_at: row.try_get("updated_at")?,
     })
 }
 
@@ -5300,7 +5423,7 @@ mod tests {
                 .fetch_one(store.pool())
                 .await
                 .unwrap();
-        assert_eq!(version, "12");
+        assert_eq!(version, "13");
         let storage_id: String =
             sqlx::query_scalar("SELECT storage_id FROM blobs WHERE id = 'legacy-blob'")
                 .fetch_one(store.pool())

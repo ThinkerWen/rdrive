@@ -5,6 +5,7 @@ import type {
   UploadConflictPolicy,
   UploadFinalizeResult,
   UploadSession,
+  User,
 } from './types'
 
 async function sha256File(file: File): Promise<string> {
@@ -82,6 +83,15 @@ export function uploadImagebedImage(file: File): Promise<ImagebedUploadResponse>
   form.set('file', file)
   return request<ImagebedUploadResponse>('/imagebed/images', {
     method: 'POST',
+    body: form,
+  })
+}
+
+export function uploadAvatar(file: File): Promise<{ user: User }> {
+  const form = new FormData()
+  form.set('file', file)
+  return request<{ user: User }>('/auth/avatar', {
+    method: 'PUT',
     body: form,
   })
 }

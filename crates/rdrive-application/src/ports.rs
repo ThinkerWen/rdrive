@@ -14,7 +14,8 @@ use crate::models::{
     ApiTokenRecord, CleanupReport, CompletedMediaProcessing, MediaProcessInput, MediaProcessOutput,
     MediaProcessingJob, NewBlob, NewImagePublication, StorageBackend, StorageSettings,
     StoredDerivative, StoredImagePublication, StoredImagebedRequest, StoredObject,
-    StoredStorageSettings, SyncApplyResult, SyncMutation, UploadCheck, UploadFinalizeResult,
+    StoredStorageSettings, StoredUserAvatar, SyncApplyResult, SyncMutation, UploadCheck,
+    UploadFinalizeResult,
 };
 
 pub type ChunkStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static>>;
@@ -116,6 +117,15 @@ pub trait DriveStore: Send + Sync {
 
     async fn user_by_username(&self, username: &str) -> Result<Option<User>, AppError>;
     async fn user_by_id(&self, user_id: &str) -> Result<Option<User>, AppError>;
+    async fn user_avatar(&self, owner_id: &str) -> Result<Option<StoredUserAvatar>, AppError>;
+    async fn replace_user_avatar(
+        &self,
+        avatar: &StoredUserAvatar,
+    ) -> Result<Option<StoredUserAvatar>, AppError>;
+    async fn delete_user_avatar(
+        &self,
+        owner_id: &str,
+    ) -> Result<Option<StoredUserAvatar>, AppError>;
     async fn insert_session(
         &self,
         session_id: &str,

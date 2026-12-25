@@ -28,12 +28,12 @@ use crate::models::{
     ImagebedImageView, ImagebedSettingsUpdate, ImagebedSettingsView, ImagebedUploadInput,
     ImagebedUploadView, InitializeOwner, IssuedImagebedAuthorization, LoginRequest,
     MediaDuplicateGroup, MediaMapCluster, MediaMemoryGroup, MediaPage, MediaProcessInput,
-    MediaStackGroup, MotionSourceInput, NewBlob, NewImagePublication, NewUpload, OpenedFile,
-    OpenedPublicImage, PairDeviceInput, PublicLinkView, ResetImagebedAuthorization,
+    MediaStackGroup, MotionSourceInput, NewBlob, NewImagePublication, NewUpload, OpenedAvatar,
+    OpenedFile, OpenedPublicImage, PairDeviceInput, PublicLinkView, ResetImagebedAuthorization,
     S3StorageSettings, S3StorageSettingsUpdate, StorageBackend, StorageSettings,
-    StorageSettingsSource, StorageSettingsUpdate, StorageSettingsView, SyncApplyResult,
-    SyncBootstrap, SyncDelta, SyncMutation, SyncProfileInput, UnlockGrant, UploadCheck,
-    UploadFinalizeResult, UploadLookupInput, VaultGrant, VaultStatus,
+    StorageSettingsSource, StorageSettingsUpdate, StorageSettingsView, StoredUserAvatar,
+    SyncApplyResult, SyncBootstrap, SyncDelta, SyncMutation, SyncProfileInput, UnlockGrant,
+    UploadCheck, UploadFinalizeResult, UploadLookupInput, VaultGrant, VaultStatus,
 };
 use crate::ports::{BlobStore, Clock, DriveStore, MediaProcessor, PasswordHasher};
 
@@ -87,6 +87,22 @@ fn is_standard_photo_extension(extension: &str) -> bool {
         extension,
         "jpg" | "jpeg" | "png" | "heic" | "heif" | "webp" | "tif" | "tiff"
     )
+}
+
+fn detect_avatar_format(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(("image/png", "png"));
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some(("image/jpeg", "jpg"));
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some(("image/gif", "gif"));
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(("image/webp", "webp"));
+    }
+    None
 }
 
 pub struct DriveService {
@@ -264,6 +280,7 @@ impl DriveService {
             used_bytes: 0,
             reserved_bytes: 0,
             created_at: now,
+            avatar_updated_at: None,
         };
         let user = self.store.create_initial_user(&user).await?;
         self.issue_session(&user, now).await
@@ -313,6 +330,79 @@ impl DriveService {
             self.store.revoke_vault_grants(&user.id, now).await?;
         }
         self.store.delete_session(&hash).await
+    }
+
+    pub async fn user_avatar(&self, owner_id: &str) -> Result<OpenedAvatar, AppError> {
+        let avatar = self
+            .store
+            .user_avatar(owner_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("未设置头像".to_string()))?;
+        let size = u64::try_from(avatar.size_bytes)
+            .map_err(|_| AppError::Internal("头像大小无效".to_string()))?;
+        let mut reader = self.blobs.open(&avatar.locator(), 0, size).await?;
+        let mut bytes = Vec::with_capacity(avatar.size_bytes.max(0) as usize);
+        reader
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|error| AppError::Internal(format!("读取头像失败: {error}")))?;
+        Ok(OpenedAvatar {
+            mime_type: avatar.mime_type,
+            bytes,
+            updated_at: avatar.updated_at,
+        })
+    }
+
+    pub async fn update_avatar(&self, owner_id: &str, bytes: Bytes) -> Result<User, AppError> {
+        if bytes.is_empty() {
+            return Err(AppError::BadRequest("头像文件不能为空".to_string()));
+        }
+        if bytes.len() as i64 > self.config.max_avatar_bytes {
+            return Err(AppError::PayloadTooLarge(format!(
+                "头像不能超过 {} MiB",
+                self.config.max_avatar_bytes / (1024 * 1024)
+            )));
+        }
+        let (mime_type, extension) = detect_avatar_format(&bytes).ok_or_else(|| {
+            AppError::BadRequest("仅支持 PNG、JPEG、GIF 与 WebP 头像图片".to_string())
+        })?;
+        let now = self.clock.now();
+        let storage_id = self.blobs.default_storage_id().to_string();
+        let storage_key = format!("avatars/{owner_id}/{}.{}", Uuid::now_v7(), extension);
+        let target = BlobLocator::new(storage_id.clone(), storage_key.clone());
+        let stored = self.blobs.put_bytes(&target, bytes).await?;
+        let avatar = StoredUserAvatar {
+            owner_id: owner_id.to_string(),
+            storage_id,
+            storage_key,
+            mime_type: mime_type.to_string(),
+            size_bytes: stored.size_bytes,
+            updated_at: now,
+        };
+        let previous = match self.store.replace_user_avatar(&avatar).await {
+            Ok(previous) => previous,
+            Err(error) => {
+                let _ = self.blobs.delete(&target).await;
+                return Err(error);
+            }
+        };
+        if let Some(previous) = previous {
+            let _ = self.blobs.delete(&previous.locator()).await;
+        }
+        self.store
+            .user_by_id(owner_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("用户不存在".to_string()))
+    }
+
+    pub async fn delete_avatar(&self, owner_id: &str) -> Result<User, AppError> {
+        if let Some(previous) = self.store.delete_user_avatar(owner_id).await? {
+            let _ = self.blobs.delete(&previous.locator()).await;
+        }
+        self.store
+            .user_by_id(owner_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("用户不存在".to_string()))
     }
 
     pub async fn authenticate_imagebed_token(&self, token: &str) -> Result<String, AppError> {

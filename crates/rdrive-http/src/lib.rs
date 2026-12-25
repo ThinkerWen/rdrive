@@ -3,9 +3,9 @@ use std::{path::PathBuf, sync::Arc};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State},
     http::{
-        HeaderMap, HeaderValue, StatusCode,
+        HeaderMap, HeaderName, HeaderValue, StatusCode,
         header::{
             ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH,
             CONTENT_RANGE, CONTENT_TYPE, COOKIE, IF_MATCH, RANGE, SET_COOKIE, WWW_AUTHENTICATE,
@@ -15,6 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use rdrive_application::{
@@ -72,7 +73,8 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
     let max_body = service
         .config()
         .max_part_size
-        .max(service.config().max_imagebed_bytes);
+        .max(service.config().max_imagebed_bytes)
+        .max(service.config().max_avatar_bytes);
     let body_limit = usize::try_from(max_body)
         .unwrap_or(50 * 1024 * 1024)
         .saturating_add(1024 * 1024);
@@ -83,6 +85,10 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
         .route("/auth/me", get(me))
+        .route(
+            "/auth/avatar",
+            get(get_avatar).put(upload_avatar).delete(delete_avatar),
+        )
         .route("/nodes", get(list_nodes).post(create_node))
         .route("/nodes/folders", post(create_folder))
         .route("/nodes/batch/trash", post(batch_trash))
@@ -342,12 +348,14 @@ async fn capabilities(State(state): State<HttpState>) -> ApiResult<Json<Value>> 
                 "idempotency",
                 "immutable_short_links",
                 "picgo_compatibility"
-            ]
+            ],
+            "account": ["avatar"]
         },
         "limits": {
             "default_chunk_size": config.default_chunk_size,
             "max_part_size": config.max_part_size,
             "max_imagebed_bytes": config.max_imagebed_bytes,
+            "max_avatar_bytes": config.max_avatar_bytes,
             "default_quota_bytes": config.default_quota_bytes,
             "max_document_bytes": config.max_document_bytes
         }
@@ -427,6 +435,87 @@ async fn me(State(state): State<HttpState>, headers: HeaderMap) -> ApiResult<Jso
             "device": identity.device
         })))
     }
+}
+
+async fn get_avatar(State(state): State<HttpState>, headers: HeaderMap) -> ApiResult<Response> {
+    let user = authenticate_user(&state, &headers).await?;
+    let avatar = state.service.user_avatar(&user.id).await?;
+    let size = avatar.bytes.len();
+    let mut response = Response::new(Body::from(avatar.bytes));
+    let response_headers = response.headers_mut();
+    response_headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_str(&avatar.mime_type)
+            .map_err(|_| AppError::Internal("无法构造头像响应".to_string()))?,
+    );
+    response_headers.insert(
+        CONTENT_LENGTH,
+        HeaderValue::from_str(&size.to_string())
+            .map_err(|_| AppError::Internal("无法构造头像响应".to_string()))?,
+    );
+    response_headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=300, must-revalidate"),
+    );
+    response_headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(response)
+}
+
+async fn upload_avatar(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    multipart: Multipart,
+) -> ApiResult<Json<Value>> {
+    let user = authenticate_user(&state, &headers).await?;
+    let bytes = read_avatar_multipart(multipart, state.service.config().max_avatar_bytes).await?;
+    let user = state.service.update_avatar(&user.id, bytes).await?;
+    Ok(Json(json!({ "user": user })))
+}
+
+async fn delete_avatar(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let user = authenticate_user(&state, &headers).await?;
+    let user = state.service.delete_avatar(&user.id).await?;
+    Ok(Json(json!({ "user": user })))
+}
+
+async fn read_avatar_multipart(mut multipart: Multipart, max_bytes: i64) -> ApiResult<Bytes> {
+    let mut uploaded: Option<Vec<u8>> = None;
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|error| AppError::BadRequest(format!("解析头像表单失败: {error}")))?
+    {
+        let field_name = field.name().unwrap_or_default().to_string();
+        if field_name != "file" {
+            continue;
+        }
+        if uploaded.is_some() {
+            return Err(AppError::BadRequest("一次只能上传一个头像文件".to_string()).into());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = field
+            .chunk()
+            .await
+            .map_err(|error| AppError::BadRequest(format!("读取头像失败: {error}")))?
+        {
+            if bytes.len().saturating_add(chunk.len()) as i64 > max_bytes {
+                return Err(AppError::PayloadTooLarge("头像文件超过大小限制".to_string()).into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        uploaded = Some(bytes);
+    }
+    let bytes = uploaded.ok_or_else(|| AppError::BadRequest("缺少 file 字段".to_string()))?;
+    if bytes.is_empty() {
+        return Err(AppError::BadRequest("头像文件不能为空".to_string()).into());
+    }
+    Ok(Bytes::from(bytes))
 }
 
 #[derive(Deserialize)]

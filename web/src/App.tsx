@@ -24,10 +24,7 @@ import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { api, ApiError } from '@/api'
 import { IconAction } from '@/components/IconAction'
-import {
-  Avatar,
-  AvatarFallback,
-} from '@/components/ui/avatar'
+import { UserAvatar } from '@/components/UserAvatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -323,11 +320,7 @@ function WorkbenchApp() {
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button variant="ghost" className="h-9 gap-2 rounded-full px-1.5">
-                  <Avatar size="sm">
-                    <AvatarFallback className="bg-accent text-xs font-semibold text-accent-foreground">
-                      {user.username.slice(0, 1).toUpperCase()}
-                    </AvatarFallback>
-                  </Avatar>
+                  <UserAvatar user={user} size="sm" />
                   <span className="hidden max-w-28 truncate text-sm sm:inline">{user.username}</span>
                 </Button>
               </DropdownMenuTrigger>
@@ -368,6 +361,8 @@ function WorkbenchApp() {
             {active === 'devices' && <DevicesView notify={notify} />}
             {active === 'settings' && (
               <SettingsView
+                user={user}
+                onUserUpdated={setUser}
                 notify={notify}
                 onStorageChanged={(next) => setStorageBackend(next.backend)}
                 onImagebedChanged={setImagebedEnabled}

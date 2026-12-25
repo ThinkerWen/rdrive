@@ -12,6 +12,7 @@ pub struct AppConfig {
     pub default_chunk_size: i64,
     pub max_part_size: i64,
     pub max_imagebed_bytes: i64,
+    pub max_avatar_bytes: i64,
     pub default_quota_bytes: i64,
     pub session_ttl_hours: i64,
     pub upload_ttl_hours: i64,
@@ -29,6 +30,7 @@ impl Default for AppConfig {
             default_chunk_size: 4 * 1024 * 1024,
             max_part_size: 32 * 1024 * 1024,
             max_imagebed_bytes: 50 * 1024 * 1024,
+            max_avatar_bytes: 5 * 1024 * 1024,
             default_quota_bytes: 20 * 1024 * 1024 * 1024,
             session_ttl_hours: 24 * 30,
             upload_ttl_hours: 24,
@@ -376,6 +378,29 @@ pub struct UploadCheck {
 pub struct StoredObject {
     pub size_bytes: i64,
     pub checksum_sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredUserAvatar {
+    pub owner_id: String,
+    pub storage_id: String,
+    pub storage_key: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl StoredUserAvatar {
+    pub fn locator(&self) -> BlobLocator {
+        BlobLocator::new(self.storage_id.clone(), self.storage_key.clone())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenedAvatar {
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

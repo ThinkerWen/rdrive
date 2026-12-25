@@ -1,5 +1,6 @@
 import {
   ArrowsClockwise,
+  Camera,
   CheckCircle,
   CloudArrowUp,
   Copy,
@@ -10,10 +11,13 @@ import {
   Key,
   LockKey,
   ShieldCheck,
+  Trash,
+  UserCircle,
   WarningCircle,
 } from '@phosphor-icons/react'
-import { useEffect, useState } from 'react'
-import { api } from '@/api'
+import { useEffect, useRef, useState } from 'react'
+import { api, uploadAvatar } from '@/api'
+import { UserAvatar } from '@/components/UserAvatar'
 import { Surface, ToolbarActions, ToolbarCard, ToolbarRow, ViewShell } from '@/components/Workspace'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -39,10 +43,13 @@ import type {
   IssuedImagebedAuthorization,
   StorageBackend,
   StorageSettingsView,
+  User,
 } from '@/types'
 import { errorMessage, formatDate } from '@/utils'
 
 interface SettingsViewProps {
+  user: User
+  onUserUpdated: (user: User) => void
   notify: (message: string, tone?: 'success' | 'error') => void
   onStorageChanged?: (settings: StorageSettingsView) => void
   onImagebedChanged?: (enabled: boolean) => void
@@ -73,6 +80,8 @@ const SOURCE_LABEL: Record<StorageSettingsView['source'], string> = {
 }
 
 export function SettingsView({
+  user,
+  onUserUpdated,
   notify,
   onStorageChanged,
   onImagebedChanged,
@@ -89,6 +98,8 @@ export function SettingsView({
   const [togglingImagebed, setTogglingImagebed] = useState(false)
   const [issuedAuthorization, setIssuedAuthorization] =
     useState<IssuedImagebedAuthorization | null>(null)
+  const [avatarBusy, setAvatarBusy] = useState(false)
+  const avatarInputRef = useRef<HTMLInputElement>(null)
 
   function applySettings(result: StorageSettingsView) {
     setSettings(result)
@@ -210,6 +221,41 @@ export function SettingsView({
     }
   }
 
+  async function changeAvatar(file: File) {
+    if (!['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(file.type)) {
+      notify('仅支持 PNG、JPEG、GIF 与 WebP 图片', 'error')
+      return
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      notify('头像不能超过 5 MB', 'error')
+      return
+    }
+    setAvatarBusy(true)
+    try {
+      const result = await uploadAvatar(file)
+      onUserUpdated(result.user)
+      notify('头像已更新')
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    } finally {
+      setAvatarBusy(false)
+      if (avatarInputRef.current) avatarInputRef.current.value = ''
+    }
+  }
+
+  async function removeAvatar() {
+    setAvatarBusy(true)
+    try {
+      const result = await api.delete<{ user: User }>('/auth/avatar')
+      onUserUpdated(result.user)
+      notify('头像已移除')
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    } finally {
+      setAvatarBusy(false)
+    }
+  }
+
   const locationLocked = Boolean(settings?.has_s3_objects && settings.s3)
   const needsSecret = !settings?.s3?.secret_key_configured
   const s3Ready =
@@ -230,7 +276,7 @@ export function SettingsView({
             <GearSix weight="fill" size={18} />
           </span>
           <h1 className="shrink-0 text-sm font-semibold">设置</h1>
-          <span className="truncate text-xs text-muted-foreground">存储后端、图床与实例配置</span>
+          <span className="truncate text-xs text-muted-foreground">账户、存储后端与实例配置</span>
         </ToolbarCard>
         <ToolbarActions>
           <Button
@@ -267,6 +313,65 @@ export function SettingsView({
               </>
             ) : (
               <>
+                <Card>
+                  <CardHeader>
+                    <CardTitle className="flex items-center gap-2">
+                      <UserCircle weight="duotone" />
+                      个人资料
+                    </CardTitle>
+                    <CardDescription>头像仅用于账户展示，不会出现在云盘文件中。</CardDescription>
+                  </CardHeader>
+                  <CardContent>
+                    <div className="flex flex-wrap items-center gap-4">
+                      <UserAvatar user={user} className="size-16" />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-base font-semibold">{user.username}</div>
+                        <div className="mt-1 text-xs text-muted-foreground">
+                          所有者 · 个人工作台
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {user.avatar_updated_at && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            disabled={avatarBusy}
+                            onClick={() => void removeAvatar()}
+                          >
+                            <Trash data-icon="inline-start" />
+                            <span className="hidden sm:inline">移除</span>
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={avatarBusy}
+                          onClick={() => avatarInputRef.current?.click()}
+                        >
+                          {avatarBusy ? (
+                            <Spinner data-icon="inline-start" />
+                          ) : (
+                            <Camera data-icon="inline-start" />
+                          )}
+                          更换头像
+                        </Button>
+                        <input
+                          ref={avatarInputRef}
+                          type="file"
+                          accept="image/png,image/jpeg,image/gif,image/webp"
+                          className="hidden"
+                          onChange={(event) => {
+                            const file = event.target.files?.[0]
+                            if (file) void changeAvatar(file)
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </CardContent>
+                </Card>
+
                 <Card>
                   <CardHeader>
                     <div className="flex flex-wrap items-start justify-between gap-3">

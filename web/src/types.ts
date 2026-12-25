@@ -5,6 +5,7 @@ export interface User {
   used_bytes: number
   reserved_bytes: number
   created_at: string
+  avatar_updated_at?: string | null
 }
 
 export interface Node {
