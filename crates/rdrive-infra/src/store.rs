@@ -15,7 +15,7 @@ use rdrive_domain::{
     clean_name, media_kind, name_key,
 };
 use sqlx::{
-    Connection, QueryBuilder, Row, Sqlite, SqlitePool, Transaction,
+    QueryBuilder, Row, Sqlite, SqlitePool, Transaction,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 
@@ -50,143 +50,6 @@ impl SqliteStore {
             .execute(&pool)
             .await
             .map_err(database_error)?;
-        let schema_version: Option<String> =
-            sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = 'schema_version'")
-                .fetch_optional(&pool)
-                .await
-                .map_err(database_error)?;
-        let schema_version = schema_version
-            .as_deref()
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(1);
-        if schema_version < 2 {
-            let mut tx = pool.begin().await.map_err(database_error)?;
-            sqlx::raw_sql(include_str!("../../../migrations/0002_vault_and_music.sql"))
-                .execute(&mut *tx)
-                .await
-                .map_err(database_error)?;
-            tx.commit().await.map_err(database_error)?;
-        }
-        if schema_version < 3 {
-            let mut tx = pool.begin().await.map_err(database_error)?;
-            sqlx::raw_sql(include_str!("../../../migrations/0003_upload_dedup.sql"))
-                .execute(&mut *tx)
-                .await
-                .map_err(database_error)?;
-            tx.commit().await.map_err(database_error)?;
-        }
-        if schema_version < 4 {
-            let mut tx = pool.begin().await.map_err(database_error)?;
-            sqlx::raw_sql(include_str!(
-                "../../../migrations/0004_media_derivatives.sql"
-            ))
-            .execute(&mut *tx)
-            .await
-            .map_err(database_error)?;
-            tx.commit().await.map_err(database_error)?;
-        }
-        if schema_version < 5 {
-            let mut tx = pool.begin().await.map_err(database_error)?;
-            sqlx::raw_sql(include_str!("../../../migrations/0005_media_metadata.sql"))
-                .execute(&mut *tx)
-                .await
-                .map_err(database_error)?;
-            tx.commit().await.map_err(database_error)?;
-        }
-        if schema_version < 6 {
-            let mut tx = pool.begin().await.map_err(database_error)?;
-            sqlx::raw_sql(include_str!(
-                "../../../migrations/0006_storage_backends.sql"
-            ))
-            .execute(&mut *tx)
-            .await
-            .map_err(database_error)?;
-            tx.commit().await.map_err(database_error)?;
-        }
-        if schema_version < 7 {
-            let mut tx = pool.begin().await.map_err(database_error)?;
-            sqlx::raw_sql(include_str!("../../../migrations/0007_app_settings.sql"))
-                .execute(&mut *tx)
-                .await
-                .map_err(database_error)?;
-            tx.commit().await.map_err(database_error)?;
-        }
-        if schema_version < 8 {
-            let mut tx = pool.begin().await.map_err(database_error)?;
-            sqlx::raw_sql(include_str!("../../../migrations/0008_imagebed.sql"))
-                .execute(&mut *tx)
-                .await
-                .map_err(database_error)?;
-            tx.commit().await.map_err(database_error)?;
-        }
-        if schema_version < 9 {
-            let mut tx = pool.begin().await.map_err(database_error)?;
-            sqlx::raw_sql(include_str!("../../../migrations/0009_video_posters.sql"))
-                .execute(&mut *tx)
-                .await
-                .map_err(database_error)?;
-            tx.commit().await.map_err(database_error)?;
-        }
-        if schema_version < 10 {
-            let mut connection = pool.acquire().await.map_err(database_error)?;
-            sqlx::query("PRAGMA foreign_keys = OFF")
-                .execute(&mut *connection)
-                .await
-                .map_err(database_error)?;
-            let migration: Result<(), AppError> = async {
-                let mut tx = connection.begin().await.map_err(database_error)?;
-                sqlx::raw_sql(include_str!("../../../migrations/0010_global_files.sql"))
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(database_error)?;
-                tx.commit().await.map_err(database_error)?;
-                let violations = sqlx::query("PRAGMA foreign_key_check")
-                    .fetch_all(&mut *connection)
-                    .await
-                    .map_err(database_error)?;
-                if !violations.is_empty() {
-                    return Err(AppError::Internal(format!(
-                        "数据库迁移后存在 {} 条外键冲突",
-                        violations.len()
-                    )));
-                }
-                Ok(())
-            }
-            .await;
-            let restored = sqlx::query("PRAGMA foreign_keys = ON")
-                .execute(&mut *connection)
-                .await;
-            restored.map_err(database_error)?;
-            migration?;
-        }
-        if schema_version < 11 {
-            let mut tx = pool.begin().await.map_err(database_error)?;
-            sqlx::raw_sql(include_str!(
-                "../../../migrations/0011_hide_imagebed_folder.sql"
-            ))
-            .execute(&mut *tx)
-            .await
-            .map_err(database_error)?;
-            tx.commit().await.map_err(database_error)?;
-        }
-        if schema_version < 12 {
-            let mut tx = pool.begin().await.map_err(database_error)?;
-            sqlx::raw_sql(include_str!(
-                "../../../migrations/0012_live_photo_groups.sql"
-            ))
-            .execute(&mut *tx)
-            .await
-            .map_err(database_error)?;
-            tx.commit().await.map_err(database_error)?;
-        }
-        if schema_version < 13 {
-            let mut tx = pool.begin().await.map_err(database_error)?;
-            sqlx::raw_sql(include_str!("../../../migrations/0013_user_avatars.sql"))
-                .execute(&mut *tx)
-                .await
-                .map_err(database_error)?;
-            tx.commit().await.map_err(database_error)?;
-        }
         Ok(Self { pool })
     }
 
@@ -5384,38 +5247,9 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn storage_backend_migration_defaults_existing_rows_to_local() {
+    async fn consolidated_schema_initializes_fresh_database_idempotently() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("rdrive.db");
-        let options =
-            SqliteConnectOptions::from_str(&format!("sqlite://{}", path.to_string_lossy()))
-                .unwrap()
-                .create_if_missing(true)
-                .foreign_keys(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await
-            .unwrap();
-        for migration in [
-            include_str!("../../../migrations/0001_init.sql"),
-            include_str!("../../../migrations/0002_vault_and_music.sql"),
-            include_str!("../../../migrations/0003_upload_dedup.sql"),
-            include_str!("../../../migrations/0004_media_derivatives.sql"),
-            include_str!("../../../migrations/0005_media_metadata.sql"),
-        ] {
-            sqlx::raw_sql(migration).execute(&pool).await.unwrap();
-        }
-        sqlx::query(
-            "INSERT INTO blobs(id, storage_key, size_bytes, checksum_sha256, ref_count, state, created_at)
-             VALUES ('legacy-blob', 'blobs/legacy', 0, ?, 0, 'active', ?)",
-        )
-        .bind("0".repeat(64))
-        .bind(Utc::now())
-        .execute(&pool)
-        .await
-        .unwrap();
-        pool.close().await;
 
         let store = SqliteStore::connect(&path).await.unwrap();
         let version: String =
@@ -5424,13 +5258,12 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(version, "13");
-        let storage_id: String =
-            sqlx::query_scalar("SELECT storage_id FROM blobs WHERE id = 'legacy-blob'")
-                .fetch_one(store.pool())
-                .await
-                .unwrap();
-        assert_eq!(storage_id, "local");
-        for table in ["blobs", "media_derivatives", "upload_sessions"] {
+        for table in [
+            "blobs",
+            "media_derivatives",
+            "upload_sessions",
+            "user_avatars",
+        ] {
             let column: Option<String> = sqlx::query_scalar(&format!(
                 "SELECT name FROM pragma_table_info('{table}') WHERE name = 'storage_id'"
             ))
@@ -5439,6 +5272,30 @@ mod tests {
             .unwrap();
             assert_eq!(column.as_deref(), Some("storage_id"));
         }
+        for table in ["files", "live_photo_groups", "user_avatars"] {
+            let exists: Option<String> = sqlx::query_scalar(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+            )
+            .bind(table)
+            .fetch_optional(store.pool())
+            .await
+            .unwrap();
+            assert_eq!(exists.as_deref(), Some(table));
+        }
+        store.pool().close().await;
+
+        let reopened = SqliteStore::connect(&path).await.unwrap();
+        let version: String =
+            sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+                .fetch_one(reopened.pool())
+                .await
+                .unwrap();
+        assert_eq!(version, "13");
+        let violations = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(reopened.pool())
+            .await
+            .unwrap();
+        assert!(violations.is_empty());
     }
 
     #[tokio::test]
