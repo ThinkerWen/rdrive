@@ -565,3 +565,180 @@ async fn upload_plan_reuses_content_and_live_photo_finalize_links_image_and_moti
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn protocol_two_snapshot_references_and_device_reconcile_over_http() {
+    let app = app().await;
+    let token = initialize(&app).await;
+    let first_bytes = b"phase-one-photo-a";
+    let second_bytes = b"phase-one-photo-b";
+    let first = upload_file(&app, &token, "a.jpg", "image/jpeg", first_bytes).await;
+    upload_file(&app, &token, "b.jpg", "image/jpeg", second_bytes).await;
+
+    let capabilities =
+        json(request(&app, Method::GET, "/api/v1/capabilities", None, None).await).await;
+    assert_eq!(capabilities["sync_protocol_versions"], json!([1, 2]));
+    assert_eq!(capabilities["pagination"]["nodes"], true);
+    assert_eq!(capabilities["media_references"], true);
+    assert_eq!(capabilities["device_assets"], true);
+
+    let media = json(
+        request(
+            &app,
+            Method::GET,
+            "/api/v1/media?limit=10",
+            Some(&token),
+            None,
+        )
+        .await,
+    )
+    .await;
+    let asset = media["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["primary_node_id"] == first["node"]["id"])
+        .unwrap();
+    let asset_id = asset["asset_id"].as_str().unwrap();
+
+    let session = json(
+        request(
+            &app,
+            Method::POST,
+            "/api/v1/devices/register",
+            Some(&token),
+            Some(json!({
+                "name": "Protocol Phone",
+                "platform": "android",
+                "app_version": "0.3.0"
+            })),
+        )
+        .await,
+    )
+    .await;
+    let device_token = session["token"].as_str().unwrap();
+
+    let page = json(
+        request(
+            &app,
+            Method::GET,
+            "/api/v1/devices/sync/bootstrap?protocol=2&limit=1",
+            Some(device_token),
+            None,
+        )
+        .await,
+    )
+    .await;
+    let snapshot_id = page["snapshot_id"].as_str().unwrap();
+    assert_eq!(page["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(page["has_more"], true);
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let next = json(
+        request(
+            &app,
+            Method::GET,
+            &format!(
+                "/api/v1/devices/sync/bootstrap?protocol=2&limit=1&snapshot_id={snapshot_id}&cursor={cursor}"
+            ),
+            Some(device_token),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(next["nodes"].as_array().unwrap().len(), 1);
+    assert_ne!(
+        next["nodes"][0]["id"], page["nodes"][0]["id"],
+        "frozen snapshot pages must not repeat nodes"
+    );
+
+    let checksum = hex::encode(Sha256::digest(first_bytes));
+    let reconciled = json(
+        request(
+            &app,
+            Method::POST,
+            "/api/v1/devices/assets/reconcile",
+            Some(device_token),
+            Some(json!({
+                "assets": [{
+                    "library_id": "library-a",
+                    "local_asset_id": "local-1",
+                    "checksum_sha256": checksum,
+                    "size_bytes": first_bytes.len(),
+                    "live_photo": false
+                }]
+            })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(reconciled["results"][0]["status"], "uploaded");
+    assert_eq!(reconciled["results"][0]["asset_id"], asset_id);
+
+    let references = json(
+        request(
+            &app,
+            Method::GET,
+            &format!("/api/v1/media/{asset_id}/references"),
+            Some(&token),
+            None,
+        )
+        .await,
+    )
+    .await;
+    let node_id = references["references"][0]["node_id"].as_str().unwrap();
+    let trashed = json(
+        request(
+            &app,
+            Method::POST,
+            "/api/v1/media/batch/trash",
+            Some(&token),
+            Some(json!({
+                "items": [{
+                    "asset_id": asset_id,
+                    "revision": references["revision"],
+                    "node_ids": [node_id]
+                }]
+            })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(trashed["results"][0]["status"], "applied");
+
+    let mutation = json!({
+        "mutations": [{
+            "mutation_id": "offline-1",
+            "operation": "create_folder",
+            "node_id": "offline-folder-1",
+            "name": "Offline"
+        }]
+    });
+    let first_result = json(
+        request(
+            &app,
+            Method::POST,
+            "/api/v1/devices/sync/mutations?protocol=2",
+            Some(device_token),
+            Some(mutation.clone()),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(first_result["results"][0]["status"], "applied");
+    assert_eq!(first_result["results"][0]["replayed"], false);
+    let replay = json(
+        request(
+            &app,
+            Method::POST,
+            "/api/v1/devices/sync/mutations?protocol=2",
+            Some(device_token),
+            Some(mutation),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(replay["results"][0]["status"], "applied");
+    assert_eq!(replay["results"][0]["replayed"], true);
+    assert_eq!(replay["results"][0]["node"]["id"], "offline-folder-1");
+}

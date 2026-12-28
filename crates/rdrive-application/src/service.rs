@@ -342,6 +342,12 @@ impl DriveService {
             .ok_or(AppError::Unauthorized)
     }
 
+    pub async fn session_active(&self, owner_id: &str, token: &str) -> Result<bool, AppError> {
+        self.store
+            .session_active(owner_id, &token_hash(token), self.clock.now())
+            .await
+    }
+
     pub async fn logout(&self, token: &str) -> Result<(), AppError> {
         let hash = token_hash(token);
         let now = self.clock.now();
@@ -652,10 +658,75 @@ impl DriveService {
     ) -> Result<Vec<Node>, AppError> {
         let mut nodes = self
             .store
-            .list_nodes(owner_id, space, parent_id, kind, query, false)
+            .list_nodes(owner_id, space, parent_id, kind, query, false, None)
             .await?;
         nodes.retain(|node| !node.name.starts_with('.'));
         Ok(nodes)
+    }
+
+    pub async fn nodes_page(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        parent_id: Option<&str>,
+        kind: Option<NodeKind>,
+        query: Option<&str>,
+        mut page: crate::DirectoryPage,
+    ) -> Result<crate::DirectoryResult, AppError> {
+        page.limit = page.limit.clamp(1, 500);
+        let mut items = self
+            .store
+            .list_nodes(
+                owner_id,
+                space,
+                parent_id,
+                kind.clone(),
+                query,
+                false,
+                Some(&page),
+            )
+            .await?;
+        let has_more = items.len() > page.limit as usize;
+        items.truncate(page.limit as usize);
+        let next_cursor = if has_more {
+            let node = items.last().expect("positive page size");
+            let key = match page.sort.as_str() {
+                "created_at" => node
+                    .created_at
+                    .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+                "updated_at" => node
+                    .updated_at
+                    .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+                "size" => node.size_bytes.to_string(),
+                _ => rdrive_domain::name_key(&node.name),
+            };
+            let scope = format!(
+                "{:?}",
+                (
+                    owner_id,
+                    space,
+                    parent_id,
+                    kind,
+                    query,
+                    &page.sort,
+                    page.descending
+                )
+            );
+            let data = serde_json::json!([
+                hex::encode(Sha256::digest(scope)),
+                i64::from(node.kind == NodeKind::File),
+                key,
+                node.id
+            ]);
+            Some(format!("v1.{}", hex::encode(data.to_string())))
+        } else {
+            None
+        };
+        Ok(crate::DirectoryResult {
+            items,
+            has_more,
+            next_cursor,
+        })
     }
 
     pub async fn list_snippets(&self, owner_id: &str) -> Result<Vec<Node>, AppError> {
@@ -668,6 +739,7 @@ impl DriveService {
                 Some(NodeKind::File),
                 None,
                 true,
+                None,
             )
             .await?;
         nodes.retain(|node| !node.name.starts_with('.'));
@@ -710,6 +782,22 @@ impl DriveService {
             .await
     }
 
+    pub async fn update_node(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        name: Option<&str>,
+        parent_id: Option<Option<&str>>,
+    ) -> Result<Node, AppError> {
+        if name.is_none() && parent_id.is_none() {
+            return self.get_node(owner_id, space, node_id).await;
+        }
+        self.store
+            .update_node(owner_id, space, node_id, name, parent_id, self.clock.now())
+            .await
+    }
+
     pub async fn rename_node(
         &self,
         owner_id: &str,
@@ -717,9 +805,7 @@ impl DriveService {
         node_id: &str,
         name: &str,
     ) -> Result<Node, AppError> {
-        let _ = self.get_node(owner_id, space, node_id).await?;
-        self.store
-            .rename_node(owner_id, node_id, &clean_name(name), self.clock.now())
+        self.update_node(owner_id, space, node_id, Some(name), None)
             .await
     }
 
@@ -730,9 +816,7 @@ impl DriveService {
         node_id: &str,
         parent_id: Option<&str>,
     ) -> Result<Node, AppError> {
-        let _ = self.get_node(owner_id, space, node_id).await?;
-        self.store
-            .move_node(owner_id, node_id, parent_id, self.clock.now())
+        self.update_node(owner_id, space, node_id, None, Some(parent_id))
             .await
     }
 
@@ -988,6 +1072,18 @@ impl DriveService {
         input: UploadLookupInput,
         policy: UploadConflictPolicy,
     ) -> Result<UploadFinalizeResult, AppError> {
+        self.instant_upload_checked(owner_id, space, input, policy, None)
+            .await
+    }
+
+    pub async fn instant_upload_checked(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        input: UploadLookupInput,
+        policy: UploadConflictPolicy,
+        expected: Option<(&str, i64)>,
+    ) -> Result<UploadFinalizeResult, AppError> {
         if input.size_bytes <= 0 {
             return Err(AppError::BadRequest("文件大小无效".to_string()));
         }
@@ -1008,6 +1104,7 @@ impl DriveService {
                 input.size_bytes,
                 &checksum,
                 policy,
+                expected,
                 self.clock.now(),
                 max,
             )
@@ -1020,6 +1117,18 @@ impl DriveService {
         space: NodeSpace,
         session_id: &str,
         policy: UploadConflictPolicy,
+    ) -> Result<UploadFinalizeResult, AppError> {
+        self.complete_upload_checked(owner_id, space, session_id, policy, None)
+            .await
+    }
+
+    pub async fn complete_upload_checked(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        session_id: &str,
+        policy: UploadConflictPolicy,
+        expected: Option<(&str, i64)>,
     ) -> Result<UploadFinalizeResult, AppError> {
         let upload = self.upload_session(owner_id, space, session_id).await?;
         if upload.state == "completed" {
@@ -1066,7 +1175,14 @@ impl DriveService {
         };
         let result = self
             .store
-            .finalize_upload(owner_id, session_id, &blob, policy, self.clock.now())
+            .finalize_upload(
+                owner_id,
+                session_id,
+                &blob,
+                policy,
+                expected,
+                self.clock.now(),
+            )
             .await;
         match result {
             Ok(result) => {
@@ -1299,6 +1415,7 @@ impl DriveService {
                 Some(NodeKind::Folder),
                 Some(name),
                 false,
+                None,
             )
             .await?
             .into_iter()
@@ -1714,6 +1831,21 @@ impl DriveService {
         self.store.list_media(owner_id, &filter).await
     }
 
+    pub async fn media_timeline(
+        &self,
+        owner_id: &str,
+        kind: &str,
+        timezone: &str,
+        month: Option<&str>,
+    ) -> Result<Vec<crate::TimelineBucket>, AppError> {
+        if !matches!(kind, "photo" | "video" | "music") {
+            return Err(AppError::BadRequest("无效的媒体类型".into()));
+        }
+        self.store
+            .media_timeline(owner_id, kind, timezone, month)
+            .await
+    }
+
     pub async fn list_media_page(
         &self,
         owner_id: &str,
@@ -1739,13 +1871,30 @@ impl DriveService {
         offset: i64,
         limit: i64,
     ) -> Result<MediaPage, AppError> {
+        self.media_cursor_page(owner_id, filter, offset, None, limit, false)
+            .await
+    }
+
+    pub async fn media_cursor_page(
+        &self,
+        owner_id: &str,
+        filter: &MediaSearchFilter,
+        offset: i64,
+        after: Option<&str>,
+        limit: i64,
+        keyset: bool,
+    ) -> Result<MediaPage, AppError> {
         let offset = offset.max(0);
         let limit = limit.clamp(1, 200);
-        let (items, has_more) = self
+        let (items, has_more, cursor) = self
             .store
-            .list_media_page(owner_id, filter, offset, limit)
+            .list_media_page(owner_id, filter, offset, after, limit)
             .await?;
-        let next_cursor = has_more.then(|| (offset + items.len() as i64).to_string());
+        let next_cursor = if keyset {
+            if has_more { cursor } else { None }
+        } else {
+            has_more.then(|| (offset + items.len() as i64).to_string())
+        };
         Ok(MediaPage {
             items,
             next_cursor,
@@ -2103,18 +2252,57 @@ impl DriveService {
         let jobs = self.store.claim_media_jobs(limit, self.clock.now()).await?;
         let mut completed = 0;
         for job in jobs {
-            match self.process_media_job(&job).await {
+            let store = Arc::clone(&self.store);
+            let clock = Arc::clone(&self.clock);
+            let job_id = job.job_id.clone();
+            let lease_token = job.lease_token.clone();
+            let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+            let heartbeat = tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+                interval.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = interval.tick() => {
+                            match store
+                                .renew_job_lease(
+                                    &job_id,
+                                    &lease_token,
+                                    900,
+                                    clock.now(),
+                                )
+                                .await
+                            {
+                                Ok(true) => {}
+                                Ok(false) => break,
+                                Err(error) => {
+                                    tracing::warn!(%error, %job_id, "媒体任务续租失败");
+                                }
+                            }
+                        }
+                        _ = &mut cancel_rx => break,
+                    }
+                }
+            });
+            let outcome = self.process_media_job(&job).await;
+            let _ = cancel_tx.send(());
+            let _ = heartbeat.await;
+            match outcome {
                 Ok(()) => completed += 1,
                 Err(error) => {
                     tracing::warn!(%error, asset_id = %job.asset_id, "媒体处理失败");
                     let _ = self
                         .store
                         .fail_media_processing(
-                            &job.asset_id,
-                            &job.node_version_id,
-                            job.attempt,
-                            "failed",
-                            &error.to_string(),
+                            &crate::models::MediaJobFailure {
+                                job_id: job.job_id.clone(),
+                                lease_token: job.lease_token.clone(),
+                                retryable: matches!(error, AppError::Internal(_)),
+                                asset_id: job.asset_id.clone(),
+                                node_version_id: job.node_version_id.clone(),
+                                attempt: job.attempt,
+                                status: "failed".to_string(),
+                                error: error.to_string(),
+                            },
                             self.clock.now(),
                         )
                         .await;
@@ -2223,6 +2411,8 @@ impl DriveService {
             .any(|derivative| derivative.profile == "motion_preview");
         let completed = CompletedMediaProcessing {
             asset_id: job.asset_id.clone(),
+            job_id: job.job_id.clone(),
+            lease_token: job.lease_token.clone(),
             owner_id: job.owner_id.clone(),
             node_id: job.primary_file_id.clone(),
             node_version_id: job.node_version_id.clone(),
@@ -2281,6 +2471,32 @@ impl DriveService {
             .collect::<String>();
         self.store
             .create_collection(owner_id, &new_id(), &name, &description, self.clock.now())
+            .await
+    }
+
+    pub async fn asset_references(
+        &self,
+        owner: &str,
+        asset: &str,
+    ) -> Result<crate::AssetReferences, AppError> {
+        self.store.asset_references(owner, asset).await
+    }
+    pub async fn trash_asset(
+        &self,
+        owner: &str,
+        input: &crate::AssetTrash,
+    ) -> Result<Vec<Node>, AppError> {
+        self.store.trash_asset(owner, input, self.clock.now()).await
+    }
+    pub async fn collection_asset(
+        &self,
+        owner: &str,
+        collection: &str,
+        asset: &str,
+        add: bool,
+    ) -> Result<(), AppError> {
+        self.store
+            .collection_asset(owner, collection, asset, add, self.clock.now())
             .await
     }
 
@@ -2407,6 +2623,7 @@ impl DriveService {
             .replace_file_version(
                 owner_id,
                 node_id,
+                current.node.version,
                 &current.node.mime_type,
                 &blob,
                 self.clock.now(),
@@ -2565,6 +2782,25 @@ impl DriveService {
         })
     }
 
+    pub async fn sync_bootstrap_page(
+        &self,
+        device: &Device,
+        snapshot_id: Option<&str>,
+        cursor: Option<&str>,
+        limit: i64,
+    ) -> Result<crate::SnapshotPage, AppError> {
+        self.store
+            .sync_snapshot_page(
+                &device.owner_id,
+                &device.id,
+                snapshot_id,
+                cursor,
+                limit.clamp(1, 500),
+                self.clock.now(),
+            )
+            .await
+    }
+
     pub async fn sync_delta(
         &self,
         device: &Device,
@@ -2575,14 +2811,18 @@ impl DriveService {
             return Err(AppError::BadRequest("同步游标无效".to_string()));
         }
         let limit = limit.clamp(1, 1000);
-        let changes = self
+        let (changes, high_water) = self
             .store
             .sync_changes(&device.owner_id, after, limit + 1)
             .await?
             .ok_or_else(|| AppError::ResyncRequired("同步游标已过期".to_string()))?;
         let has_more = changes.len() as i64 > limit;
         let changes = changes.into_iter().take(limit as usize).collect::<Vec<_>>();
-        let cursor = changes.last().map_or(after, |change| change.seq);
+        let cursor = if has_more {
+            changes.last().map_or(after, |change| change.seq)
+        } else {
+            high_water
+        };
         Ok(SyncDelta {
             cursor,
             changes,
@@ -2595,24 +2835,73 @@ impl DriveService {
         device: &Device,
         mutations: &[SyncMutation],
     ) -> Result<Vec<SyncApplyResult>, AppError> {
+        Ok(self
+            .sync_results(device, mutations, false)
+            .await?
+            .into_iter()
+            .map(|(result, _)| result)
+            .collect())
+    }
+
+    pub async fn sync_results(
+        &self,
+        device: &Device,
+        mutations: &[SyncMutation],
+        v2: bool,
+    ) -> Result<Vec<(SyncApplyResult, bool)>, AppError> {
         if mutations.len() > 200 {
             return Err(AppError::BadRequest(
                 "单批同步命令不能超过 200 条".to_string(),
             ));
         }
         let now = self.clock.now();
-        let mut results = Vec::with_capacity(mutations.len());
         for mutation in mutations {
             if mutation.mutation_id.trim().is_empty() {
                 return Err(AppError::BadRequest("mutation_id 不能为空".to_string()));
             }
+        }
+        let mut results = Vec::with_capacity(mutations.len());
+        for mutation in mutations {
             results.push(
                 self.store
-                    .apply_sync_mutation(&device.owner_id, &device.id, mutation, now)
+                    .apply_sync_mutation(&device.owner_id, &device.id, mutation, v2, now)
                     .await?,
             );
         }
         Ok(results)
+    }
+
+    pub async fn reconcile_device_assets(
+        &self,
+        device: &Device,
+        assets: &[crate::DeviceAssetInput],
+    ) -> Result<Vec<crate::DeviceAssetStatus>, AppError> {
+        if assets.len() > 500 {
+            return Err(AppError::BadRequest(
+                "单次设备资产核对不能超过 500 条".to_string(),
+            ));
+        }
+        for asset in assets {
+            if asset.local_asset_id.trim().is_empty() {
+                return Err(AppError::BadRequest("local_asset_id 不能为空".to_string()));
+            }
+            if asset.checksum_sha256.len() != 64
+                || !asset
+                    .checksum_sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(AppError::BadRequest(
+                    "checksum_sha256 必须是 64 位十六进制字符串".to_string(),
+                ));
+            }
+            if asset.size_bytes < 0 {
+                return Err(AppError::BadRequest("size_bytes 不能为负数".to_string()));
+            }
+        }
+        self.store
+            .reconcile_device_assets(&device.owner_id, &device.id, assets, self.clock.now())
+            .await
     }
 
     pub async fn cleanup(&self) -> Result<CleanupReport, AppError> {
@@ -2637,6 +2926,32 @@ impl DriveService {
         report.orphan_object_keys.clear();
         report.expired_upload_ids.clear();
         Ok(report)
+    }
+
+    pub async fn list_jobs(
+        &self,
+        state: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<crate::models::JobRecord>, AppError> {
+        self.store.list_jobs(state, limit, offset).await
+    }
+
+    pub async fn retry_job(&self, job_id: &str) -> Result<bool, AppError> {
+        self.store.retry_job(job_id, self.clock.now()).await
+    }
+
+    pub async fn latest_event_seq(&self, owner_id: &str) -> Result<i64, AppError> {
+        self.store.latest_event_seq(owner_id).await
+    }
+
+    pub async fn events_after(
+        &self,
+        owner_id: &str,
+        after: i64,
+        limit: i64,
+    ) -> Result<Vec<crate::models::ServerEvent>, AppError> {
+        self.store.events_after(owner_id, after, limit).await
     }
 }
 

@@ -32,6 +32,8 @@ import { api, uploadFile } from '@/api'
 import { EmptyState } from '@/components/EmptyState'
 import { IconAction } from '@/components/IconAction'
 import { Modal } from '@/components/Modal'
+import { MediaTimeline, type TimelinePeriod } from '@/components/MediaTimeline'
+import { useMediaGrid } from '@/lib/use-media-grid'
 import { OsmMap } from '@/components/OsmMap'
 import { PlyrMedia } from '@/components/PlyrMedia'
 import {
@@ -65,9 +67,11 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Spinner } from '@/components/ui/spinner'
 import { Textarea } from '@/components/ui/textarea'
 import { uploadDropHandlers } from '@/lib/upload-drop'
+import { useServerEvents } from '@/lib/server-events'
 import { cn } from '@/lib/utils'
 import { t } from '@/i18n'
 import type {
+  AssetReferences,
   Collection,
   MediaAsset,
   MediaMetadata,
@@ -142,6 +146,22 @@ interface GalleryViewProps {
   kind: MediaKind
 }
 
+interface MediaPage {
+  items: MediaAsset[]
+  next_cursor?: string | null
+  has_more?: boolean
+}
+
+function mediaPage(kind: MediaKind, period: TimelinePeriod | null, cursor?: string | null) {
+  const query = new URLSearchParams({ kind, limit: '100' })
+  if (period) {
+    query.set('from', period.from)
+    query.set('to', period.to)
+  }
+  if (cursor) query.set('cursor', cursor)
+  return api.get<MediaPage>(`/media?${query}`)
+}
+
 export function GalleryView({ notify, kind }: GalleryViewProps) {
   const baseConfig = MEDIA_CONFIG[kind]
   const config = {
@@ -159,6 +179,7 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
   const [media, setMedia] = useState<MediaAsset[]>([])
   const [collections, setCollections] = useState<Collection[]>([])
   const [activeCollection, setActiveCollection] = useState<string | null>(null)
+  const [period, setPeriod] = useState<TimelinePeriod | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [loading, setLoading] = useState(true)
   const [uploading, setUploading] = useState('')
@@ -172,6 +193,15 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
   const [collectionName, setCollectionName] = useState('')
   const [description, setDescription] = useState('')
   const [reload, setReload] = useState(0)
+  const [nextCursor, setNextCursor] = useState<string | null>(null)
+  const [hasMore, setHasMore] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [trashDialog, setTrashDialog] = useState<{
+    asset: MediaAsset
+    references: AssetReferences
+  } | null>(null)
+  const [trashSelection, setTrashSelection] = useState<Set<string>>(new Set())
+  const [trashBusy, setTrashBusy] = useState(false)
   const [preview, setPreview] = useState<MediaAsset | null>(null)
   const [playing, setPlaying] = useState<MediaAsset | null>(null)
   const [isPlaying, setIsPlaying] = useState(false)
@@ -179,57 +209,142 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
   const [duration, setDuration] = useState(0)
   const fileInput = useRef<HTMLInputElement>(null)
   const audioRef = useRef<HTMLAudioElement>(null)
+  const loadedScope = useRef<string | null>(null)
+  const loadedWindow = useRef<{ count: number; lastId?: string }>({ count: 0 })
+  const pageRequest = useRef(0)
+  const refreshing = useRef(false)
+  const refreshPending = useRef(false)
+  const grid = useRef<HTMLDivElement>(null)
+  const scope = JSON.stringify([kind, activeCollection, period?.from, period?.to])
+  const virtual = useMediaGrid(grid, loading || kind === 'music' ? 0 : media.length, scope)
+  const moreButton = useRef<HTMLButtonElement>(null)
+  const loadNext = useRef(loadMore)
+  loadNext.current = loadMore
+
+  useEffect(() => {
+    if (!hasMore || loading || loadingMore || activeCollection || !moreButton.current || !grid.current) return
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) void loadNext.current()
+    }, { root: grid.current, rootMargin: '0px 0px 320px' })
+    observer.observe(moreButton.current)
+    return () => observer.disconnect()
+  }, [hasMore, loading, loadingMore, activeCollection, nextCursor])
+
+  function selectCollection(id: string | null) {
+    setPeriod(null)
+    setActiveCollection(id)
+  }
+  const anchor = useRef<{ id: string; top: number } | null>(null)
+
+  useServerEvents(
+    ['node', 'media_asset', 'collection', 'collection_asset'],
+    () => {
+      if (refreshing.current || loadingMore) refreshPending.current = true
+      else setReload((value) => value + 1)
+    },
+    180,
+    (event) => {
+      if (event.kind === 'node') {
+        if (event.payload.space && event.payload.space !== 'default') return false
+        return event.payload.kind !== 'folder' || event.payload.op !== 'insert'
+      }
+      if (event.kind === 'media_asset') return event.payload.asset_kind === kind
+      return config.supportsCollections
+    },
+  )
+
+  useLayoutEffect(() => {
+    const previous = anchor.current
+    anchor.current = null
+    if (!previous || !grid.current) return
+    const item = grid.current.querySelector<HTMLElement>(`[data-asset-id="${CSS.escape(previous.id)}"]`)
+    if (item) grid.current.scrollTop += item.getBoundingClientRect().top - previous.top
+  }, [media])
 
   useEffect(() => {
     let active = true
-    async function load() {
+    const reset = loadedScope.current !== scope
+    const { count, lastId } = reset ? { count: 0, lastId: undefined } : loadedWindow.current
+    const target = Math.max(100, count)
+    pageRequest.current++
+    setLoadingMore(false)
+    refreshing.current = true
+    refreshPending.current = false
+    if (reset) {
+      if (grid.current) grid.current.scrollTop = 0
+      setMedia([])
+      setNextCursor(null)
+      setHasMore(false)
       setLoading(true)
+      setSelected(new Set())
+    }
+    async function refreshPages() {
+      let page = await mediaPage(kind, period)
+      const items = [...page.items]
+      const ids = new Set(items.map((item) => item.id))
+      while (active && page.next_cursor && items.length < target) {
+        page = await mediaPage(kind, period, page.next_cursor)
+        for (const item of page.items) {
+          if (!ids.has(item.id)) items.push(item)
+          ids.add(item.id)
+        }
+      }
+      if (active && page.next_cursor && lastId && !ids.has(lastId)) {
+        page = await mediaPage(kind, period, page.next_cursor)
+        items.push(...page.items.filter((item) => !ids.has(item.id)))
+      }
+      return { ...page, items }
+    }
+    async function load() {
       try {
-        const [mediaResult, collectionResult, itemsResult] = await Promise.all([
-          api.get<{ items: MediaAsset[] }>(`/media?kind=${kind}`),
+        const [mediaResult, collectionResult] = await Promise.all([
+          config.supportsCollections && activeCollection
+            ? api.get<MediaPage>(`/collections/${activeCollection}/items`)
+            : refreshPages(),
           config.supportsCollections
             ? api.get<{ items: Collection[] }>('/collections')
             : Promise.resolve(null),
-          config.supportsCollections && activeCollection
-            ? api.get<{ items: MediaAsset[] }>(`/collections/${activeCollection}/items`)
-            : Promise.resolve(null),
         ])
         if (!active) return
-        setMedia(itemsResult?.items ?? mediaResult.items)
+        if (!reset && grid.current && grid.current.scrollTop > 0) {
+          const bounds = grid.current.getBoundingClientRect()
+          const visible = Array.from(grid.current.querySelectorAll<HTMLElement>('[data-asset-id]'))
+            .find((item) => {
+              const rect = item.getBoundingClientRect()
+              return rect.bottom > bounds.top && rect.right > bounds.left + bounds.width / 2
+            })
+          if (visible?.dataset.assetId) {
+            anchor.current = { id: visible.dataset.assetId, top: visible.getBoundingClientRect().top }
+          }
+        }
+        loadedScope.current = scope
+        loadedWindow.current = {
+          count: mediaResult.items.length,
+          lastId: mediaResult.items.at(-1)?.id,
+        }
+        setMedia(mediaResult.items)
+        setNextCursor(mediaResult.next_cursor ?? null)
+        setHasMore(Boolean(mediaResult.has_more))
         if (collectionResult) setCollections(collectionResult.items)
-        setSelected(new Set())
+        if (!mediaResult.has_more) {
+          const present = new Set(mediaResult.items.map((item) => item.id))
+          setSelected((current) => new Set([...current].filter((id) => present.has(id))))
+        }
       } catch (cause) {
         if (active) notify(errorMessage(cause), 'error')
       } finally {
-        if (active) setLoading(false)
+        if (active) {
+          refreshing.current = false
+          setLoading(false)
+          if (refreshPending.current) setReload((value) => value + 1)
+        }
       }
     }
     void load()
     return () => {
       active = false
     }
-  }, [activeCollection, config.supportsCollections, kind, reload])
-
-  useEffect(() => {
-    if (
-      !media.some(
-        (asset) => asset.processing_status === 'pending' || asset.processing_status === 'processing',
-      )
-    ) {
-      return
-    }
-    const timer = window.setTimeout(async () => {
-      try {
-        const result = config.supportsCollections && activeCollection
-          ? await api.get<{ items: MediaAsset[] }>(`/collections/${activeCollection}/items`)
-          : await api.get<{ items: MediaAsset[] }>(`/media?kind=${kind}`)
-        setMedia(result.items)
-      } catch {
-        // The next visible refresh will surface a persistent error.
-      }
-    }, 1000)
-    return () => window.clearTimeout(timer)
-  }, [activeCollection, config.supportsCollections, kind, media])
+  }, [activeCollection, config.supportsCollections, kind, reload, period, scope])
 
   useEffect(() => {
     if (!preview) return
@@ -284,7 +399,7 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
       setCreating(false)
       setCollectionName('')
       setDescription('')
-      setActiveCollection(collection.id)
+      selectCollection(collection.id)
       setReload((value) => value + 1)
       notify('集合已创建')
     } catch (cause) {
@@ -298,9 +413,9 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
       notify('先选择要加入集合的照片', 'error')
       return
     }
-    for (const nodeId of ids) {
+    for (const assetId of ids) {
       try {
-        await api.post(`/collections/${collectionId}/items`, { node_id: nodeId })
+        await api.put(`/collections/${collectionId}/assets/${encodeURIComponent(assetId)}`)
       } catch (cause) {
         notify(errorMessage(cause), 'error')
       }
@@ -310,10 +425,10 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
     notify(`已将 ${ids.length} 项加入集合`)
   }
 
-  async function removeItem(nodeId: string) {
+  async function removeItem(assetId: string) {
     if (!activeCollection) return
     try {
-      await api.delete(`/collections/${activeCollection}/items/${nodeId}`)
+      await api.delete(`/collections/${activeCollection}/assets/${encodeURIComponent(assetId)}`)
       setReload((value) => value + 1)
       notify('已从集合移除，原文件保持不变')
     } catch (cause) {
@@ -321,30 +436,84 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
     }
   }
 
-  async function moveToTrash(nodeId: string) {
+  async function loadMore() {
+    if (!nextCursor || loadingMore || refreshing.current) return
+    const request = ++pageRequest.current
+    setLoadingMore(true)
     try {
-      await api.delete(`/nodes/${nodeId}`)
-      setSelected((previous) => {
-        const next = new Set(previous)
-        next.delete(nodeId)
-        return next
-      })
-      if (playing?.primary_file_id === nodeId) {
-        setPlaying(null)
-        setIsPlaying(false)
+      const result = await mediaPage(kind, period, nextCursor)
+      if (request !== pageRequest.current) return
+      loadedWindow.current = {
+        count: loadedWindow.current.count + result.items.length,
+        lastId: result.items.at(-1)?.id,
       }
-      setReload((value) => value + 1)
-      notify('已移入回收站')
+      setMedia((current) => {
+        const ids = new Set(current.map((asset) => asset.id))
+        return [...current, ...result.items.filter((asset) => !ids.has(asset.id))]
+      })
+      setNextCursor(result.next_cursor ?? null)
+      setHasMore(Boolean(result.has_more))
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    } finally {
+      if (request === pageRequest.current) {
+        setLoadingMore(false)
+        if (refreshPending.current) setReload((value) => value + 1)
+      }
+    }
+  }
+
+  async function openTrash(asset: MediaAsset) {
+    try {
+      const references = await api.get<AssetReferences>(`/media/${asset.id}/references`)
+      setTrashDialog({ asset, references })
+      setTrashSelection(new Set(references.references.map((item) => item.node_id)))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     }
   }
 
-  function toggleSelected(nodeId: string, checked: boolean) {
+  async function confirmTrash() {
+    if (!trashDialog || trashSelection.size === 0 || trashBusy) return
+    setTrashBusy(true)
+    try {
+      const response = await api.post<{
+        results: Array<{ asset_id: string; status: string; code?: string; message?: string }>
+      }>('/media/batch/trash', {
+        items: [
+          {
+            asset_id: trashDialog.asset.id,
+            revision: trashDialog.references.revision,
+            node_ids: [...trashSelection],
+          },
+        ],
+      })
+      const result = response.results[0]
+      if (!result || result.status !== 'applied') {
+        notify(result?.message ?? '移入回收站失败', 'error')
+        return
+      }
+      if (playing?.id === trashDialog.asset.id) {
+        setPlaying(null)
+        setIsPlaying(false)
+      }
+      if (preview?.id === trashDialog.asset.id) setPreview(null)
+      setTrashDialog(null)
+      setTrashSelection(new Set())
+      setReload((value) => value + 1)
+      notify('已移入回收站')
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    } finally {
+      setTrashBusy(false)
+    }
+  }
+
+  function toggleSelected(assetId: string, checked: boolean) {
     setSelected((previous) => {
       const next = new Set(previous)
-      if (checked) next.add(nodeId)
-      else next.delete(nodeId)
+      if (checked) next.add(assetId)
+      else next.delete(assetId)
       return next
     })
   }
@@ -574,7 +743,7 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
                           <ContextMenuSeparator />
                           <ContextMenuItem
                             variant="destructive"
-                            onSelect={() => void moveToTrash(asset.primary_file_id)}
+                            onSelect={() => void openTrash(asset)}
                           >
                             <Trash data-icon="inline-start" />
                             移入回收站
@@ -656,7 +825,7 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
                       ? 'bg-accent font-medium text-accent-foreground'
                       : 'hover:bg-muted',
                   )}
-                  onClick={() => setActiveCollection(null)}
+                  onClick={() => selectCollection(null)}
                 >
                   <Images
                     weight={activeCollection === null ? 'fill' : 'regular'}
@@ -677,7 +846,7 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
                           ? 'bg-accent font-medium text-accent-foreground'
                           : 'hover:bg-muted',
                       )}
-                      onClick={() => setActiveCollection(collection.id)}
+                      onClick={() => selectCollection(collection.id)}
                     >
                       <FolderOpen
                         weight="fill"
@@ -701,10 +870,17 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
                 <h2 className="truncate text-sm font-medium">
                   {showAside ? (activeName ?? '全部照片') : `全部${config.title}`}
                 </h2>
-                <span className="shrink-0 text-xs text-muted-foreground">{media.length} 个项目</span>
+                <div className="flex shrink-0 items-center gap-2">
+                  {!activeCollection && (
+                    <MediaTimeline kind={kind} value={period} onChange={setPeriod} revision={reload} />
+                  )}
+                  <span className="hidden text-xs tabular-nums text-muted-foreground sm:inline">
+                    {media.length}{hasMore ? '+' : ''} 个项目
+                  </span>
+                </div>
               </div>
 
-              <div className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto p-3 sm:p-4">
+              <div ref={grid} className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto p-3 sm:p-4 [overflow-anchor:none]">
                 {media.length === 0 ? (
                   <EmptyState
                     icon={showAside && activeCollection ? FolderOpen : KindIcon}
@@ -715,7 +891,7 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
                         : config.emptyDescription
                     }
                     action={showAside && activeCollection ? (
-                      <Button variant="outline" size="sm" onClick={() => setActiveCollection(null)}>
+                      <Button variant="outline" size="sm" onClick={() => selectCollection(null)}>
                         查看全部照片
                       </Button>
                     ) : (
@@ -726,20 +902,24 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
                     )}
                   />
                 ) : (
-                  <div
-                    className={cn(
-                      'grid gap-3',
-                      kind === 'video'
-                        ? 'grid-cols-1 sm:grid-cols-2 xl:grid-cols-3'
-                        : 'grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5',
-                    )}
-                  >
-                    {media.map((asset) => {
-                      const isSelected = selected.has(asset.primary_file_id)
+                  <>
+                    <div
+                      ref={virtual.rows}
+                      style={virtual.style}
+                      className={cn(
+                        'grid gap-3',
+                        kind === 'video'
+                          ? 'grid-cols-1 sm:grid-cols-2 xl:grid-cols-3'
+                          : 'grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5',
+                      )}
+                    >
+                      {media.slice(virtual.start, virtual.end).map((asset) => {
+                      const isSelected = selected.has(asset.id)
                       return (
                         <ContextMenu key={asset.id}>
                           <ContextMenuTrigger asChild>
                             <article
+                              data-asset-id={asset.id}
                               className={cn(
                                 'group overflow-hidden rounded-xl border bg-card transition-all',
                                 isSelected
@@ -778,7 +958,7 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
                                   <div className="absolute left-2 top-2">
                                     <Checkbox
                                       checked={isSelected}
-                                      onCheckedChange={(checked) => toggleSelected(asset.primary_file_id, checked === true)}
+                                      onCheckedChange={(checked) => toggleSelected(asset.id, checked === true)}
                                       aria-label={isSelected ? `取消选择 ${asset.name}` : `选择 ${asset.name}`}
                                       className="rounded-full border-border bg-background/85 shadow-sm data-checked:border-primary"
                                     />
@@ -793,7 +973,7 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
                                   <IconAction
                                     label="从集合移除"
                                     className="absolute right-2 top-2 bg-background/85 shadow-sm backdrop-blur hover:bg-background"
-                                    onClick={() => void removeItem(asset.primary_file_id)}
+                                    onClick={() => void removeItem(asset.id)}
                                   >
                                     <Trash />
                                   </IconAction>
@@ -831,7 +1011,7 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
                               </ContextMenuItem>
                               {showAside && (
                                 <ContextMenuItem
-                                  onSelect={() => toggleSelected(asset.primary_file_id, !isSelected)}
+                                  onSelect={() => toggleSelected(asset.id, !isSelected)}
                                 >
                                   {isSelected ? (
                                     <Square data-icon="inline-start" />
@@ -848,7 +1028,7 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
                                 </a>
                               </ContextMenuItem>
                               {showAside && activeCollection && (
-                                <ContextMenuItem onSelect={() => void removeItem(asset.primary_file_id)}>
+                                <ContextMenuItem onSelect={() => void removeItem(asset.id)}>
                                   <X data-icon="inline-start" />
                                   从集合移除
                                 </ContextMenuItem>
@@ -857,7 +1037,7 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
                             <ContextMenuSeparator />
                             <ContextMenuItem
                               variant="destructive"
-                              onSelect={() => void moveToTrash(asset.primary_file_id)}
+                              onSelect={() => void openTrash(asset)}
                             >
                               <Trash data-icon="inline-start" />
                               移入回收站
@@ -865,8 +1045,22 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
                           </ContextMenuContent>
                         </ContextMenu>
                       )
-                    })}
-                  </div>
+                      })}
+                    </div>
+                    {!activeCollection && hasMore && (
+                      <div className="flex justify-center py-4">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={loadingMore}
+                          ref={moreButton}
+                          onClick={() => void loadMore()}
+                        >
+                          {loadingMore ? '加载中…' : '加载更多'}
+                        </Button>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             </div>
@@ -949,6 +1143,64 @@ export function GalleryView({ notify, kind }: GalleryViewProps) {
             <MediaMetadataPanel key={preview.primary_file_id} asset={preview} />
           </div>
         )}
+      </Modal>
+
+      <Modal
+        open={Boolean(trashDialog)}
+        title="移入回收站"
+        description="选择要移除的文件位置。未选中的其他引用会继续保留在网盘中。"
+        onClose={() => {
+          if (!trashBusy) setTrashDialog(null)
+        }}
+        footer={(
+          <>
+            <Button
+              variant="ghost"
+              disabled={trashBusy}
+              onClick={() => setTrashDialog(null)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={trashSelection.size === 0 || trashBusy}
+              onClick={() => void confirmTrash()}
+            >
+              <Trash data-icon="inline-start" />
+              移入回收站 ({trashSelection.size})
+            </Button>
+          </>
+        )}
+      >
+        <div className="space-y-1.5">
+          {trashDialog?.references.references.map((reference) => {
+            const checked = trashSelection.has(reference.node_id)
+            return (
+              <label
+                key={reference.node_id}
+                className="flex cursor-pointer items-start gap-3 rounded-lg border border-border px-3 py-2.5 transition-colors hover:bg-muted/50"
+              >
+                <Checkbox
+                  checked={checked}
+                  onCheckedChange={(value) => {
+                    setTrashSelection((previous) => {
+                      const next = new Set(previous)
+                      if (value === true) next.add(reference.node_id)
+                      else next.delete(reference.node_id)
+                      return next
+                    })
+                  }}
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-medium">{reference.path}</span>
+                  <span className="mt-0.5 block text-xs text-muted-foreground">
+                    {reference.role === 'motion' ? '实况动态片段' : '原文件'}
+                  </span>
+                </span>
+              </label>
+            )
+          })}
+        </div>
       </Modal>
 
       <UploadConflictDialog pending={uploadConflict} onChoose={chooseUploadConflict} />

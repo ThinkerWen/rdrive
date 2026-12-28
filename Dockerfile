@@ -30,10 +30,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
       --bin rdrive \
       --bin rdrive-worker \
       --bin rdrive-migrate \
+      --bin rdrive-admin \
     && mkdir -p /out \
     && cp target/release/rdrive \
           target/release/rdrive-worker \
           target/release/rdrive-migrate \
+          target/release/rdrive-admin \
           /out/
 
 FROM debian:bookworm-slim AS runtime
@@ -45,6 +47,7 @@ RUN apt-get update \
       curl \
       ffmpeg \
       libheif-examples \
+      tzdata \
       tini \
     && rm -rf /var/lib/apt/lists/*
 
@@ -61,6 +64,7 @@ WORKDIR /app
 COPY --from=server-build /out/rdrive /usr/local/bin/rdrive
 COPY --from=server-build /out/rdrive-worker /usr/local/bin/rdrive-worker
 COPY --from=server-build /out/rdrive-migrate /usr/local/bin/rdrive-migrate
+COPY --from=server-build /out/rdrive-admin /usr/local/bin/rdrive-admin
 COPY --from=web-build /build/web/dist /app/web/dist
 
 RUN mkdir -p /data && chown -R rdrive:rdrive /data /app

@@ -11,11 +11,12 @@ use rdrive_domain::{
 };
 
 use crate::models::{
-    ApiTokenRecord, CleanupReport, CompletedMediaProcessing, MediaProcessInput, MediaProcessOutput,
-    MediaProcessingJob, NewBlob, NewImagePublication, StorageBackend, StorageSettings,
-    StoredDerivative, StoredImagePublication, StoredImagebedRequest, StoredObject,
-    StoredStorageSettings, StoredUserAvatar, SyncApplyResult, SyncMutation, UploadCheck,
-    UploadFinalizeResult,
+    ApiTokenRecord, AssetReferences, AssetTrash, ClaimedJob, CleanupReport,
+    CompletedMediaProcessing, DeviceAssetInput, DeviceAssetStatus, JobRecord, MediaJobFailure,
+    MediaProcessInput, MediaProcessOutput, MediaProcessingJob, NewBlob, NewImagePublication,
+    NewJob, ServerEvent, SnapshotPage, StorageBackend, StorageSettings, StoredDerivative,
+    StoredImagePublication, StoredImagebedRequest, StoredObject, StoredStorageSettings,
+    StoredUserAvatar, SyncApplyResult, SyncMutation, UploadCheck, UploadFinalizeResult,
 };
 
 pub type ChunkStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static>>;
@@ -146,6 +147,12 @@ pub trait DriveStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<Option<User>, AppError>;
     async fn delete_session(&self, token_hash: &str) -> Result<(), AppError>;
+    async fn session_active(
+        &self,
+        owner_id: &str,
+        hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AppError>;
 
     async fn insert_api_token(&self, token: &ApiTokenRecord) -> Result<(), AppError>;
     async fn revoke_api_tokens(
@@ -223,6 +230,7 @@ pub trait DriveStore: Send + Sync {
     async fn revoke_vault_grants(&self, owner_id: &str, now: DateTime<Utc>)
     -> Result<(), AppError>;
 
+    #[allow(clippy::too_many_arguments)]
     async fn list_nodes(
         &self,
         owner_id: &str,
@@ -231,6 +239,7 @@ pub trait DriveStore: Send + Sync {
         kind: Option<NodeKind>,
         query: Option<&str>,
         text_only: bool,
+        page: Option<&crate::DirectoryPage>,
     ) -> Result<Vec<Node>, AppError>;
     async fn list_all_nodes(&self, owner_id: &str) -> Result<Vec<Node>, AppError>;
     async fn get_node(
@@ -248,20 +257,16 @@ pub trait DriveStore: Send + Sync {
         name: &str,
         now: DateTime<Utc>,
     ) -> Result<Node, AppError>;
-    async fn rename_node(
+    async fn update_node(
         &self,
         owner_id: &str,
+        space: NodeSpace,
         node_id: &str,
-        name: &str,
+        name: Option<&str>,
+        parent_id: Option<Option<&str>>,
         now: DateTime<Utc>,
     ) -> Result<Node, AppError>;
-    async fn move_node(
-        &self,
-        owner_id: &str,
-        node_id: &str,
-        parent_id: Option<&str>,
-        now: DateTime<Utc>,
-    ) -> Result<Node, AppError>;
+
     async fn trash_nodes(
         &self,
         owner_id: &str,
@@ -316,6 +321,7 @@ pub trait DriveStore: Send + Sync {
         session_id: &str,
         blob: &NewBlob,
         policy: UploadConflictPolicy,
+        expected: Option<(&str, i64)>,
         now: DateTime<Utc>,
     ) -> Result<UploadFinalizeResult, AppError>;
     #[allow(clippy::too_many_arguments)]
@@ -328,6 +334,7 @@ pub trait DriveStore: Send + Sync {
         size_bytes: i64,
         checksum_sha256: &str,
         policy: UploadConflictPolicy,
+        expected: Option<(&str, i64)>,
         now: DateTime<Utc>,
         max_media_bytes: i64,
     ) -> Result<UploadFinalizeResult, AppError>;
@@ -359,6 +366,7 @@ pub trait DriveStore: Send + Sync {
         &self,
         owner_id: &str,
         node_id: &str,
+        expected_version: i64,
         mime_type: &str,
         blob: &NewBlob,
         now: DateTime<Utc>,
@@ -410,13 +418,21 @@ pub trait DriveStore: Send + Sync {
         owner_id: &str,
         filter: &MediaSearchFilter,
     ) -> Result<Vec<MediaAsset>, AppError>;
+    async fn media_timeline(
+        &self,
+        owner_id: &str,
+        kind: &str,
+        timezone: &str,
+        month: Option<&str>,
+    ) -> Result<Vec<crate::TimelineBucket>, AppError>;
     async fn list_media_page(
         &self,
         owner_id: &str,
         filter: &MediaSearchFilter,
         offset: i64,
+        after: Option<&str>,
         limit: i64,
-    ) -> Result<(Vec<MediaAsset>, bool), AppError>;
+    ) -> Result<(Vec<MediaAsset>, bool, Option<String>), AppError>;
     async fn list_duplicate_media_items(
         &self,
         owner_id: &str,
@@ -438,6 +454,50 @@ pub trait DriveStore: Send + Sync {
         motion_node_id: &str,
         now: DateTime<Utc>,
     ) -> Result<(), AppError>;
+    async fn enqueue_job(&self, job: &NewJob, now: DateTime<Utc>) -> Result<String, AppError>;
+    async fn claim_jobs(
+        &self,
+        kind: &str,
+        worker_id: &str,
+        limit: i64,
+        lease_seconds: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ClaimedJob>, AppError>;
+    async fn renew_job_lease(
+        &self,
+        job_id: &str,
+        lease_token: &str,
+        lease_seconds: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AppError>;
+    async fn complete_job(
+        &self,
+        job_id: &str,
+        lease_token: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AppError>;
+    async fn fail_job(
+        &self,
+        job_id: &str,
+        lease_token: &str,
+        retryable: bool,
+        error: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<String>, AppError>;
+    async fn list_jobs(
+        &self,
+        state: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<JobRecord>, AppError>;
+    async fn retry_job(&self, job_id: &str, now: DateTime<Utc>) -> Result<bool, AppError>;
+    async fn latest_event_seq(&self, owner_id: &str) -> Result<i64, AppError>;
+    async fn events_after(
+        &self,
+        owner_id: &str,
+        after: i64,
+        limit: i64,
+    ) -> Result<Vec<ServerEvent>, AppError>;
     async fn claim_media_jobs(
         &self,
         limit: i64,
@@ -456,11 +516,7 @@ pub trait DriveStore: Send + Sync {
     ) -> Result<bool, AppError>;
     async fn fail_media_processing(
         &self,
-        asset_id: &str,
-        node_version_id: &str,
-        attempt: i64,
-        status: &str,
-        error: &str,
+        failure: &MediaJobFailure,
         now: DateTime<Utc>,
     ) -> Result<(), AppError>;
     async fn get_derivative(
@@ -479,6 +535,28 @@ pub trait DriveStore: Send + Sync {
         description: &str,
         now: DateTime<Utc>,
     ) -> Result<Collection, AppError>;
+    async fn asset_references(
+        &self,
+        owner_id: &str,
+        asset_id: &str,
+    ) -> Result<AssetReferences, AppError>;
+
+    async fn trash_asset(
+        &self,
+        owner_id: &str,
+        request: &AssetTrash,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Node>, AppError>;
+
+    async fn collection_asset(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+        asset_id: &str,
+        add: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+
     async fn add_collection_item(
         &self,
         owner_id: &str,
@@ -537,19 +615,36 @@ pub trait DriveStore: Send + Sync {
         &self,
         owner_id: &str,
     ) -> Result<(i64, Vec<Node>, Vec<Collection>), AppError>;
+    async fn sync_snapshot_page(
+        &self,
+        owner_id: &str,
+        device_id: &str,
+        snapshot_id: Option<&str>,
+        cursor: Option<&str>,
+        limit: i64,
+        now: DateTime<Utc>,
+    ) -> Result<SnapshotPage, AppError>;
     async fn sync_changes(
         &self,
         owner_id: &str,
         after: i64,
         limit: i64,
-    ) -> Result<Option<Vec<SyncChange>>, AppError>;
+    ) -> Result<Option<(Vec<SyncChange>, i64)>, AppError>;
+    async fn reconcile_device_assets(
+        &self,
+        owner_id: &str,
+        device_id: &str,
+        assets: &[DeviceAssetInput],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<DeviceAssetStatus>, AppError>;
     async fn apply_sync_mutation(
         &self,
         owner_id: &str,
         device_id: &str,
         mutation: &SyncMutation,
+        v2: bool,
         now: DateTime<Utc>,
-    ) -> Result<SyncApplyResult, AppError>;
+    ) -> Result<(SyncApplyResult, bool), AppError>;
 
     async fn cleanup(&self, now: DateTime<Utc>) -> Result<CleanupReport, AppError>;
     async fn confirm_blob_deletions(&self, locators: &[BlobLocator]) -> Result<u64, AppError>;

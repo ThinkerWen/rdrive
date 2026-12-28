@@ -74,6 +74,8 @@ export interface AccessLink {
 
 export interface MediaAsset {
   id: string
+  asset_id: string
+  primary_node_id: string
   primary_file_id: string
   asset_kind: 'photo' | 'video' | 'music'
   capture_time: string | null
@@ -91,6 +93,25 @@ export interface MediaAsset {
   metadata_status: 'pending' | 'ready' | 'failed' | 'unsupported'
   metadata?: MediaMetadataSummary | null
   available_profiles: string[]
+}
+
+export interface AssetReference {
+  node_id: string
+  path: string
+  version: number
+  role: 'original' | 'motion' | string
+}
+
+export interface AssetReferences {
+  asset_id: string
+  revision: string
+  references: AssetReference[]
+}
+
+export interface MediaPage {
+  items: MediaAsset[]
+  next_cursor: string | null
+  has_more: boolean
 }
 
 export interface MediaMetadataSummary {

@@ -37,6 +37,7 @@ import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Spinner } from '@/components/ui/spinner'
 import { uploadDropHandlers } from '@/lib/upload-drop'
+import { useServerEvents } from '@/lib/server-events'
 import type { ImagebedImageView } from '@/types'
 import { errorMessage, formatBytes, relativeTime } from '@/utils'
 
@@ -58,6 +59,10 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
   const [deleteTarget, setDeleteTarget] = useState<ImagebedImageView | null>(null)
   const [deleting, setDeleting] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
+
+  useServerEvents(['imagebed'], () => {
+    void loadImages(false)
+  })
 
   async function loadImages(showSpinner = true) {
     if (showSpinner) setLoading(true)

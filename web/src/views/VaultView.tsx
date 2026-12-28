@@ -58,6 +58,7 @@ import { Progress } from '@/components/ui/progress'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Spinner } from '@/components/ui/spinner'
 import { uploadDropHandlers } from '@/lib/upload-drop'
+import { useServerEvents } from '@/lib/server-events'
 import { cn } from '@/lib/utils'
 import type { Node, VaultStatus } from '@/types'
 import { errorMessage, formatBytes, formatDate, uploadSuccessMessage } from '@/utils'
@@ -94,6 +95,14 @@ export function VaultView({ notify }: VaultViewProps) {
   const [renameValue, setRenameValue] = useState('')
   const [busy, setBusy] = useState(false)
   const [purgeTarget, setPurgeTarget] = useState<Node[] | null>(null)
+  const [nextCursor, setNextCursor] = useState<string | null>(null)
+  const [hasMore, setHasMore] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
+
+  useServerEvents(['node'], (event) => {
+    if (event.payload.space !== 'private') return
+    setReload((value) => value + 1)
+  })
   const uploadInput = useRef<HTMLInputElement>(null)
   const {
     pending: uploadConflict,
@@ -132,8 +141,17 @@ export function VaultView({ notify }: VaultViewProps) {
           const query = new URLSearchParams()
           if (current.id) query.set('parent_id', current.id)
           if (search.trim()) query.set('q', search.trim())
-          const result = await api.get<{ items: Node[] }>(`/vault/nodes?${query}`)
-          if (active) setItems(result.items)
+          query.set('limit', '100')
+          const result = await api.get<{
+            items: Node[]
+            next_cursor?: string | null
+            has_more?: boolean
+          }>(`/vault/nodes?${query}`)
+          if (active) {
+            setItems(result.items)
+            setNextCursor(result.next_cursor ?? null)
+            setHasMore(Boolean(result.has_more))
+          }
         }
       } catch (cause) {
         if (active) handleVaultError(cause)
@@ -149,6 +167,33 @@ export function VaultView({ notify }: VaultViewProps) {
       window.clearTimeout(timer)
     }
   }, [status?.unlocked, mode, current.id, search, reload])
+
+  async function loadMore() {
+    if (!nextCursor || loadingMore) return
+    setLoadingMore(true)
+    try {
+      const query = new URLSearchParams()
+      if (current.id) query.set('parent_id', current.id)
+      if (search.trim()) query.set('q', search.trim())
+      query.set('limit', '100')
+      query.set('cursor', nextCursor)
+      const result = await api.get<{
+        items: Node[]
+        next_cursor?: string | null
+        has_more?: boolean
+      }>(`/vault/nodes?${query}`)
+      setItems((previous) => {
+        const ids = new Set(previous.map((node) => node.id))
+        return [...previous, ...result.items.filter((node) => !ids.has(node.id))]
+      })
+      setNextCursor(result.next_cursor ?? null)
+      setHasMore(Boolean(result.has_more))
+    } catch (cause) {
+      handleVaultError(cause)
+    } finally {
+      setLoadingMore(false)
+    }
+  }
 
   function handleVaultError(cause: unknown) {
     if (cause instanceof ApiError && cause.status === 401) {
@@ -733,6 +778,18 @@ export function VaultView({ notify }: VaultViewProps) {
                   </ContextMenuContent>
                 </ContextMenu>
               ))}
+            </div>
+          )}
+          {mode === 'files' && hasMore && (
+            <div className="flex justify-center py-4">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={loadingMore}
+                onClick={() => void loadMore()}
+              >
+                {loadingMore ? '加载中…' : '加载更多'}
+              </Button>
             </div>
           )}
         </div>

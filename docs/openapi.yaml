@@ -148,6 +148,24 @@ paths:
                       device: { $ref: "#/components/schemas/Device" }
         "401": { $ref: "#/components/responses/Unauthorized" }
 
+  /auth/avatar:
+    get:
+      tags: [auth]
+      summary: 读取当前用户头像
+      responses:
+        "200": { description: 图片二进制响应 }
+        "404": { $ref: "#/components/responses/NotFound" }
+    put:
+      tags: [auth]
+      summary: 上传并替换当前用户头像（multipart/form-data，字段 file）
+      responses:
+        "200": { description: "返回 { user }" }
+    delete:
+      tags: [auth]
+      summary: 移除当前用户头像
+      responses:
+        "204": { description: 已移除 }
+
   /nodes:
     get:
       tags: [files]
@@ -163,6 +181,20 @@ paths:
         - in: query
           name: q
           schema: { type: string }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+          description: 显式分页大小；返回 keyset 游标
+        - in: query
+          name: cursor
+          schema: { type: string }
+          description: 上一页返回的 next_cursor
+        - in: query
+          name: sort
+          schema: { type: string, enum: [name, size, created_at, updated_at], default: name }
+        - in: query
+          name: order
+          schema: { type: string, enum: [asc, desc], default: asc }
       responses:
         "200":
           description: 节点列表
@@ -175,6 +207,8 @@ paths:
                   items:
                     type: array
                     items: { $ref: "#/components/schemas/Node" }
+                  next_cursor: { type: [string, "null"] }
+                  has_more: { type: boolean }
     post:
       tags: [files]
       summary: 创建文件夹（兼容入口）
@@ -395,6 +429,37 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/UploadSession" }
         "507": { $ref: "#/components/responses/Quota" }
+  /uploads/preflight:
+    post:
+      tags: [uploads]
+      summary: 按内容指纹预检同名冲突、内容去重与覆盖目标
+      responses:
+        "200":
+          description: 上传检查结果
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadCheck" }
+  /uploads/plan:
+    post:
+      tags: [uploads]
+      summary: 生成秒传或分片上传计划
+      responses:
+        "200": { description: 上传计划与可复用对象信息 }
+  /uploads/instant:
+    post:
+      tags: [uploads]
+      summary: 秒传提交；覆盖模式通过 expected_id 与 expected_version 做条件写
+      parameters:
+        - { in: query, name: policy, schema: { type: string, enum: [strict, keep_both, overwrite, reuse, skip] } }
+        - { in: query, name: expected_id, schema: { type: string } }
+        - { in: query, name: expected_version, schema: { type: integer, format: int64 } }
+      responses:
+        "200":
+          description: 已完成
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadFinalizeResult" }
+        "412": { description: 目标版本已变化；error.code 为 precondition_failed }
   /uploads/{id}:
     get:
       tags: [uploads]
@@ -506,6 +571,20 @@ paths:
           schema: { type: string }
       responses:
         "204": { description: 已撤销 }
+  /shares/{id}/password:
+    put:
+      tags: [sharing]
+      summary: 重置或清除分享密码
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                password: { type: [string, "null"], format: password }
+      responses:
+        "200": { description: 返回更新后的 AccessLink，password_hash 不返回 }
   /public/links/{token}:
     get:
       tags: [sharing]
@@ -575,6 +654,45 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "410": { description: 链接或次数已失效 }
 
+  /media/timeline:
+    get:
+      tags: [media]
+      summary: 按本地月份或指定月份的自然日统计可见媒体
+      description: 按时间倒序返回非空分组。将分组的 from 和 to 原样传给 /media，沿用同一媒体类型和分页游标。
+      parameters:
+        - in: query
+          name: kind
+          schema: { type: string, enum: [photo, video, music], default: photo }
+        - in: query
+          name: tz
+          schema: { type: string, default: UTC, example: Asia/Shanghai }
+        - in: query
+          name: month
+          schema: { type: string, pattern: '^[0-9]{4}-(0[1-9]|1[0-2])$' }
+      responses:
+        "200":
+          description: 按用户时区聚合的资产数与 UTC 闭区间
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, tz, kind]
+                properties:
+                  tz: { type: string }
+                  kind: { type: string }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [period, count, from, to]
+                      properties:
+                        period: { type: string, description: YYYY-MM 或 YYYY-MM-DD }
+                        count: { type: integer, minimum: 1 }
+                        from: { type: string, format: date-time }
+                        to: { type: string, format: date-time }
+        "400": { description: 无效的时区、月份或媒体类型 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
   /media:
     get:
       tags: [media]
@@ -583,7 +701,7 @@ paths:
         - in: query
           name: kind
           schema: { type: string, enum: [photo, video, music] }
-          description: 图片归入 photo，video/* 归入 video，audio/* 归入 music；仅返回默认空间资产
+          description: 图片归入 photo，video/* 归入 video，audio/* 归入 music。仅返回默认空间可见资产。按拍摄时间降序排列，缺失时使用资产创建时间，同时间按资产 ID 降序排列。
         - in: query
           name: limit
           schema: { type: integer }
@@ -621,6 +739,78 @@ paths:
                     items: { $ref: "#/components/schemas/MediaAsset" }
                   next_cursor: { type: string, nullable: true }
                   has_more: { type: boolean }
+  /media/{asset_id}/references:
+    get:
+      tags: [media]
+      summary: 列出媒体资产的普通空间目录引用及引用集合修订号
+      parameters:
+        - in: path
+          name: asset_id
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: 可供删除确认的目录引用
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [asset_id, revision, references]
+                properties:
+                  asset_id: { type: string }
+                  revision: { type: string }
+                  references:
+                    type: array
+                    items:
+                      type: object
+                      required: [node_id, path, version, role]
+                      properties:
+                        node_id: { type: string }
+                        path: { type: string }
+                        version: { type: integer, format: int64 }
+                        role: { type: string, enum: [original, motion] }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /media/batch/trash:
+    post:
+      tags: [media]
+      summary: 按资产与引用修订号将用户明确选择的目录引用移入回收站
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  minItems: 1
+                  maxItems: 200
+                  items:
+                    type: object
+                    required: [asset_id, revision, node_ids]
+                    properties:
+                      asset_id: { type: string }
+                      revision: { type: string }
+                      node_ids:
+                        type: array
+                        minItems: 1
+                        items: { type: string }
+      responses:
+        "200":
+          description: 逐资产结果；引用集合变化时返回 rejected/conflict，需重新确认
+  /media/reconcile:
+    post:
+      tags: [media]
+      summary: 核对节点是否存在对应的可见媒体记录
+      responses:
+        "200": { description: 返回 active_ids 与 missing_ids }
+  /media/live-photo/finalize:
+    post:
+      tags: [media]
+      summary: 将普通照片与动态片段组合为一个 Live Photo
+      responses:
+        "200": { description: 已建立 Live Photo 关联 }
   /media/map:
     get:
       tags: [media]
@@ -745,6 +935,18 @@ paths:
       summary: 仅移除集合成员关系，不删除文件
       responses:
         "204": { description: 已移除 }
+  /collections/{id}/assets/{asset_id}:
+    put:
+      tags: [media]
+      summary: 幂等添加媒体资产到集合
+      responses:
+        "204": { description: 已加入 }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [media]
+      summary: 幂等移除集合中的媒体资产成员关系
+      responses:
+        "204": { description: 已移除 }
 
   /documents:
     get:
@@ -867,6 +1069,56 @@ paths:
                   token: { type: string }
                   device: { $ref: "#/components/schemas/Device" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+  /devices/register:
+    post:
+      tags: [sync]
+      summary: 为当前浏览器所有者直接注册并配对设备，返回一次性明文凭据
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, platform, app_version]
+              properties:
+                name: { type: string }
+                platform: { type: string }
+                app_version: { type: string }
+      responses:
+        "200":
+          description: 返回 token 与 device
+  /devices/assets/reconcile:
+    post:
+      tags: [sync]
+      summary: 批量核对设备本地媒体资产与云端普通可见媒体引用
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [assets]
+              properties:
+                assets:
+                  type: array
+                  maxItems: 500
+                  items:
+                    type: object
+                    required: [local_asset_id, checksum_sha256, size_bytes]
+                    properties:
+                      library_id: { type: string, default: default }
+                      local_asset_id: { type: string }
+                      asset_id: { type: [string, "null"] }
+                      motion_asset_id: { type: [string, "null"] }
+                      source_album: { type: [string, "null"] }
+                      original_name: { type: [string, "null"] }
+                      source_modified_at: { type: [string, "null"] }
+                      checksum_sha256: { type: string, pattern: "^[0-9a-fA-F]{64}$" }
+                      size_bytes: { type: integer, format: int64, minimum: 0 }
+                      live_photo: { type: boolean, default: false }
+      responses:
+        "200":
+          description: 每项返回 uploaded / partial / pending / cloud_missing 状态及关联资产 ID
   /devices/{id}:
     delete:
       tags: [sync]
@@ -877,6 +1129,22 @@ paths:
     get:
       tags: [sync]
       summary: 获取同一事务快照中的全量节点、集合与游标
+      parameters:
+        - in: query
+          name: protocol
+          schema: { type: integer, enum: [1, 2], default: 1 }
+          description: 显式选择协议 2 时启用冻结快照分页
+        - in: query
+          name: snapshot_id
+          schema: { type: string }
+          description: 协议 2 后续分页传入首次响应中的 snapshot_id
+        - in: query
+          name: cursor
+          schema: { type: string }
+          description: 协议 2 不透明游标，绑定设备、快照和范围
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 500, default: 200 }
       responses:
         "200":
           description: 引导数据
@@ -893,6 +1161,8 @@ paths:
                   collections:
                     type: array
                     items: { $ref: "#/components/schemas/Collection" }
+        "410":
+          description: 协议 2 快照已过期或不存在；error.code 为 resync_required
   /devices/sync/delta:
     get:
       tags: [sync]
@@ -937,6 +1207,11 @@ paths:
     post:
       tags: [sync]
       summary: 提交离线命令批次，按 device_id + mutation_id 幂等
+      parameters:
+        - in: query
+          name: protocol
+          schema: { type: integer, enum: [1, 2], default: 1 }
+          description: 协议 2 保留首次业务结果并返回 replayed / mutation_id
       requestBody:
         required: true
         content:
@@ -1294,6 +1569,45 @@ paths:
                   purged: { type: integer }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+  /vault/uploads/preflight:
+    post:
+      tags: [vault]
+      summary: 在私密空间内预检同名冲突、内容去重与覆盖目标
+      security:
+        - cookieAuth: []
+          vaultCookie: []
+        - bearerAuth: []
+          vaultGrant: []
+      responses:
+        "200":
+          description: 上传检查结果
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadCheck" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /vault/uploads/instant:
+    post:
+      tags: [vault]
+      summary: 私密空间秒传提交；覆盖模式通过 expected_id 与 expected_version 做条件写
+      security:
+        - cookieAuth: []
+          vaultCookie: []
+        - bearerAuth: []
+          vaultGrant: []
+      parameters:
+        - { in: query, name: policy, schema: { type: string, enum: [strict, keep_both, overwrite, reuse, skip] } }
+        - { in: query, name: expected_id, schema: { type: string } }
+        - { in: query, name: expected_version, schema: { type: integer, format: int64 } }
+      responses:
+        "200":
+          description: 已完成
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UploadFinalizeResult" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "412": { description: 目标版本已变化；error.code 为 precondition_failed }
   /vault/uploads:
     post:
       tags: [vault]
@@ -1438,6 +1752,67 @@ paths:
                   expired_grants: { type: integer }
                   removed_blobs: { type: integer }
                   removed_changes: { type: integer }
+                  removed_events: { type: integer }
+
+  /admin/jobs:
+    get:
+      tags: [auth]
+      summary: 查询持久化后台任务
+      parameters:
+        - name: state
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 200 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: 任务列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { type: object }
+
+  /admin/jobs/{id}/retry:
+    post:
+      tags: [auth]
+      summary: 重试失败或已取消的任务
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: 已重新入队
+          content:
+            application/json:
+              schema: { type: object }
+
+  /events:
+    get:
+      tags: [auth]
+      summary: 订阅当前用户资源变更的 SSE 事件流
+      description: |
+        使用浏览器 Cookie 或 Bearer 认证。会话失效后关闭已有事件流，使用失效会话重连返回 401。
+        优先使用浏览器重连发送的 Last-Event-ID，其次读取 after；未提供游标时从当前最新事件之后开始。
+      parameters:
+        - name: after
+          in: query
+          schema: { type: integer, minimum: 0 }
+        - name: Last-Event-ID
+          in: header
+          schema: { type: string }
+      responses:
+        "200":
+          description: text/event-stream 实时变更流
+          content:
+            text/event-stream:
+              schema: { type: string }
 
   /site:
     get:
@@ -1991,6 +2366,8 @@ components:
       type: object
       required:
         - id
+        - asset_id
+        - primary_node_id
         - owner_id
         - primary_file_id
         - asset_kind
@@ -2003,8 +2380,10 @@ components:
         - available_profiles
       properties:
         id: { type: string }
+        asset_id: { type: string, description: 稳定的媒体资产标识；与 id 相同，供新客户端使用 }
+        primary_node_id: { type: string, description: 当前可用的普通空间目录入口节点 }
         owner_id: { type: string }
-        primary_file_id: { type: string }
+        primary_file_id: { type: string, description: 兼容旧客户端的节点 ID }
         asset_kind: { type: string, enum: [photo, video, music] }
         capture_time: { type: [string, "null"], format: date-time }
         created_at: { type: string, format: date-time }

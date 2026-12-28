@@ -64,6 +64,7 @@ import { Spinner } from '@/components/ui/spinner'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { inferDocumentFormat, isTextPreviewable } from '@/lib/document-preview'
 import { uploadDropHandlers } from '@/lib/upload-drop'
+import { useServerEvents } from '@/lib/server-events'
 import { cn } from '@/lib/utils'
 import { t } from '@/i18n'
 import type { AccessLink, Node } from '@/types'
@@ -87,6 +88,7 @@ interface Crumb {
 }
 
 type FilesViewMode = 'list' | 'grid'
+type FilesSort = 'name' | 'updated_at' | 'size'
 
 const FILES_VIEW_MODE_KEY = 'rdrive-files-view-mode'
 
@@ -107,6 +109,10 @@ export function FilesView({ folderId, onNavigateFolder, notify }: FilesViewProps
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
   const [viewMode, setViewMode] = useState<FilesViewMode>(readFilesViewMode)
+  const [sort, setSort] = useState<FilesSort>('name')
+  const [nextCursor, setNextCursor] = useState<string | null>(null)
+  const [hasMore, setHasMore] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [uploading, setUploading] = useState('')
   const [uploadProgress, setUploadProgress] = useState(0)
@@ -133,6 +139,11 @@ export function FilesView({ folderId, onNavigateFolder, notify }: FilesViewProps
     choose: chooseUploadConflict,
   } = useUploadConflictResolver()
   const current = crumbs[crumbs.length - 1]
+
+  useServerEvents(['node'], (event) => {
+    if (event.payload.space === 'private') return
+    setReload((value) => value + 1)
+  })
 
   useEffect(() => {
     if (current.id === folderId) return
@@ -180,9 +191,17 @@ export function FilesView({ folderId, onNavigateFolder, notify }: FilesViewProps
         const query = new URLSearchParams()
         if (current.id) query.set('parent_id', current.id)
         if (search.trim()) query.set('q', search.trim())
-        const result = await api.get<{ items: Node[] }>(`/nodes?${query}`)
+        query.set('sort', sort)
+        query.set('limit', '100')
+        const result = await api.get<{
+          items: Node[]
+          next_cursor?: string | null
+          has_more?: boolean
+        }>(`/nodes?${query}`)
         if (active) {
           setItems(result.items)
+          setNextCursor(result.next_cursor ?? null)
+          setHasMore(Boolean(result.has_more))
           setSelected(new Set())
         }
       } catch (cause) {
@@ -195,7 +214,35 @@ export function FilesView({ folderId, onNavigateFolder, notify }: FilesViewProps
       active = false
       window.clearTimeout(timer)
     }
-  }, [current.id, folderId, search, reload])
+  }, [current.id, folderId, search, reload, sort])
+
+  async function loadMore() {
+    if (!nextCursor || loadingMore) return
+    setLoadingMore(true)
+    try {
+      const query = new URLSearchParams()
+      if (current.id) query.set('parent_id', current.id)
+      if (search.trim()) query.set('q', search.trim())
+      query.set('sort', sort)
+      query.set('limit', '100')
+      query.set('cursor', nextCursor)
+      const result = await api.get<{
+        items: Node[]
+        next_cursor?: string | null
+        has_more?: boolean
+      }>(`/nodes?${query}`)
+      setItems((previous) => {
+        const ids = new Set(previous.map((node) => node.id))
+        return [...previous, ...result.items.filter((node) => !ids.has(node.id))]
+      })
+      setNextCursor(result.next_cursor ?? null)
+      setHasMore(Boolean(result.has_more))
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    } finally {
+      setLoadingMore(false)
+    }
+  }
 
   function openFolder(node: Node) {
     setSearch('')
@@ -560,6 +607,21 @@ export function FilesView({ folderId, onNavigateFolder, notify }: FilesViewProps
               className="h-8 w-28 border-0 bg-secondary pl-8 shadow-none focus-visible:ring-1 sm:w-40 md:w-52"
             />
           </div>
+          <Select value={sort} onValueChange={(value) => setSort(value as FilesSort)}>
+            <SelectTrigger
+              className="hidden h-8 w-[104px] shadow-none sm:flex"
+              aria-label="排序方式"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectGroup>
+                <SelectItem value="name">按名称</SelectItem>
+                <SelectItem value="updated_at">按时间</SelectItem>
+                <SelectItem value="size">按大小</SelectItem>
+              </SelectGroup>
+            </SelectContent>
+          </Select>
           <ToggleGroup
             type="single"
             value={viewMode}
@@ -831,6 +893,18 @@ export function FilesView({ folderId, onNavigateFolder, notify }: FilesViewProps
                   </ContextMenu>
                 )
               })}
+            </div>
+          )}
+          {hasMore && (
+            <div className="flex justify-center py-4">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={loadingMore}
+                onClick={() => void loadMore()}
+              >
+                {loadingMore ? '加载中…' : '加载更多'}
+              </Button>
             </div>
           )}
         </div>

@@ -31,6 +31,7 @@ import { Field, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Spinner } from '@/components/ui/spinner'
+import { useServerEvents } from '@/lib/server-events'
 import { cn } from '@/lib/utils'
 import type { AccessLink } from '@/types'
 import { errorMessage, formatDate } from '@/utils'
@@ -46,6 +47,10 @@ export function SharesView({ notify }: SharesViewProps) {
   const [passwordTarget, setPasswordTarget] = useState<AccessLink | null>(null)
   const [passwordValue, setPasswordValue] = useState('')
   const [passwordBusy, setPasswordBusy] = useState(false)
+
+  useServerEvents(['share'], () => {
+    setReload((value) => value + 1)
+  })
 
   useEffect(() => {
     let active = true

@@ -42,6 +42,7 @@ import { Spinner } from '@/components/ui/spinner'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
+import { connectServerEvents } from '@/lib/server-events'
 import { t, useLocale } from '@/i18n'
 import type {
   ImagebedSettingsView,
@@ -188,6 +189,11 @@ function WorkbenchApp() {
       .then((result) => setImagebedEnabled(result.enabled))
       .catch((cause) => console.error(cause))
   }, [user])
+
+  useEffect(() => {
+    if (!user) return
+    return connectServerEvents()
+  }, [user?.id])
 
   useEffect(() => {
     if (user && imagebedEnabled === false && active === 'imagebed') navigate('/files', true)

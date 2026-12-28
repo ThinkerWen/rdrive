@@ -26,6 +26,7 @@ import {
   ContextMenuTrigger,
 } from '@/components/ui/context-menu'
 import { Skeleton } from '@/components/ui/skeleton'
+import { useServerEvents } from '@/lib/server-events'
 import type { Node } from '@/types'
 import { errorMessage, formatBytes, formatDate } from '@/utils'
 
@@ -39,6 +40,11 @@ export function TrashView({ notify }: TrashViewProps) {
   const [reload, setReload] = useState(0)
   const [busy, setBusy] = useState(false)
   const [purgeTarget, setPurgeTarget] = useState<Node[] | null>(null)
+
+  useServerEvents(['node'], (event) => {
+    if (event.payload.space === 'private') return
+    setReload((value) => value + 1)
+  })
 
   useEffect(() => {
     let active = true

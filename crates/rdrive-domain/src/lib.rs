@@ -212,6 +212,10 @@ pub struct PublicLinkInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaAsset {
     pub id: String,
+    #[serde(default)]
+    pub asset_id: String,
+    #[serde(default)]
+    pub primary_node_id: String,
     pub owner_id: String,
     pub primary_file_id: String,
     pub asset_kind: String,

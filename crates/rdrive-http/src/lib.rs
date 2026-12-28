@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{convert::Infallible, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -12,12 +12,15 @@ use axum::{
         },
     },
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
     routing::{delete, get, get_service, post, put},
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use rdrive_application::{
     AccessLinkView, ChunkStream, CollectionInput, CreateLink, DeviceSession, DocumentInput,
     DriveService, InitializeOwner, LoginRequest, NewUpload, PairDeviceInput, StorageSettingsUpdate,
@@ -84,8 +87,11 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
             "/admin/settings/site",
             get(get_site_settings).put(update_site_settings),
         )
+        .route("/admin/jobs", get(list_jobs))
+        .route("/admin/jobs/{id}/retry", post(retry_job))
         .route("/health", get(health))
         .route("/capabilities", get(capabilities))
+        .route("/events", get(server_events))
         .route("/auth/initialize", post(initialize))
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
@@ -116,6 +122,13 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         .route("/shares/{id}", delete(revoke_link))
         .route("/shares/{id}/password", put(update_link_password))
         .route("/media", get(list_media))
+        .route("/media/timeline", get(media_timeline))
+        .route("/media/{asset_id}/references", get(media_references))
+        .route("/media/batch/trash", post(trash_assets))
+        .route(
+            "/collections/{id}/assets/{asset_id}",
+            put(change_member).delete(change_member),
+        )
         .route("/media/map", get(media_map))
         .route("/media/stacks", get(media_stacks))
         .route("/media/duplicates", get(media_duplicates))
@@ -140,6 +153,7 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         .route("/devices/pairing-codes", post(create_pairing_code))
         .route("/devices/pair", post(pair_device))
         .route("/devices/register", post(register_device))
+        .route("/devices/assets/reconcile", post(reconcile_device_assets))
         .route("/devices/{id}", delete(revoke_device))
         .route("/devices/sync/bootstrap", get(sync_bootstrap))
         .route("/devices/sync/delta", get(sync_delta))
@@ -402,6 +416,11 @@ async fn capabilities(State(state): State<HttpState>) -> ApiResult<Json<Value>> 
     Ok(Json(json!({
         "instance_id": state.service.instance_id().await?,
         "sync_protocol_version": 1,
+        "sync_protocol_versions":[1,2],
+        "pagination":{"nodes":true,"media":true,"cursor":"v1"},
+        "media_references":true,
+        "device_assets":true,
+        "realtime_events":{"transport":"sse","path":"/api/v1/events","resume":"last-event-id"},
         "api_version": "v1",
         "server_version": env!("CARGO_PKG_VERSION"),
         "features": {
@@ -613,6 +632,10 @@ struct NodeQuery {
     parent_id: Option<String>,
     kind: Option<String>,
     q: Option<String>,
+    sort: Option<String>,
+    order: Option<String>,
+    limit: Option<i64>,
+    cursor: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -624,7 +647,7 @@ async fn list_nodes(
     State(state): State<HttpState>,
     headers: HeaderMap,
     Query(query): Query<NodeQuery>,
-) -> ApiResult<Json<Items<Node>>> {
+) -> ApiResult<Json<Value>> {
     let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
     let kind = match query.kind.as_deref() {
         Some(value) => Some(
@@ -633,6 +656,36 @@ async fn list_nodes(
         ),
         None => None,
     };
+    if query.limit.is_some()
+        || query.cursor.is_some()
+        || query.sort.is_some()
+        || query.order.is_some()
+    {
+        let descending = match query.order.as_deref().unwrap_or("asc") {
+            "asc" => false,
+            "desc" => true,
+            _ => return Err(AppError::BadRequest("无效的排序方向".into()).into()),
+        };
+        let page = rdrive_application::DirectoryPage {
+            after: query.cursor,
+            sort: query.sort.unwrap_or_else(|| "name".into()),
+            descending,
+            limit: query.limit.unwrap_or(100),
+        };
+        return Ok(Json(json!(
+            state
+                .service
+                .nodes_page(
+                    &owner_id,
+                    NodeSpace::Default,
+                    query.parent_id.as_deref(),
+                    kind,
+                    query.q.as_deref(),
+                    page
+                )
+                .await?
+        )));
+    }
     let items = state
         .service
         .list_nodes(
@@ -643,7 +696,7 @@ async fn list_nodes(
             query.q.as_deref(),
         )
         .await?;
-    Ok(Json(Items { items }))
+    Ok(Json(json!({ "items":items })))
 }
 
 #[derive(Deserialize)]
@@ -698,7 +751,14 @@ async fn get_node(
 #[derive(Deserialize)]
 struct UpdateNodeInput {
     name: Option<String>,
+    #[serde(default, deserialize_with = "explicit_parent")]
     parent_id: Option<Option<String>>,
+}
+
+fn explicit_parent<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(input).map(Some)
 }
 
 async fn update_node(
@@ -708,23 +768,18 @@ async fn update_node(
     Json(input): Json<UpdateNodeInput>,
 ) -> ApiResult<Json<Node>> {
     let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
-    let mut node = state
-        .service
-        .get_node(&owner_id, NodeSpace::Default, &id)
-        .await?;
-    if let Some(name) = input.name {
-        node = state
+    Ok(Json(
+        state
             .service
-            .rename_node(&owner_id, NodeSpace::Default, &id, &name)
-            .await?;
-    }
-    if let Some(parent_id) = input.parent_id {
-        node = state
-            .service
-            .move_node(&owner_id, NodeSpace::Default, &id, parent_id.as_deref())
-            .await?;
-    }
-    Ok(Json(node))
+            .update_node(
+                &owner_id,
+                NodeSpace::Default,
+                &id,
+                input.name.as_deref(),
+                input.parent_id.as_ref().map(|id| id.as_deref()),
+            )
+            .await?,
+    ))
 }
 
 async fn trash_node(
@@ -769,6 +824,69 @@ async fn list_trash(
             .list_trash(&owner_id, NodeSpace::Default)
             .await?,
     }))
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    after: Option<i64>,
+}
+
+async fn server_events(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(query): Query<EventsQuery>,
+) -> ApiResult<Response> {
+    let token = session_token(&headers)?;
+    let user = state.service.authenticate_session(&token).await?;
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok());
+    let after = match last_event_id.or(query.after) {
+        Some(after) => after.max(0),
+        None => state.service.latest_event_seq(&user.id).await?,
+    };
+    let service = Arc::clone(&state.service);
+    let owner_id = user.id;
+    let stream = stream::unfold(
+        (service, owner_id, token, after),
+        |(service, owner_id, token, cursor)| async move {
+            loop {
+                let batch = service.events_after(&owner_id, cursor, 1).await;
+                if !matches!(service.session_active(&owner_id, &token).await, Ok(true)) {
+                    return None;
+                }
+                match batch {
+                    Ok(events) => {
+                        if let Some(event) = events.into_iter().next() {
+                            let data =
+                                serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
+                            let sse = Event::default().id(event.seq.to_string()).data(data);
+                            return Some((
+                                Ok::<Event, Infallible>(sse),
+                                (service, owner_id, token, event.seq),
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "读取实时事件失败");
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        },
+    );
+    let mut response = Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response();
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    Ok(response)
 }
 
 async fn restore_trash(
@@ -828,6 +946,17 @@ struct UploadInput {
 struct CompleteUploadQuery {
     #[serde(default)]
     policy: Option<UploadConflictPolicy>,
+    expected_id: Option<String>,
+    expected_version: Option<i64>,
+}
+impl CompleteUploadQuery {
+    fn expected(&self) -> Result<Option<(&str, i64)>, AppError> {
+        match (self.expected_id.as_deref(), self.expected_version) {
+            (None, None) => Ok(None),
+            (Some(id), Some(version)) if !id.is_empty() && version > 0 => Ok(Some((id, version))),
+            _ => Err(AppError::BadRequest("需要同时提供目标 ID 和版本".into())),
+        }
+    }
 }
 
 async fn initialize_upload(
@@ -984,11 +1113,12 @@ async fn instant_upload(
     let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
     let result = state
         .service
-        .instant_upload(
+        .instant_upload_checked(
             &owner_id,
             NodeSpace::Default,
             input,
             query.policy.unwrap_or_default(),
+            query.expected()?,
         )
         .await?;
     let service = Arc::clone(&state.service);
@@ -1009,11 +1139,12 @@ async fn complete_upload(
     let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
     let result = state
         .service
-        .complete_upload(
+        .complete_upload_checked(
             &owner_id,
             NodeSpace::Default,
             &id,
             query.policy.unwrap_or_default(),
+            query.expected()?,
         )
         .await?;
     let service = Arc::clone(&state.service);
@@ -1190,6 +1321,82 @@ async fn public_content(
     Ok(file_response(opened, true))
 }
 
+async fn media_references(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(asset): Path<String>,
+) -> ApiResult<Json<rdrive_application::AssetReferences>> {
+    let owner = authenticate_owner(&state, &headers).await?;
+    Ok(Json(
+        state
+            .service
+            .asset_references(&owner.owner_id, &asset)
+            .await?,
+    ))
+}
+#[derive(Deserialize)]
+struct AssetBatch {
+    items: Vec<rdrive_application::AssetTrash>,
+}
+async fn trash_assets(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<AssetBatch>,
+) -> ApiResult<Json<Value>> {
+    let owner = authenticate_owner(&state, &headers).await?;
+    if input.items.is_empty() || input.items.len() > 200 {
+        return Err(AppError::BadRequest("每批允许 1 至 200 项".into()).into());
+    }
+    let mut results = Vec::new();
+    for item in input.items {
+        match state.service.trash_asset(&owner.owner_id,&item).await{
+            Ok(nodes)=>results.push(json!({"asset_id":item.asset_id,"status":"applied","nodes":nodes})),
+            Err(error)=>results.push(json!({"asset_id":item.asset_id,"status":"rejected","code":error.code(),"message":error.to_string()})),
+        }
+    }
+    Ok(Json(json!({"results":results})))
+}
+async fn change_member(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path((collection, asset)): Path<(String, String)>,
+    method: axum::http::Method,
+) -> ApiResult<StatusCode> {
+    let owner = authenticate_owner(&state, &headers).await?;
+    state
+        .service
+        .collection_asset(
+            &owner.owner_id,
+            &collection,
+            &asset,
+            method == axum::http::Method::PUT,
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct TimelineQuery {
+    kind: Option<String>,
+    tz: Option<String>,
+    month: Option<String>,
+}
+
+async fn media_timeline(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(query): Query<TimelineQuery>,
+) -> ApiResult<Json<Value>> {
+    let owner = authenticate_owner(&state, &headers).await?;
+    let kind = query.kind.as_deref().unwrap_or("photo");
+    let timezone = query.tz.as_deref().unwrap_or("UTC");
+    let items = state
+        .service
+        .media_timeline(&owner.owner_id, kind, timezone, query.month.as_deref())
+        .await?;
+    Ok(Json(json!({"items":items, "tz":timezone, "kind":kind})))
+}
+
 async fn list_media(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -1203,13 +1410,17 @@ async fn list_media(
         || query.from.is_some()
         || query.to.is_some()
         || query.has_location.unwrap_or(false);
-    if query.limit.is_some() || has_filter {
-        let offset = query
-            .cursor
-            .as_deref()
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(0)
-            .max(0);
+    if query.limit.is_some() || has_filter || query.cursor.is_some() {
+        let cursor = query.cursor.as_deref();
+        let keyset = cursor.is_none_or(|key| key.starts_with("v1."));
+        let offset = if keyset {
+            0
+        } else {
+            cursor
+                .and_then(|key| key.parse::<i64>().ok())
+                .filter(|v| *v >= 0)
+                .ok_or_else(|| AppError::BadRequest("无效的媒体游标".into()))?
+        };
         let filter = MediaSearchFilter {
             asset_kind: query
                 .kind
@@ -1229,7 +1440,14 @@ async fn list_media(
         };
         let page = state
             .service
-            .search_media_page(&owner_id, &filter, offset, query.limit.unwrap_or(200))
+            .media_cursor_page(
+                &owner_id,
+                &filter,
+                offset,
+                cursor.filter(|_| keyset),
+                query.limit.unwrap_or(200),
+                keyset,
+            )
             .await?;
         Ok(Json(json!(page)))
     } else {
@@ -1552,12 +1770,55 @@ async fn revoke_device(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct BootstrapQuery {
+    protocol: Option<u8>,
+    snapshot_id: Option<String>,
+    cursor: Option<String>,
+    limit: Option<i64>,
+}
+
 async fn sync_bootstrap(
     State(state): State<HttpState>,
+    Query(query): Query<BootstrapQuery>,
     headers: HeaderMap,
-) -> ApiResult<Json<rdrive_application::SyncBootstrap>> {
+) -> ApiResult<Json<Value>> {
     let device = authenticate_device(&state, &headers).await?;
-    Ok(Json(state.service.sync_bootstrap(&device).await?))
+    let v2 = SyncProtocol {
+        protocol: query.protocol,
+    }
+    .v2()?;
+    if v2 {
+        let page = state
+            .service
+            .sync_bootstrap_page(
+                &device,
+                query.snapshot_id.as_deref(),
+                query.cursor.as_deref(),
+                query.limit.unwrap_or(200),
+            )
+            .await?;
+        return Ok(Json(json!(page)));
+    }
+    Ok(Json(json!(state.service.sync_bootstrap(&device).await?)))
+}
+
+#[derive(Deserialize)]
+struct DeviceAssetsInput {
+    assets: Vec<rdrive_application::DeviceAssetInput>,
+}
+
+async fn reconcile_device_assets(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<DeviceAssetsInput>,
+) -> ApiResult<Json<Value>> {
+    let device = authenticate_device(&state, &headers).await?;
+    let results = state
+        .service
+        .reconcile_device_assets(&device, &input.assets)
+        .await?;
+    Ok(Json(json!({ "results": results })))
 }
 
 #[derive(Deserialize)]
@@ -1581,16 +1842,48 @@ async fn sync_delta(
 }
 
 #[derive(Deserialize)]
+struct SyncProtocol {
+    protocol: Option<u8>,
+}
+impl SyncProtocol {
+    fn v2(&self) -> Result<bool, AppError> {
+        match self.protocol.unwrap_or(1) {
+            1 => Ok(false),
+            2 => Ok(true),
+            _ => Err(AppError::BadRequest("不支持的同步协议".into())),
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct MutationsInput {
     mutations: Vec<SyncMutation>,
 }
 
 async fn sync_mutations(
     State(state): State<HttpState>,
+    Query(protocol): Query<SyncProtocol>,
     headers: HeaderMap,
     Json(input): Json<MutationsInput>,
 ) -> ApiResult<Json<Value>> {
     let device = authenticate_device(&state, &headers).await?;
+    if protocol.v2()? {
+        let results = state
+            .service
+            .sync_results(&device, &input.mutations, true)
+            .await?;
+        let output = results
+            .into_iter()
+            .zip(&input.mutations)
+            .map(|((result, replayed), input)| {
+                let mut item = json!(result);
+                item["mutation_id"] = json!(input.mutation_id);
+                item["replayed"] = json!(replayed);
+                item
+            })
+            .collect::<Vec<_>>();
+        return Ok(Json(json!({"results":output})));
+    }
     let results = state
         .service
         .apply_sync_mutations(&device, &input.mutations)
@@ -1717,7 +2010,7 @@ async fn vault_list_nodes(
     State(state): State<HttpState>,
     headers: HeaderMap,
     Query(query): Query<NodeQuery>,
-) -> ApiResult<Json<Items<Node>>> {
+) -> ApiResult<Json<Value>> {
     let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
     require_vault(&state, &headers, &owner_id).await?;
     let kind = match query.kind.as_deref() {
@@ -1727,6 +2020,36 @@ async fn vault_list_nodes(
         ),
         None => None,
     };
+    if query.limit.is_some()
+        || query.cursor.is_some()
+        || query.sort.is_some()
+        || query.order.is_some()
+    {
+        let descending = match query.order.as_deref().unwrap_or("asc") {
+            "asc" => false,
+            "desc" => true,
+            _ => return Err(AppError::BadRequest("无效的排序方向".into()).into()),
+        };
+        let page = rdrive_application::DirectoryPage {
+            after: query.cursor,
+            sort: query.sort.unwrap_or_else(|| "name".into()),
+            descending,
+            limit: query.limit.unwrap_or(100),
+        };
+        return Ok(Json(json!(
+            state
+                .service
+                .nodes_page(
+                    &owner_id,
+                    NodeSpace::Private,
+                    query.parent_id.as_deref(),
+                    kind,
+                    query.q.as_deref(),
+                    page
+                )
+                .await?
+        )));
+    }
     let items = state
         .service
         .list_nodes(
@@ -1737,7 +2060,7 @@ async fn vault_list_nodes(
             query.q.as_deref(),
         )
         .await?;
-    Ok(Json(Items { items }))
+    Ok(Json(json!({ "items":items })))
 }
 
 async fn vault_create_folder(
@@ -1768,23 +2091,18 @@ async fn vault_update_node(
 ) -> ApiResult<Json<Node>> {
     let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
     require_vault(&state, &headers, &owner_id).await?;
-    let mut node = state
-        .service
-        .get_node(&owner_id, NodeSpace::Private, &id)
-        .await?;
-    if let Some(name) = input.name {
-        node = state
+    Ok(Json(
+        state
             .service
-            .rename_node(&owner_id, NodeSpace::Private, &id, &name)
-            .await?;
-    }
-    if let Some(parent_id) = input.parent_id {
-        node = state
-            .service
-            .move_node(&owner_id, NodeSpace::Private, &id, parent_id.as_deref())
-            .await?;
-    }
-    Ok(Json(node))
+            .update_node(
+                &owner_id,
+                NodeSpace::Private,
+                &id,
+                input.name.as_deref(),
+                input.parent_id.as_ref().map(|id| id.as_deref()),
+            )
+            .await?,
+    ))
 }
 
 async fn vault_trash_node(
@@ -1994,11 +2312,12 @@ async fn vault_instant_upload(
     Ok(Json(
         state
             .service
-            .instant_upload(
+            .instant_upload_checked(
                 &owner_id,
                 NodeSpace::Private,
                 input,
                 query.policy.unwrap_or_default(),
+                query.expected()?,
             )
             .await?,
     ))
@@ -2015,11 +2334,12 @@ async fn vault_complete_upload(
     Ok(Json(
         state
             .service
-            .complete_upload(
+            .complete_upload_checked(
                 &owner_id,
                 NodeSpace::Private,
                 &id,
                 query.policy.unwrap_or_default(),
+                query.expected()?,
             )
             .await?,
     ))
@@ -2045,6 +2365,43 @@ async fn run_cleanup(
 ) -> ApiResult<Json<rdrive_application::CleanupReport>> {
     let _ = authenticate_user(&state, &headers).await?;
     Ok(Json(state.service.cleanup().await?))
+}
+
+#[derive(Deserialize)]
+struct JobsQuery {
+    state: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+async fn list_jobs(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(query): Query<JobsQuery>,
+) -> ApiResult<Json<Vec<rdrive_application::JobRecord>>> {
+    authenticate_user(&state, &headers).await?;
+    Ok(Json(
+        state
+            .service
+            .list_jobs(
+                query.state.as_deref(),
+                query.limit.unwrap_or(50),
+                query.offset.unwrap_or(0),
+            )
+            .await?,
+    ))
+}
+
+async fn retry_job(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    authenticate_user(&state, &headers).await?;
+    if !state.service.retry_job(&id).await? {
+        return Err(AppError::NotFound("任务不存在或当前状态不可重试".to_string()).into());
+    }
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn get_storage_settings(
@@ -2106,11 +2463,14 @@ async fn authenticate_user(
     state: &HttpState,
     headers: &HeaderMap,
 ) -> ApiResult<rdrive_domain::User> {
-    if let Some(token) = bearer_token(headers) {
-        return Ok(state.service.authenticate_session(&token).await?);
-    }
-    let token = cookie_value(headers, "rdrive_session").ok_or(AppError::Unauthorized)?;
+    let token = session_token(headers)?;
     Ok(state.service.authenticate_session(&token).await?)
+}
+
+fn session_token(headers: &HeaderMap) -> ApiResult<String> {
+    bearer_token(headers)
+        .or_else(|| cookie_value(headers, "rdrive_session"))
+        .ok_or_else(|| AppError::Unauthorized.into())
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<String> {

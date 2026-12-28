@@ -48,6 +48,62 @@ async fn json(response: axum::response::Response) -> Value {
 }
 
 #[tokio::test]
+async fn timeline_requires_authentication_and_rejects_invalid_filters() {
+    let app = app().await;
+    let anonymous = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/media/timeline")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    let auth = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/initialize")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username":"timelineowner","password":"correct-horse"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let session = json(auth).await;
+    let bearer = format!("Bearer {}", session["token"].as_str().unwrap());
+    for query in ["month=2026-00", "kind=unknown", "tz=Unknown%2FTimezone"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/v1/media/timeline?{query}"))
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let response = app
+        .oneshot(
+            Request::get("/api/v1/media/timeline?month=2024-02")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json(response).await,
+        json!({"items":[], "tz":"UTC", "kind":"photo"})
+    );
+}
+
+#[tokio::test]
 async fn http_transport_supports_stream_range_share_and_etag() {
     let app = app().await;
     let response = app

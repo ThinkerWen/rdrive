@@ -1,6 +1,7 @@
 mod media;
 mod metadata;
 mod s3_storage;
+pub mod schema;
 mod security;
 mod storage;
 mod storage_router;

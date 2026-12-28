@@ -654,11 +654,23 @@ pub struct CleanupReport {
     pub expired_grants: u64,
     pub removed_blobs: u64,
     pub removed_changes: u64,
+    pub removed_events: u64,
     pub orphan_object_keys: Vec<BlobLocator>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerEvent {
+    pub seq: i64,
+    pub kind: String,
+    pub aggregate_id: String,
+    pub payload: serde_json::Value,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone)]
 pub struct MediaProcessingJob {
+    pub job_id: String,
+    pub lease_token: String,
     pub asset_id: String,
     pub owner_id: String,
     pub primary_file_id: String,
@@ -668,6 +680,46 @@ pub struct MediaProcessingJob {
     pub mime_type: String,
     pub motion_node_id: Option<String>,
     pub attempt: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewJob {
+    pub kind: String,
+    pub payload: String,
+    pub dedupe_key: Option<String>,
+    pub input_version: Option<String>,
+    pub max_attempts: i64,
+    pub run_after: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaimedJob {
+    pub id: String,
+    pub kind: String,
+    pub payload: String,
+    pub lease_token: String,
+    pub attempt: i64,
+    pub max_attempts: i64,
+    pub input_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JobRecord {
+    pub id: String,
+    pub kind: String,
+    pub payload: String,
+    pub state: String,
+    pub attempts: i64,
+    pub max_attempts: i64,
+    pub progress: i64,
+    pub run_after: DateTime<Utc>,
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    pub input_version: Option<String>,
+    pub dedupe_key: Option<String>,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone)]
@@ -761,6 +813,8 @@ pub struct CompletedDerivative {
 #[derive(Debug, Clone)]
 pub struct CompletedMediaProcessing {
     pub asset_id: String,
+    pub job_id: String,
+    pub lease_token: String,
     pub owner_id: String,
     pub node_id: String,
     pub node_version_id: String,
@@ -780,11 +834,31 @@ pub struct CompletedMediaProcessing {
 }
 
 #[derive(Debug, Clone)]
+pub struct MediaJobFailure {
+    pub job_id: String,
+    pub lease_token: String,
+    pub retryable: bool,
+    pub asset_id: String,
+    pub node_version_id: String,
+    pub attempt: i64,
+    pub status: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct StoredDerivative {
     pub storage_id: String,
     pub storage_key: String,
     pub mime_type: String,
     pub size_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TimelineBucket {
+    pub period: String,
+    pub count: i64,
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -850,4 +924,73 @@ impl From<AccessLink> for AccessLinkView {
         let locked = link.password_hash.is_some();
         Self { link, locked }
     }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct DirectoryPage {
+    pub after: Option<String>,
+    pub sort: String,
+    pub descending: bool,
+    pub limit: i64,
+}
+
+#[derive(serde::Serialize)]
+pub struct DirectoryResult {
+    pub items: Vec<Node>,
+    pub has_more: bool,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetReference {
+    pub node_id: String,
+    pub path: String,
+    pub version: i64,
+    pub role: String,
+}
+#[derive(Debug, Serialize)]
+pub struct AssetReferences {
+    pub asset_id: String,
+    pub revision: String,
+    pub references: Vec<AssetReference>,
+}
+#[derive(Debug, Deserialize)]
+pub struct AssetTrash {
+    pub asset_id: String,
+    pub revision: String,
+    pub node_ids: Vec<String>,
+}
+#[derive(Debug, Deserialize)]
+pub struct DeviceAssetInput {
+    #[serde(default)]
+    pub library_id: String,
+    pub local_asset_id: String,
+    pub asset_id: Option<String>,
+    pub motion_asset_id: Option<String>,
+    pub source_album: Option<String>,
+    pub original_name: Option<String>,
+    pub source_modified_at: Option<String>,
+    pub checksum_sha256: String,
+    pub size_bytes: i64,
+    #[serde(default)]
+    pub live_photo: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeviceAssetStatus {
+    pub local_asset_id: String,
+    pub asset_id: Option<String>,
+    pub motion_asset_id: Option<String>,
+    pub status: String,
+}
+#[derive(Debug, Serialize)]
+pub struct SnapshotPage {
+    pub snapshot_id: String,
+    pub high_water: i64,
+    pub expires_at: DateTime<Utc>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+    pub nodes: Vec<Node>,
+    pub collections: Vec<Collection>,
+    pub members: Vec<serde_json::Value>,
 }

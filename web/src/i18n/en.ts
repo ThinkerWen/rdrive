@@ -1,4 +1,8 @@
 export const english: Record<string, string> = {
+  '时间轴': 'Timeline',
+  '全部日期': 'All dates',
+  '查看整月': 'View month',
+  '暂无媒体': 'No media',
   'RDrive': 'RDrive',
   '个人云工作台': 'Personal cloud workspace',
   '个人工作台': 'Workspace',

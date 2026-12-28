@@ -96,6 +96,15 @@ export function uploadAvatar(file: File): Promise<{ user: User }> {
   })
 }
 
+function uploadPolicy(policy: UploadConflictPolicy, check: UploadCheck) {
+  const params = new URLSearchParams({ policy })
+  if (policy === 'overwrite' && check.overwrite_target) {
+    params.set('expected_id', check.overwrite_target.id)
+    params.set('expected_version', String(check.overwrite_target.version))
+  }
+  return params
+}
+
 export async function uploadFile(
   file: File,
   parentId: string | null,
@@ -126,7 +135,7 @@ export async function uploadFile(
       if (policy === 'skip') return null
       try {
         const result = await api.post<UploadFinalizeResult>(
-          `${basePath}/instant?policy=${policy}`,
+          `${basePath}/instant?${uploadPolicy(policy, preflight)}`,
           lookup,
         )
         onProgress(100)
@@ -139,8 +148,8 @@ export async function uploadFile(
         }
       }
     }
-  } catch {
-    // 哈希或预检失败时回退到普通上传，最终仍会在服务端按内容复用 blob。
+  } catch (cause) {
+    if (cause instanceof ApiError && cause.status === 412) throw cause
   }
   const session = await api.post<UploadSession>(basePath, {
     parent_id: parentId,
@@ -187,7 +196,7 @@ export async function uploadFile(
       }
       try {
         const result = await api.post<UploadFinalizeResult>(
-          `${basePath}/${session.id}/complete?policy=${policy}`,
+          `${basePath}/${session.id}/complete?${uploadPolicy(policy, check)}`,
         )
         onProgress(100)
         finished = true
