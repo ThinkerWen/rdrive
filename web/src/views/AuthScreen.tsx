@@ -1,6 +1,7 @@
 import { ArrowRight, Cloud, ShieldCheck, WarningCircle } from '@phosphor-icons/react'
 import { useState, type FormEvent } from 'react'
 import { api } from '@/api'
+import { LanguageSwitch } from '@/components/LanguageSwitch'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
@@ -55,7 +56,10 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
   }
 
   return (
-    <main className="flex min-h-dvh flex-col items-center justify-center bg-shell px-4 py-8">
+    <main className="relative flex min-h-dvh flex-col items-center justify-center bg-shell px-4 py-8">
+      <div className="absolute right-4 top-4">
+        <LanguageSwitch />
+      </div>
       <div className="mb-6 flex flex-col items-center gap-2">
         <div className="flex items-center gap-2.5">
           <span className="grid size-10 place-items-center rounded-xl bg-primary text-primary-foreground shadow-sm">

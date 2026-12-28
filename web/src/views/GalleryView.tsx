@@ -66,6 +66,7 @@ import { Spinner } from '@/components/ui/spinner'
 import { Textarea } from '@/components/ui/textarea'
 import { uploadDropHandlers } from '@/lib/upload-drop'
 import { cn } from '@/lib/utils'
+import { t } from '@/i18n'
 import type {
   Collection,
   MediaAsset,
@@ -142,7 +143,18 @@ interface GalleryViewProps {
 }
 
 export function GalleryView({ notify, kind }: GalleryViewProps) {
-  const config = MEDIA_CONFIG[kind]
+  const baseConfig = MEDIA_CONFIG[kind]
+  const config = {
+    ...baseConfig,
+    title: t(baseConfig.title),
+    subtitle: t(baseConfig.subtitle),
+    uploadLabel: t(baseConfig.uploadLabel),
+    uploadBusy: t(baseConfig.uploadBusy),
+    uploadDone: t(baseConfig.uploadDone),
+    invalidType: t(baseConfig.invalidType),
+    emptyTitle: t(baseConfig.emptyTitle),
+    emptyDescription: t(baseConfig.emptyDescription),
+  }
   const KindIcon = config.icon
   const [media, setMedia] = useState<MediaAsset[]>([])
   const [collections, setCollections] = useState<Collection[]>([])

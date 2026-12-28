@@ -1,4 +1,5 @@
 import type { UploadFinalizeResult } from './types'
+import { currentLocale, t } from './i18n'
 
 export function formatBytes(bytes: number): string {
   if (bytes === 0) return '0 B'
@@ -10,7 +11,7 @@ export function formatBytes(bytes: number): string {
 
 export function formatDate(value: string | null | undefined): string {
   if (!value) return '—'
-  return new Intl.DateTimeFormat('zh-CN', {
+  return new Intl.DateTimeFormat(currentLocale(), {
     year: 'numeric',
     month: 'short',
     day: 'numeric',
@@ -20,12 +21,12 @@ export function formatDate(value: string | null | undefined): string {
 }
 
 export function relativeTime(value: string | null | undefined): string {
-  if (!value) return '从未'
+  if (!value) return t('从未')
   const seconds = Math.floor((Date.now() - new Date(value).getTime()) / 1000)
-  if (seconds < 60) return '刚刚'
-  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟前`
-  if (seconds < 86400) return `${Math.floor(seconds / 3600)} 小时前`
-  return `${Math.floor(seconds / 86400)} 天前`
+  if (seconds < 60) return t('刚刚')
+  if (seconds < 3600) return t('{0} 分钟前', [Math.floor(seconds / 60)])
+  if (seconds < 86400) return t('{0} 小时前', [Math.floor(seconds / 3600)])
+  return t('{0} 天前', [Math.floor(seconds / 86400)])
 }
 
 export function errorMessage(error: unknown): string {

@@ -1,3 +1,5 @@
+import { t } from '@/i18n'
+
 export type DocumentPreviewKind = 'markdown' | 'csv' | 'code' | 'text'
 
 export interface DocumentFormat {
@@ -286,8 +288,8 @@ export function normalizeCodeLanguage(language?: string): string {
 
 export function documentLanguageLabel(language?: string): string {
   const canonical = canonicalLanguage(language)
-  if (!canonical) return language?.trim() || '纯文本'
-  return FORMAT_LABELS[canonical] ?? canonical.toUpperCase()
+  if (!canonical) return language?.trim() || t('纯文本')
+  return t(FORMAT_LABELS[canonical] ?? canonical.toUpperCase())
 }
 
 export function inferDocumentFormat(input: {
@@ -316,7 +318,7 @@ export function inferDocumentFormat(input: {
   if (language === 'xml' && ['html', 'htm', 'xhtml'].includes(extension)) {
     label = 'HTML'
   }
-  return { kind, language, label }
+  return { kind, language, label: t(label) }
 }
 
 export function isTextPreviewable(name?: string, mimeType?: string): boolean {

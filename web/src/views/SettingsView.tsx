@@ -18,6 +18,7 @@ import {
 import { useEffect, useRef, useState } from 'react'
 import { api, uploadAvatar } from '@/api'
 import { UserAvatar } from '@/components/UserAvatar'
+import { useTranslation } from '@/i18n/react'
 import { Surface, ToolbarActions, ToolbarCard, ToolbarRow, ViewShell } from '@/components/Workspace'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -87,6 +88,7 @@ export function SettingsView({
   onStorageChanged,
   onImagebedChanged,
 }: SettingsViewProps) {
+  const { t } = useTranslation()
   const [settings, setSettings] = useState<StorageSettingsView | null>(null)
   const [site, setSite] = useState<SiteSettings | null>(null)
   const [savingSite, setSavingSite] = useState(false)
@@ -868,7 +870,7 @@ export function SettingsView({
                       <Separator />
                       <div className="flex items-center justify-between gap-3">
                         <span className="text-muted-foreground">配置来源</span>
-                        <Badge variant="outline">{SOURCE_LABEL[settings.source]}</Badge>
+                        <Badge variant="outline">{t(SOURCE_LABEL[settings.source])}</Badge>
                       </div>
                       <Separator />
                       <div className="flex items-center justify-between gap-3">

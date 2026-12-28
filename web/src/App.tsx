@@ -24,6 +24,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { api, ApiError } from '@/api'
 import { IconAction } from '@/components/IconAction'
+import { LanguageSwitch } from '@/components/LanguageSwitch'
 import { UserAvatar } from '@/components/UserAvatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -41,6 +42,7 @@ import { Spinner } from '@/components/ui/spinner'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
+import { t, useLocale } from '@/i18n'
 import type {
   ImagebedSettingsView,
   StorageBackend,
@@ -122,6 +124,7 @@ function notify(message: string, tone: 'success' | 'error' = 'success') {
 }
 
 export default function App() {
+  useLocale()
   const shareMatch = window.location.pathname.match(/^\/s\/([^/]+)\/?$/)
   if (shareMatch) {
     return (
@@ -225,7 +228,7 @@ function WorkbenchApp() {
 
   const used = user.used_bytes + user.reserved_bytes
   const percent = Math.min(100, Math.round((used / Math.max(1, user.quota_bytes)) * 100))
-  const groups: NavItem['group'][] = ['空间', '管理与同步']
+  const groups = Array.from(new Set(NAV_ITEMS.map((item) => item.group)))
 
   return (
     <TooltipProvider delayDuration={300}>
@@ -255,7 +258,7 @@ function WorkbenchApp() {
             {groups.map((group) => (
               <div key={group} className="mb-5">
                 <div className="mb-1.5 px-3 text-[11px] font-medium tracking-wide text-muted-foreground">
-                  {group}
+                  {t(group)}
                 </div>
                 <div className="flex flex-col gap-0.5">
                   {NAV_ITEMS.filter(
@@ -284,7 +287,7 @@ function WorkbenchApp() {
                         }}
                       >
                         <ItemIcon weight={selected ? 'fill' : 'regular'} size={20} />
-                        <span>{item.label}</span>
+                        <span>{t(item.label)}</span>
                       </a>
                     )
                   })}
@@ -337,7 +340,7 @@ function WorkbenchApp() {
             <div className="hidden min-w-0 items-center gap-1.5 text-sm sm:flex">
               <span className="font-medium text-foreground/90">个人工作台</span>
               <CaretRight size={12} className="text-muted-foreground" />
-              <span className="text-muted-foreground">{VIEW_TITLES[active]}</span>
+              <span className="text-muted-foreground">{t(VIEW_TITLES[active])}</span>
             </div>
             <div className="flex-1" />
             <div className="hidden h-8 items-center gap-2 rounded-full border border-border bg-card px-3 text-xs text-muted-foreground md:flex">
@@ -347,6 +350,7 @@ function WorkbenchApp() {
             <IconAction label={theme === 'light' ? '切换到深色模式' : '切换到浅色模式'} onClick={toggleTheme}>
               {theme === 'light' ? <Moon /> : <Sun />}
             </IconAction>
+            <LanguageSwitch />
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button variant="ghost" className="h-9 gap-2 rounded-full px-1.5">

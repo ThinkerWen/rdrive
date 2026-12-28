@@ -7,6 +7,7 @@ import { Field, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { errorMessage } from '@/utils'
+import { t } from '@/i18n'
 
 const MiB = 1024 * 1024
 const limits = [
@@ -100,7 +101,7 @@ export function SiteSettingsCard({ settings, saving, onSaving, onSaved, notify }
           </Field>
           {limits.map(([key, label]) => (
             <Field key={key}>
-              <FieldLabel htmlFor={key}>{label}</FieldLabel>
+              <FieldLabel htmlFor={key}>{t(label)}</FieldLabel>
               <div className="relative">
                 <Input id={key} type="number" min={key === 'max_media_bytes' ? 0 : 65536 / MiB} step="any" inputMode="decimal"
                   placeholder={defaults[key]} className="pr-14" disabled={saving} value={draft[key]}

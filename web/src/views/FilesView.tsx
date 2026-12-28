@@ -65,6 +65,7 @@ import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { inferDocumentFormat, isTextPreviewable } from '@/lib/document-preview'
 import { uploadDropHandlers } from '@/lib/upload-drop'
 import { cn } from '@/lib/utils'
+import { t } from '@/i18n'
 import type { AccessLink, Node } from '@/types'
 import {
   errorMessage,
@@ -527,7 +528,7 @@ export function FilesView({ folderId, onNavigateFolder, notify }: FilesViewProps
                   )}
                   onClick={() => jumpTo(index)}
                 >
-                  {crumb.name}
+                  {crumb.id === null ? t('我的空间') : crumb.name}
                 </button>
               </div>
             ))}

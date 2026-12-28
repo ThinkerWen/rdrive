@@ -2,6 +2,7 @@ import Plyr from 'plyr'
 import 'plyr/dist/plyr.css'
 import { useEffect, useRef } from 'react'
 import { cn } from '@/lib/utils'
+import { t, useLocale } from '@/i18n'
 
 const PLYR_ICON_URL = `${import.meta.env.BASE_URL}plyr.svg`
 
@@ -33,41 +34,43 @@ const AUDIO_CONTROLS = [
   'airplay',
 ]
 
-const I18N = {
-  restart: '重新播放',
-  rewind: '后退 {seektime} 秒',
-  play: '播放',
-  pause: '暂停',
-  fastForward: '快进 {seektime} 秒',
-  seek: '跳转',
-  seekLabel: '{currentTime} / {duration}',
-  played: '已播放',
-  buffered: '已缓冲',
-  currentTime: '当前时间',
-  duration: '总时长',
-  volume: '音量',
-  mute: '静音',
-  unmute: '取消静音',
-  enableCaptions: '开启字幕',
-  disableCaptions: '关闭字幕',
-  download: '下载',
-  enterFullscreen: '进入全屏',
-  exitFullscreen: '退出全屏',
-  frameTitle: '{title} 播放器',
-  captions: '字幕',
-  settings: '设置',
-  pip: '画中画',
-  menuBack: '返回上一级菜单',
-  speed: '播放速度',
-  normal: '正常',
-  quality: '画质',
-  loop: '循环播放',
-  start: '开始',
-  end: '结束',
-  all: '全部',
-  reset: '重置',
-  disabled: '已禁用',
-  enabled: '已启用',
+function playerI18n() {
+  return {
+    restart: '重新播放',
+    rewind: '后退 {seektime} 秒',
+    play: '播放',
+    pause: '暂停',
+    fastForward: '快进 {seektime} 秒',
+    seek: '跳转',
+    seekLabel: '{currentTime} / {duration}',
+    played: '已播放',
+    buffered: '已缓冲',
+    currentTime: '当前时间',
+    duration: '总时长',
+    volume: '音量',
+    mute: '静音',
+    unmute: '取消静音',
+    enableCaptions: '开启字幕',
+    disableCaptions: '关闭字幕',
+    download: '下载',
+    enterFullscreen: '进入全屏',
+    exitFullscreen: '退出全屏',
+    frameTitle: '{title} 播放器',
+    captions: '字幕',
+    settings: '设置',
+    pip: '画中画',
+    menuBack: '返回上一级菜单',
+    speed: '播放速度',
+    normal: '正常',
+    quality: '画质',
+    loop: '循环播放',
+    start: '开始',
+    end: '结束',
+    all: '全部',
+    reset: '重置',
+    disabled: '已禁用',
+    enabled: '已启用',
+  }
 }
 
 interface PlyrMediaProps {
@@ -89,6 +92,7 @@ export function PlyrMedia({
   className,
   onLoadedMetadata,
 }: PlyrMediaProps) {
+  const locale = useLocale()
   const containerRef = useRef<HTMLDivElement>(null)
   const metadataHandlerRef = useRef(onLoadedMetadata)
   metadataHandlerRef.current = onLoadedMetadata
@@ -133,7 +137,7 @@ export function PlyrMedia({
       invertTime: false,
       toggleInvert: true,
       seekTime: 10,
-      i18n: I18N,
+      i18n: playerI18n(),
       iconUrl: PLYR_ICON_URL,
       blankVideo: kind === 'audio' ? 'data:audio/mp3;base64,' : 'data:video/mp4;base64,',
       keyboard: { focused: true, global: false },
@@ -161,7 +165,7 @@ export function PlyrMedia({
       media.remove()
       container.replaceChildren()
     }
-  }, [src, kind, poster, autoPlay, title])
+  }, [src, kind, poster, autoPlay, title, locale])
 
   return (
     <div

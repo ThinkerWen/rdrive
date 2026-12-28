@@ -10,6 +10,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { api, ApiError } from '@/api'
 import { DocumentPreview } from '@/components/DocumentPreview'
 import { FileTypeIcon } from '@/components/FileIcon'
+import { LanguageSwitch } from '@/components/LanguageSwitch'
 import { PlyrMedia } from '@/components/PlyrMedia'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -137,10 +138,13 @@ export function PublicShare({ token }: { token: string }) {
             </span>
             <span className="text-lg font-semibold tracking-[-0.02em]">RDrive</span>
           </div>
-          <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
-            <ShieldCheck size={15} />
-            安全分享
-          </span>
+          <div className="flex items-center gap-2">
+            <span className="hidden items-center gap-1.5 text-xs text-muted-foreground sm:flex">
+              <ShieldCheck size={15} />
+              安全分享
+            </span>
+            <LanguageSwitch />
+          </div>
         </div>
       </header>
 
