@@ -20,7 +20,7 @@ import {
   X,
 } from '@phosphor-icons/react'
 import type { Icon } from '@phosphor-icons/react'
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { api, ApiError } from '@/api'
 import { IconAction } from '@/components/IconAction'
@@ -109,13 +109,20 @@ const VIEW_TITLES: Record<ViewKey, string> = {
   settings: '设置',
 }
 
+function workspaceRoute(path: string): { view: ViewKey; folderId: string | null } {
+  const match = path.match(/^\/files\/([\w-]+)\/?$/)
+  if (match) return { view: 'files', folderId: match[1] }
+  const view = NAV_ITEMS.find((item) => path.replace(/\/$/, '') === `/${item.key}`)?.key
+  return { view: view ?? 'files', folderId: null }
+}
+
 function notify(message: string, tone: 'success' | 'error' = 'success') {
   if (tone === 'error') toast.error(message)
   else toast.success(message)
 }
 
 export default function App() {
-  const shareMatch = window.location.pathname.match(/^\/s\/([^/]+)$/)
+  const shareMatch = window.location.pathname.match(/^\/s\/([^/]+)\/?$/)
   if (shareMatch) {
     return (
       <TooltipProvider delayDuration={300}>
@@ -129,13 +136,32 @@ export default function App() {
 function WorkbenchApp() {
   const [user, setUser] = useState<User | null>(null)
   const [checking, setChecking] = useState(true)
-  const [active, setActive] = useState<ViewKey>('files')
+  const [path, setPath] = useState(() => window.location.pathname)
+  const { view: active, folderId } = workspaceRoute(path)
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [storageBackend, setStorageBackend] = useState<StorageBackend>('local')
-  const [imagebedEnabled, setImagebedEnabled] = useState(false)
+  const [imagebedEnabled, setImagebedEnabled] = useState<boolean | null>(null)
   const [theme, setTheme] = useState<'light' | 'dark'>(
     document.documentElement.classList.contains('dark') ? 'dark' : 'light',
   )
+
+  useEffect(() => {
+    const syncLocation = () => setPath(window.location.pathname)
+    window.addEventListener('popstate', syncLocation)
+    return () => window.removeEventListener('popstate', syncLocation)
+  }, [])
+
+  const navigate = useCallback((next: string, replace = false) => {
+    if (window.location.pathname !== next) {
+      if (replace) window.history.replaceState(null, '', next)
+      else window.history.pushState(null, '', next)
+    }
+    setPath(next)
+  }, [])
+
+  const navigateFolder = useCallback((id: string | null, replace = false) => {
+    navigate(id ? `/files/${encodeURIComponent(id)}` : '/files', replace)
+  }, [navigate])
 
   useEffect(() => {
     api.get<{ kind: string; user?: User }>('/auth/me')
@@ -161,8 +187,8 @@ function WorkbenchApp() {
   }, [user])
 
   useEffect(() => {
-    if (!imagebedEnabled && active === 'imagebed') setActive('files')
-  }, [active, imagebedEnabled])
+    if (user && imagebedEnabled === false && active === 'imagebed') navigate('/files', true)
+  }, [active, imagebedEnabled, navigate, user])
 
   function toggleTheme() {
     const next = theme === 'light' ? 'dark' : 'light'
@@ -175,6 +201,7 @@ function WorkbenchApp() {
     try {
       await api.post('/auth/logout')
     } finally {
+      setImagebedEnabled(null)
       setUser(null)
     }
   }
@@ -188,7 +215,7 @@ function WorkbenchApp() {
           </span>
           <span className="flex items-center gap-2">
             <Spinner />
-            正在打开 rdrive…
+            正在打开 RDrive…
           </span>
         </div>
       </div>
@@ -214,7 +241,7 @@ function WorkbenchApp() {
               <span className="grid size-8 place-items-center rounded-[10px] bg-primary text-primary-foreground shadow-sm">
                 <Cloud weight="fill" size={19} />
               </span>
-              <span className="text-[18px] font-semibold tracking-[-0.02em]">rdrive</span>
+              <span className="text-[18px] font-semibold tracking-[-0.02em]">RDrive</span>
               <Badge variant="secondary" className="h-4 px-1.5 text-[10px] text-muted-foreground">
                 v0.2
               </Badge>
@@ -238,9 +265,10 @@ function WorkbenchApp() {
                     const ItemIcon = item.icon
                     const selected = active === item.key
                     return (
-                      <button
+                      <a
                         key={item.key}
-                        type="button"
+                        href={`/${item.key}`}
+                        aria-current={selected ? 'page' : undefined}
                         className={cn(
                           'flex h-10 items-center gap-3 rounded-full px-3.5 text-left text-sm transition-colors',
                           item.nested ? 'ml-3 w-[calc(100%-0.75rem)]' : 'w-full',
@@ -248,14 +276,16 @@ function WorkbenchApp() {
                             ? 'bg-sidebar-accent font-medium text-sidebar-accent-foreground'
                             : 'text-sidebar-foreground/80 hover:bg-secondary hover:text-sidebar-foreground',
                         )}
-                        onClick={() => {
-                          setActive(item.key)
+                        onClick={(event) => {
+                          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+                          event.preventDefault()
+                          navigate(`/${item.key}`)
                           setSidebarOpen(false)
                         }}
                       >
                         <ItemIcon weight={selected ? 'fill' : 'regular'} size={20} />
                         <span>{item.label}</span>
-                      </button>
+                      </a>
                     )
                   })}
                 </div>
@@ -335,7 +365,7 @@ function WorkbenchApp() {
                 </DropdownMenuGroup>
                 <DropdownMenuSeparator />
                 <DropdownMenuGroup>
-                  <DropdownMenuItem onSelect={() => setActive('settings')}>
+                  <DropdownMenuItem onSelect={() => navigate('/settings')}>
                     <GearSix data-icon="inline-start" />
                     设置
                   </DropdownMenuItem>
@@ -349,7 +379,7 @@ function WorkbenchApp() {
           </header>
 
           <main className="flex min-h-0 flex-1 flex-col px-2 pb-2 md:px-3 md:pb-3">
-            {active === 'files' && <FilesView notify={notify} />}
+            {active === 'files' && <FilesView folderId={folderId} onNavigateFolder={navigateFolder} notify={notify} />}
             {active === 'gallery' && <GalleryView notify={notify} kind="photo" />}
             {active === 'videos' && <GalleryView notify={notify} kind="video" />}
             {active === 'music' && <GalleryView notify={notify} kind="music" />}

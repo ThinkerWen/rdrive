@@ -84,6 +84,125 @@ async fn initialize(app: &axum::Router) -> String {
     json(response).await["token"].as_str().unwrap().to_string()
 }
 
+#[tokio::test]
+async fn site_settings_apply_to_new_uploads_and_reset_to_deployment_values() {
+    let app = app().await;
+    let path = "/api/v1/admin/settings/site";
+    let public = "/api/v1/site";
+    let title = json(request(&app, Method::GET, public, None, None).await).await;
+    assert_eq!(title, json!({"title":"RDrive"}));
+    for method in [Method::GET, Method::PUT] {
+        let response = request(&app, method, path, None, Some(json!({}))).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let session = initialize(&app).await;
+    let token = Some(session.as_str());
+    let initial = json(request(&app, Method::GET, path, token, None).await).await;
+    let input = json!({
+        "title": "  私人云盘 & 相册  ",
+        "default_chunk_size": 131072,
+        "max_part_size": 262144,
+        "max_media_bytes": 200000
+    });
+    let response = request(&app, Method::PUT, path, token, Some(input)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved = json(response).await;
+    assert_eq!(saved["overrides"]["max_media_bytes"], 200000);
+    assert_eq!(
+        json(request(&app, Method::GET, public, None, None).await).await,
+        json!({"title":"私人云盘 & 相册"})
+    );
+    for invalid in [
+        json!({"title":"  "}),
+        json!({"icon":"https://example.com"}),
+        json!({"default_chunk_size":65535}),
+        json!({"max_part_size":65536}),
+        json!({"max_avatar_bytes":-1}),
+        json!({"max_media_bytes":-1}),
+    ] {
+        let response = request(&app, Method::PUT, path, token, Some(invalid)).await;
+        assert!(response.status().is_client_error());
+    }
+    assert_eq!(
+        json(request(&app, Method::GET, path, token, None).await).await,
+        saved
+    );
+    let limits = json(request(&app, Method::GET, "/api/v1/capabilities", None, None).await).await;
+    for key in ["default_chunk_size", "max_part_size", "max_media_bytes"] {
+        assert_eq!(limits["limits"][key], saved["overrides"][key]);
+    }
+    let upload = |name: &str, chunk: Option<i64>| {
+        json!({
+            "name": name, "size_bytes": 300000, "mime_type":"text/plain", "chunk_size":chunk
+        })
+    };
+    for (name, mime) in [
+        ("photo.JPG", "application/octet-stream"),
+        ("track", "audio/mpeg"),
+        ("clip.mp4", "text/plain"),
+    ] {
+        let mut body = upload(name, None);
+        body["mime_type"] = json!(mime);
+        let blocked = request(&app, Method::POST, "/api/v1/uploads", token, Some(body)).await;
+        assert_eq!(blocked.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let first = json(
+        request(
+            &app,
+            Method::POST,
+            "/api/v1/uploads",
+            token,
+            Some(upload("one.txt", None)),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(first["chunk_size"], 131072);
+    let second = json(
+        request(
+            &app,
+            Method::POST,
+            "/api/v1/uploads",
+            token,
+            Some(upload("two.txt", Some(500000))),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(second["chunk_size"], 262144);
+    let smaller = json!({"default_chunk_size":65536, "max_part_size":65536});
+    let result = request(&app, Method::PUT, path, token, Some(smaller)).await;
+    assert_eq!(result.status(), StatusCode::OK);
+    let part = Request::builder()
+        .method(Method::PUT)
+        .uri(format!(
+            "/api/v1/uploads/{}/parts/1",
+            first["id"].as_str().unwrap()
+        ))
+        .header(header::AUTHORIZATION, format!("Bearer {session}"))
+        .body(Body::from(vec![0; 131072]))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(part).await.unwrap().status(),
+        StatusCode::OK
+    );
+    let reset = request(&app, Method::PUT, path, token, Some(json!({}))).await;
+    assert_eq!(json(reset).await, initial);
+    let unlimited = request(
+        &app,
+        Method::POST,
+        "/api/v1/uploads",
+        token,
+        Some(upload("clip.mp4", None)),
+    )
+    .await;
+    assert_eq!(unlimited.status(), StatusCode::OK);
+    assert_eq!(
+        json(request(&app, Method::GET, public, None, None).await).await,
+        title
+    );
+}
+
 async fn upload_file(
     app: &axum::Router,
     token: &str,

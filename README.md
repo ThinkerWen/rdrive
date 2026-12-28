@@ -46,12 +46,12 @@ cd rdrive
 docker compose up -d --build
 ```
 
-服务默认监听 `http://127.0.0.1:7331`，可通过 `RDRIVE_PORT` 调整宿主机映射端口。SQLite 数据库与对象文件持久化在 `rdrive-data` 数据卷的 `/data` 目录中。Compose 会同时启动 HTTP 服务与周期维护进程 `rdrive-worker`。
+服务默认监听 `http://127.0.0.1:2778`，可通过 `RDRIVE_PORT` 调整宿主机映射端口。SQLite 数据库与对象文件持久化在 `rdrive-data` 数据卷的 `/data` 目录中。Compose 会同时启动 HTTP 服务与周期维护进程 `rdrive-worker`。
 
 首次打开页面时选择初始化所有者，或者调用初始化接口：
 
 ```bash
-curl -X POST http://127.0.0.1:7331/api/v1/auth/initialize \
+curl -X POST http://127.0.0.1:2778/api/v1/auth/initialize \
   -H "content-type: application/json" \
   -d '{"username":"owner","password":"change-this-password"}'
 ```
@@ -77,7 +77,7 @@ pnpm install
 pnpm build
 cd ..
 
-# 启动服务，默认 http://127.0.0.1:7331
+# 启动服务，默认 http://127.0.0.1:2778
 cargo run --release
 ```
 
@@ -102,9 +102,17 @@ cargo run --bin rdrive-migrate -- preflight --legacy-db old.db     # 旧版 z-dr
 
 支持项目根目录 `.env` 文件或环境变量。常用配置如下：
 
+Web「设置 → 站点与上传」可修改浏览器标签标题、默认分片大小、单个分片上限和媒体上传上限。媒体上限按网盘中单个图片、视频或音频文件计算，默认 0（不限）；图床使用独立上限。标题默认为 `RDrive`，网站图标固定使用 `web/public/favicon.png`。
+
+在「设置 → 图床」可修改公网地址和单张图片上限。两块设置均保存在 SQLite 中，清空单项并保存即可恢复部署默认值。头像上限由 `RDRIVE_MAX_AVATAR_BYTES` 控制。
+
+分片大小至少为 64 KiB，默认分片不能超过单个分片上限。新建上传会话读取最新配置，续传沿用创建会话时的设置。修改公网地址后，新生成和重新复制的图床链接会使用新地址。
+
+工作台页面可通过 `/settings`、`/gallery`、`/files/<文件夹 ID>` 等路径直接打开。反向代理应将工作台路径交给 RDrive 的前端入口处理。
+
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `RDRIVE_BIND` | `127.0.0.1:7331` | HTTP 监听地址 |
+| `RDRIVE_BIND` | `127.0.0.1:2778` | HTTP 监听地址 |
 | `RDRIVE_DATA_DIR` | `data` | 数据根目录 |
 | `RDRIVE_DATABASE_PATH` | `data/rdrive.db` | SQLite 数据库文件 |
 | `RDRIVE_STORAGE_PATH` | `data/objects` | 本地对象、上传暂存与媒体临时文件目录 |
@@ -136,7 +144,7 @@ Docker 单独运行示例：
 docker build -t rdrive:0.2.0 .
 docker run -d --name rdrive \
   --restart unless-stopped \
-  -p 7331:7331 \
+  -p 2778:2778 \
   -v rdrive-data:/data \
   rdrive:0.2.0
 
@@ -218,7 +226,7 @@ cd web && pnpm build
 ## 部署建议
 
 - 使用 HTTPS 反向代理时设置 `RDRIVE_COOKIE_SECURE=true`，并配置 `RDRIVE_PUBLIC_BASE_URL`，避免图床短链依赖请求的 Host 头。
-- 反向代理的请求体上限应不小于 `RDRIVE_MAX_PART_BYTES`，并正确转发 `Range` 请求头与 `206` 响应。
+- 反向代理的请求体上限应覆盖当前分片、图床与头像上限，并为 multipart 表单预留空间。请正确转发 `Range` 请求头与 `206` 响应。
 - 图床短链 `/i/` 需要直接转发到 rdrive，并保留 `Content-Type`、`ETag` 与缓存头。
 - 公网部署建议在反向代理层对登录、分享解锁与图床上传增加速率限制。
 - 不要直接暴露 SQLite 数据库文件、对象目录或 `.env` 文件；请定期备份整个数据目录。

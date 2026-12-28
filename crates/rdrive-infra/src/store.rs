@@ -227,6 +227,30 @@ impl SqliteStore {
 
 #[async_trait]
 impl DriveStore for SqliteStore {
+    async fn site_overrides(&self) -> Result<rdrive_application::SiteOverrides, AppError> {
+        let value: Option<String> =
+            sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'site'")
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(database_error)?;
+        value
+            .map(|raw| serde_json::from_str(&raw))
+            .transpose()
+            .map(Option::unwrap_or_default)
+            .map_err(|error| AppError::Internal(format!("解析站点设置失败: {error}")))
+    }
+
+    async fn patch_site_overrides(
+        &self,
+        settings: serde_json::Value,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        sqlx::query("INSERT INTO app_settings(key, value, updated_at) VALUES ('site', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = json_patch(app_settings.value, excluded.value), updated_at = excluded.updated_at")
+            .bind(settings.to_string()).bind(now).execute(&self.pool).await.map_err(database_error)?;
+        Ok(())
+    }
+
     async fn has_users(&self) -> Result<bool, AppError> {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
             .fetch_one(&self.pool)
@@ -1919,6 +1943,7 @@ impl DriveStore for SqliteStore {
         checksum_sha256: &str,
         policy: UploadConflictPolicy,
         now: DateTime<Utc>,
+        max_media_bytes: i64,
     ) -> Result<UploadFinalizeResult, AppError> {
         let mut tx = self
             .pool
@@ -1948,6 +1973,11 @@ impl DriveStore for SqliteStore {
         let Some((file_id, blob_id, file_size, file_mime)) = existing_file else {
             return Err(AppError::NotFound("云端不存在相同内容的文件".to_string()));
         };
+        if max_media_bytes > 0 && file_size > max_media_bytes && media_kind(&file_mime).is_some() {
+            return Err(AppError::PayloadTooLarge(format!(
+                "媒体文件超过单文件上传上限（{max_media_bytes} 字节）"
+            )));
+        }
         validate_parent(&mut tx, owner_id, parent_id, space).await?;
         let existing = find_active_child(&mut *tx, owner_id, space, parent_id, name).await?;
         let reused = if policy == UploadConflictPolicy::Reuse {

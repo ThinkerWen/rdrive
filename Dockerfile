@@ -65,17 +65,17 @@ COPY --from=web-build /build/web/dist /app/web/dist
 
 RUN mkdir -p /data && chown -R rdrive:rdrive /data /app
 
-ENV RDRIVE_BIND=0.0.0.0:7331 \
+ENV RDRIVE_BIND=0.0.0.0:2778 \
     RDRIVE_DATA_DIR=/data \
     RDRIVE_WEB_DIR=/app/web/dist
 
-EXPOSE 7331
+EXPOSE 2778
 VOLUME ["/data"]
 
 USER rdrive
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:7331/api/v1/health > /dev/null || exit 1
+  CMD curl -fsS http://127.0.0.1:2778/api/v1/health > /dev/null || exit 1
 
 ENTRYPOINT ["tini", "-g", "--"]
 CMD ["rdrive"]

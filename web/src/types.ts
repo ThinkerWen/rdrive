@@ -272,8 +272,15 @@ export interface ImagebedSettingsView {
   enabled: boolean
   public_base_url: string | null
   max_upload_bytes: number
+  defaults: ImagebedOverrides
+  overrides: ImagebedOverrides
   upload_scope: string
   authorization: ImagebedAuthorizationView
+}
+
+interface ImagebedOverrides {
+  public_base_url: string | null
+  max_imagebed_bytes: number | null
 }
 
 export interface IssuedImagebedAuthorization {

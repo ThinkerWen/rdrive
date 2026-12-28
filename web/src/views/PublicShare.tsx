@@ -135,7 +135,7 @@ export function PublicShare({ token }: { token: string }) {
             <span className="grid size-8 place-items-center rounded-[10px] bg-primary text-primary-foreground shadow-sm">
               <Cloud weight="fill" size={19} />
             </span>
-            <span className="text-lg font-semibold tracking-[-0.02em]">rdrive</span>
+            <span className="text-lg font-semibold tracking-[-0.02em]">RDrive</span>
           </div>
           <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
             <ShieldCheck size={15} />
@@ -313,7 +313,7 @@ export function PublicShare({ token }: { token: string }) {
       </div>
 
       <footer className="shrink-0 pb-5 text-center text-[11px] text-muted-foreground">
-        由 rdrive 提供文件分享服务 · 密码不会出现在链接中
+        由 RDrive 提供文件分享服务 · 密码不会出现在链接中
       </footer>
     </main>
   )

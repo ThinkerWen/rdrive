@@ -7,6 +7,126 @@ use rdrive_domain::{
 };
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SiteOverrides {
+    pub title: Option<String>,
+    pub public_base_url: Option<String>,
+    pub default_chunk_size: Option<i64>,
+    pub max_part_size: Option<i64>,
+    pub max_imagebed_bytes: Option<i64>,
+    pub max_media_bytes: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteSettingsUpdate {
+    pub title: Option<String>,
+    pub default_chunk_size: Option<i64>,
+    pub max_part_size: Option<i64>,
+    pub max_media_bytes: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImagebedOverrides {
+    pub public_base_url: Option<String>,
+    pub max_imagebed_bytes: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SiteSettings {
+    pub title: String,
+    pub public_base_url: Option<String>,
+    pub default_chunk_size: i64,
+    pub max_part_size: i64,
+    pub max_imagebed_bytes: i64,
+    pub max_avatar_bytes: i64,
+    pub max_media_bytes: i64,
+}
+
+impl SiteOverrides {
+    pub fn resolve(&self, config: &AppConfig) -> SiteSettings {
+        SiteSettings {
+            title: self.title.clone().unwrap_or_else(|| "RDrive".into()),
+            public_base_url: self
+                .public_base_url
+                .clone()
+                .or_else(|| config.public_base_url.clone()),
+            default_chunk_size: self.default_chunk_size.unwrap_or(config.default_chunk_size),
+            max_part_size: self.max_part_size.unwrap_or(config.max_part_size),
+            max_imagebed_bytes: self.max_imagebed_bytes.unwrap_or(config.max_imagebed_bytes),
+            max_avatar_bytes: config.max_avatar_bytes,
+            max_media_bytes: self.max_media_bytes.unwrap_or_default(),
+        }
+    }
+
+    pub fn site_update(&self) -> SiteSettingsUpdate {
+        SiteSettingsUpdate {
+            title: self.title.clone(),
+            default_chunk_size: self.default_chunk_size,
+            max_part_size: self.max_part_size,
+            max_media_bytes: self.max_media_bytes,
+        }
+    }
+}
+
+impl SiteSettingsUpdate {
+    pub fn validate(&mut self, config: &AppConfig) -> Result<(), rdrive_domain::AppError> {
+        use rdrive_domain::AppError;
+        if let Some(title) = &mut self.title {
+            *title = title.trim().to_owned();
+            if title.is_empty() || title.chars().count() > 80 || title.chars().any(char::is_control)
+            {
+                return Err(AppError::BadRequest("网站标题应为 1 至 80 个字符".into()));
+            }
+        }
+        let chunk = self.default_chunk_size.unwrap_or(config.default_chunk_size);
+        let part = self.max_part_size.unwrap_or(config.max_part_size);
+        if chunk < 64 * 1024 || chunk > part {
+            return Err(AppError::BadRequest(
+                "默认分片至少为 64 KiB，且不能超过单个分片上限".into(),
+            ));
+        }
+        if self.max_media_bytes.is_some_and(|limit| limit < 0) {
+            return Err(AppError::BadRequest("媒体上传上限不能为负数".into()));
+        }
+        Ok(())
+    }
+}
+
+impl ImagebedOverrides {
+    pub fn validate(&mut self) -> Result<(), rdrive_domain::AppError> {
+        use rdrive_domain::AppError;
+        if let Some(base) = &mut self.public_base_url {
+            let invalid = || {
+                AppError::BadRequest(
+                    "公网地址须为 HTTP 或 HTTPS 地址，且不能包含凭据、查询参数或片段".into(),
+                )
+            };
+            let raw = base.trim();
+            let url = url::Url::parse(raw).map_err(|_| invalid())?;
+            if !matches!(url.scheme(), "http" | "https")
+                || !url.has_host()
+                || !raw
+                    .split_once("://")
+                    .is_some_and(|(_, rest)| !rest.starts_with('/'))
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || raw.contains(['\\', '\n', '\r', '\t'])
+            {
+                return Err(invalid());
+            }
+            *base = url.as_str().trim_end_matches('/').to_owned();
+        }
+        if self.max_imagebed_bytes.is_some_and(|limit| limit <= 0) {
+            return Err(AppError::BadRequest("图床单张图片上限必须为正数".into()));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub default_chunk_size: i64,
@@ -77,6 +197,8 @@ pub struct ImagebedSettingsView {
     pub enabled: bool,
     pub public_base_url: Option<String>,
     pub max_upload_bytes: i64,
+    pub defaults: ImagebedOverrides,
+    pub overrides: ImagebedOverrides,
     pub upload_scope: &'static str,
     pub authorization: ImagebedAuthorizationView,
 }

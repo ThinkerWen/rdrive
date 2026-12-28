@@ -90,6 +90,29 @@ fn avatar_request(token: &str, bytes: &[u8], content_type: &str) -> Request<Body
 }
 
 #[tokio::test]
+async fn avatar_limit_is_not_editable_in_site_settings() {
+    let app = app().await;
+    let token = initialize(&app).await;
+    let image = b"\x89PNG\r\n\x1a\nrdrive-avatar-test";
+    let request = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/v1/admin/settings/site")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"max_avatar_bytes":8}).to_string()))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(request).await.unwrap().status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let response = app
+        .oneshot(avatar_request(&token, image, "image/png"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn avatar_is_isolated_from_drive_files_and_media() {
     let app = app().await;
     let token = initialize(&app).await;

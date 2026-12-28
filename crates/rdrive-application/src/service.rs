@@ -15,7 +15,7 @@ use rand::{
 use rdrive_domain::{
     AccessLink, AppError, BlobLocator, Collection, Device, Document, MediaAsset, MediaMetadataView,
     MediaSearchFilter, Node, NodeKind, NodeSpace, SyncProfile, UploadConflictPolicy, UploadPart,
-    UploadSession, User, clean_name, is_text_mime,
+    UploadSession, User, clean_name, is_text_mime, media_kind,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -153,6 +153,25 @@ impl DriveService {
 
     pub fn config(&self) -> &AppConfig {
         &self.config
+    }
+
+    pub async fn site_overrides(&self) -> Result<crate::SiteOverrides, AppError> {
+        self.store.site_overrides().await
+    }
+
+    pub async fn site_settings(&self) -> Result<crate::SiteSettings, AppError> {
+        Ok(self.site_overrides().await?.resolve(&self.config))
+    }
+
+    pub async fn update_site_settings(
+        &self,
+        mut input: crate::SiteSettingsUpdate,
+    ) -> Result<crate::SiteSettingsUpdate, AppError> {
+        input.validate(&self.config)?;
+        self.store
+            .patch_site_overrides(serde_json::json!(input), self.clock.now())
+            .await?;
+        Ok(input)
     }
 
     pub async fn instance_id(&self) -> Result<String, AppError> {
@@ -357,11 +376,8 @@ impl DriveService {
         if bytes.is_empty() {
             return Err(AppError::BadRequest("头像文件不能为空".to_string()));
         }
-        if bytes.len() as i64 > self.config.max_avatar_bytes {
-            return Err(AppError::PayloadTooLarge(format!(
-                "头像不能超过 {} MiB",
-                self.config.max_avatar_bytes / (1024 * 1024)
-            )));
+        if bytes.len() as i64 > self.site_settings().await?.max_avatar_bytes {
+            return Err(AppError::PayloadTooLarge("头像文件超过大小限制".into()));
         }
         let (mime_type, extension) = detect_avatar_format(&bytes).ok_or_else(|| {
             AppError::BadRequest("仅支持 PNG、JPEG、GIF 与 WebP 头像图片".to_string())
@@ -451,10 +467,20 @@ impl DriveService {
             .store
             .active_api_token(owner_id, IMAGEBED_PURPOSE, self.clock.now())
             .await?;
+        let overrides = self.site_overrides().await?;
+        let site = overrides.resolve(&self.config);
         Ok(ImagebedSettingsView {
             enabled,
-            public_base_url: self.config.public_base_url.clone(),
-            max_upload_bytes: self.config.max_imagebed_bytes,
+            public_base_url: site.public_base_url,
+            max_upload_bytes: site.max_imagebed_bytes,
+            defaults: crate::ImagebedOverrides {
+                public_base_url: self.config.public_base_url.clone(),
+                max_imagebed_bytes: Some(self.config.max_imagebed_bytes),
+            },
+            overrides: crate::ImagebedOverrides {
+                public_base_url: overrides.public_base_url,
+                max_imagebed_bytes: overrides.max_imagebed_bytes,
+            },
             upload_scope: IMAGEBED_UPLOAD_SCOPE,
             authorization: token
                 .as_ref()
@@ -470,6 +496,18 @@ impl DriveService {
     ) -> Result<ImagebedSettingsView, AppError> {
         self.store
             .save_imagebed_enabled(input.enabled, self.clock.now())
+            .await?;
+        self.imagebed_settings(owner_id).await
+    }
+
+    pub async fn update_imagebed_overrides(
+        &self,
+        owner_id: &str,
+        mut input: crate::ImagebedOverrides,
+    ) -> Result<ImagebedSettingsView, AppError> {
+        input.validate()?;
+        self.store
+            .patch_site_overrides(serde_json::json!(input), self.clock.now())
             .await?;
         self.imagebed_settings(owner_id).await
     }
@@ -754,24 +792,47 @@ impl DriveService {
         space: NodeSpace,
         input: NewUpload,
     ) -> Result<UploadSession, AppError> {
+        self.create_upload_session(owner_id, space, input, true)
+            .await
+    }
+
+    async fn create_upload_session(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        input: NewUpload,
+        enforce_media_limit: bool,
+    ) -> Result<UploadSession, AppError> {
         self.reload_storage_settings().await?;
         if input.size_bytes < 0 {
             return Err(AppError::BadRequest("文件大小不能为负数".to_string()));
         }
+        let site = self.site_settings().await?;
+        let mime_type = normalize_upload_mime(&input.name, &input.mime_type);
+        if enforce_media_limit {
+            validate_media_size(
+                &input.name,
+                &mime_type,
+                input.size_bytes,
+                site.max_media_bytes,
+            )?;
+        }
+        if site.max_part_size < 64 * 1024 {
+            return Err(AppError::Internal("分片大小配置无效".into()));
+        }
         let chunk_size = input
             .chunk_size
-            .unwrap_or(self.config.default_chunk_size)
-            .clamp(64 * 1024, self.config.max_part_size);
+            .unwrap_or(site.default_chunk_size)
+            .clamp(64 * 1024, site.max_part_size);
         let part_count = if input.size_bytes == 0 {
             1
         } else {
-            (input.size_bytes + chunk_size - 1) / chunk_size
+            (input.size_bytes - 1) / chunk_size + 1
         };
         if part_count > 100_000 {
             return Err(AppError::BadRequest("分片数量过多".to_string()));
         }
         let now = self.clock.now();
-        let mime_type = normalize_upload_mime(&input.name, &input.mime_type);
         let upload = UploadSession {
             id: new_id(),
             owner_id: owner_id.to_string(),
@@ -830,7 +891,7 @@ impl DriveService {
         if part_no < 1 || part_no > upload.part_count {
             return Err(AppError::BadRequest("分片编号超出范围".to_string()));
         }
-        let max = u64::try_from(self.config.max_part_size)
+        let max = u64::try_from(upload.chunk_size)
             .map_err(|_| AppError::Internal("分片大小配置无效".to_string()))?;
         let stored = self
             .blobs
@@ -900,6 +961,13 @@ impl DriveService {
         if input.size_bytes < 0 {
             return Err(AppError::BadRequest("文件大小无效".to_string()));
         }
+        let max = self.site_settings().await?.max_media_bytes;
+        validate_media_size(
+            &input.name,
+            input.mime_type.as_deref().unwrap_or_default(),
+            input.size_bytes,
+            max,
+        )?;
         let checksum = normalize_checksum(&input.checksum_sha256)?;
         self.store
             .check_upload_conflicts(
@@ -923,6 +991,13 @@ impl DriveService {
         if input.size_bytes <= 0 {
             return Err(AppError::BadRequest("文件大小无效".to_string()));
         }
+        let max = self.site_settings().await?.max_media_bytes;
+        validate_media_size(
+            &input.name,
+            input.mime_type.as_deref().unwrap_or_default(),
+            input.size_bytes,
+            max,
+        )?;
         let checksum = normalize_checksum(&input.checksum_sha256)?;
         self.store
             .finalize_reference(
@@ -934,6 +1009,7 @@ impl DriveService {
                 &checksum,
                 policy,
                 self.clock.now(),
+                max,
             )
             .await
     }
@@ -1023,11 +1099,8 @@ impl DriveService {
         if input.size_bytes <= 0 {
             return Err(AppError::BadRequest("图片文件不能为空".to_string()));
         }
-        if input.size_bytes > self.config.max_imagebed_bytes {
-            return Err(AppError::PayloadTooLarge(format!(
-                "图片超过 {} MiB 的图床上传限制",
-                self.config.max_imagebed_bytes / (1024 * 1024)
-            )));
+        if input.size_bytes > self.site_settings().await?.max_imagebed_bytes {
+            return Err(AppError::PayloadTooLarge("图片超过图床上传大小限制".into()));
         }
         let now = self.clock.now();
         if input.expires_at.is_some_and(|expires_at| expires_at <= now) {
@@ -1064,7 +1137,7 @@ impl DriveService {
         }
         let folder = self.ensure_imagebed_folder(owner_id, now).await?;
         let session = self
-            .initialize_upload(
+            .create_upload_session(
                 owner_id,
                 NodeSpace::Default,
                 NewUpload {
@@ -1074,6 +1147,7 @@ impl DriveService {
                     mime_type: input.mime_type,
                     chunk_size: None,
                 },
+                false,
             )
             .await?;
         let upload_result = async {
@@ -2600,6 +2674,19 @@ fn validate_upload_parts(
         }
     }
     Ok(numbers)
+}
+
+fn validate_media_size(name: &str, mime: &str, size: i64, max: i64) -> Result<(), AppError> {
+    if max > 0
+        && size > max
+        && (media_kind(&mime.trim().to_ascii_lowercase()).is_some()
+            || mime_from_filename(name).and_then(media_kind).is_some())
+    {
+        return Err(AppError::PayloadTooLarge(format!(
+            "媒体文件超过单文件上传上限（{max} 字节）"
+        )));
+    }
+    Ok(())
 }
 
 fn normalize_upload_mime(name: &str, supplied: &str) -> String {

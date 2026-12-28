@@ -38,7 +38,7 @@ impl ServerConfig {
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("data"));
         let bind = std::env::var("RDRIVE_BIND")
-            .unwrap_or_else(|_| "127.0.0.1:7331".to_string())
+            .unwrap_or_else(|_| "127.0.0.1:2778".to_string())
             .parse()?;
         let database_path = std::env::var("RDRIVE_DATABASE_PATH")
             .map(PathBuf::from)
@@ -239,7 +239,7 @@ mod tests {
         let debug = format!(
             "{:?}",
             ServerConfig {
-                bind: "127.0.0.1:7331".parse().unwrap(),
+                bind: "127.0.0.1:2778".parse().unwrap(),
                 database_path: PathBuf::from("rdrive.db"),
                 storage_path: PathBuf::from("objects"),
                 storage: StorageConfig::S3(config),

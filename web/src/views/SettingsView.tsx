@@ -45,7 +45,8 @@ import type {
   StorageSettingsView,
   User,
 } from '@/types'
-import { errorMessage, formatDate } from '@/utils'
+import { errorMessage, formatBytes, formatDate } from '@/utils'
+import { SiteSettingsCard, type SiteSettings } from './SiteSettingsCard'
 
 interface SettingsViewProps {
   user: User
@@ -87,11 +88,16 @@ export function SettingsView({
   onImagebedChanged,
 }: SettingsViewProps) {
   const [settings, setSettings] = useState<StorageSettingsView | null>(null)
+  const [site, setSite] = useState<SiteSettings | null>(null)
+  const [savingSite, setSavingSite] = useState(false)
   const [backend, setBackend] = useState<StorageBackend>('local')
   const [s3, setS3] = useState<S3Draft>(EMPTY_S3)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [imagebed, setImagebed] = useState<ImagebedSettingsView | null>(null)
+  const [imagebedUrl, setImagebedUrl] = useState('')
+  const [imagebedSize, setImagebedSize] = useState('')
+  const [savingImagebed, setSavingImagebed] = useState(false)
   const [imagebedPassword, setImagebedPassword] = useState('')
   const [resetImagebed, setResetImagebed] = useState(false)
   const [resettingImagebed, setResettingImagebed] = useState(false)
@@ -127,19 +133,58 @@ export function SettingsView({
     }
   }
 
+  async function loadSite() {
+    setSite(null)
+    try {
+      setSite(await api.get<SiteSettings>('/admin/settings/site'))
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    }
+  }
+
+  function applyImagebed(result: ImagebedSettingsView) {
+    setImagebed(result)
+    setImagebedUrl(result.overrides.public_base_url ?? '')
+    const bytes = result.overrides.max_imagebed_bytes
+    setImagebedSize(bytes == null ? '' : String(bytes / (1024 * 1024)))
+    onImagebedChanged?.(result.enabled)
+  }
+
   async function loadImagebed() {
     try {
       const result = await api.get<ImagebedSettingsView>('/admin/settings/imagebed')
-      setImagebed(result)
-      onImagebedChanged?.(result.enabled)
+      applyImagebed(result)
     } catch (cause) {
       notify(errorMessage(cause), 'error')
+    }
+  }
+
+  async function saveImagebedConfig() {
+    if (savingImagebed || togglingImagebed) return
+    const bytes = Number(imagebedSize) * 1024 * 1024
+    if (imagebedSize && (!Number.isSafeInteger(bytes) || bytes <= 0)) {
+      notify('单张图片上限必须换算为正整数个字节', 'error')
+      return
+    }
+    setSavingImagebed(true)
+    try {
+      const result = await api.put<ImagebedSettingsView>('/admin/settings/imagebed/config', {
+        public_base_url: imagebedUrl.trim() || null,
+        max_imagebed_bytes: imagebedSize ? bytes : null,
+      })
+      applyImagebed(result)
+      notify('图床设置已保存')
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    } finally {
+      setSavingImagebed(false)
     }
   }
 
   useEffect(() => {
     void loadSettings()
     void loadImagebed()
+    void loadSite()
   }, [])
 
   function updateS3(field: keyof S3Draft, value: string) {
@@ -226,10 +271,6 @@ export function SettingsView({
       notify('仅支持 PNG、JPEG、GIF 与 WebP 图片', 'error')
       return
     }
-    if (file.size > 5 * 1024 * 1024) {
-      notify('头像不能超过 5 MB', 'error')
-      return
-    }
     setAvatarBusy(true)
     try {
       const result = await uploadAvatar(file)
@@ -276,14 +317,18 @@ export function SettingsView({
             <GearSix weight="fill" size={18} />
           </span>
           <h1 className="shrink-0 text-sm font-semibold">设置</h1>
-          <span className="truncate text-xs text-muted-foreground">账户、存储后端与实例配置</span>
+          <span className="truncate text-xs text-muted-foreground">账户、站点与存储</span>
         </ToolbarCard>
         <ToolbarActions>
           <Button
             variant="ghost"
             size="sm"
-            onClick={() => void loadSettings(false)}
-            disabled={loading || saving}
+            onClick={() => {
+              void loadSettings()
+              void loadImagebed()
+              void loadSite()
+            }}
+            disabled={loading || saving || savingSite || savingImagebed || togglingImagebed}
           >
             <ArrowsClockwise data-icon="inline-start" />
             <span className="hidden sm:inline">刷新</span>
@@ -371,6 +416,16 @@ export function SettingsView({
                     </div>
                   </CardContent>
                 </Card>
+
+                {site && (
+                  <SiteSettingsCard
+                    settings={site}
+                    saving={savingSite}
+                    onSaving={setSavingSite}
+                    onSaved={setSite}
+                    notify={notify}
+                  />
+                )}
 
                 <Card>
                   <CardHeader>
@@ -567,13 +622,41 @@ export function SettingsView({
                           {togglingImagebed && <Spinner />}
                           <Switch
                             checked={imagebed.enabled}
-                            disabled={togglingImagebed}
+                            disabled={togglingImagebed || savingImagebed}
                             aria-labelledby="imagebed-switch-label"
                             onCheckedChange={(checked) => void toggleImagebed(checked)}
                           />
                         </div>
                       </div>
                     </CardHeader>
+                    <CardContent>
+                      <form className="flex flex-col gap-4" onSubmit={(event) => {
+                        event.preventDefault()
+                        void saveImagebedConfig()
+                      }}>
+                        <div className="grid gap-4 sm:grid-cols-2">
+                          <Field>
+                            <FieldLabel htmlFor="imagebed-url">公网地址</FieldLabel>
+                            <Input id="imagebed-url" type="url" value={imagebedUrl}
+                              placeholder={imagebed.defaults.public_base_url ?? window.location.origin}
+                              onChange={(event) => setImagebedUrl(event.target.value)} disabled={savingImagebed} />
+                          </Field>
+                          <Field>
+                            <FieldLabel htmlFor="imagebed-max-size">单张图片上限（MiB）</FieldLabel>
+                            <Input id="imagebed-max-size" type="number" step="any" min={1 / (1024 * 1024)}
+                              value={imagebedSize} placeholder={String((imagebed.defaults.max_imagebed_bytes ?? imagebed.max_upload_bytes) / (1024 * 1024))}
+                              onChange={(event) => setImagebedSize(event.target.value)} disabled={savingImagebed} />
+                          </Field>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <FieldDescription>留空使用部署默认值。</FieldDescription>
+                          <Button type="submit" size="sm" disabled={savingImagebed || togglingImagebed}>
+                            {savingImagebed ? <Spinner /> : <FloppyDisk data-icon="inline-start" />}
+                            保存图床设置
+                          </Button>
+                        </div>
+                      </form>
+                    </CardContent>
                     {imagebed.enabled && (
                       <CardContent className="flex flex-col gap-5">
                       <div className="grid gap-3 sm:grid-cols-2">
@@ -652,7 +735,7 @@ export function SettingsView({
                           <div className="flex items-center justify-between gap-3">
                             <span className="text-muted-foreground">单张上限</span>
                             <span className="text-xs text-muted-foreground">
-                              {Math.floor(imagebed.max_upload_bytes / (1024 * 1024))} MiB
+                              {formatBytes(imagebed.max_upload_bytes)}
                             </span>
                           </div>
                           <div className="flex items-center justify-between gap-3">

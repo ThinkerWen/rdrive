@@ -13,7 +13,7 @@ use axum::{
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, post, put},
+    routing::{delete, get, get_service, post, put},
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -31,6 +31,7 @@ use rdrive_domain::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::io::ReaderStream;
+use tower::{Layer, ServiceExt};
 use tower_http::{
     cors::{AllowOrigin, Any, CorsLayer},
     services::{ServeDir, ServeFile},
@@ -70,31 +71,32 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         service: Arc::clone(&service),
         cookie_secure: options.cookie_secure,
     };
-    let max_body = service
-        .config()
-        .max_part_size
-        .max(service.config().max_imagebed_bytes)
-        .max(service.config().max_avatar_bytes);
-    let body_limit = usize::try_from(max_body)
-        .unwrap_or(50 * 1024 * 1024)
-        .saturating_add(1024 * 1024);
+    let image_uploads = Router::new()
+        .route("/imagebed/upload", post(imagebed::imagebed_upload))
+        .route("/imagebed/images", post(imagebed::browser_upload))
+        .route("/picgo/upload", post(imagebed::picgo_upload))
+        .route("/auth/avatar", axum::routing::put(upload_avatar))
+        .layer(middleware::from_fn_with_state(state.clone(), upload_limits));
     let api = Router::new()
+        .merge(image_uploads)
+        .route("/site", get(public_site))
+        .route(
+            "/admin/settings/site",
+            get(get_site_settings).put(update_site_settings),
+        )
         .route("/health", get(health))
         .route("/capabilities", get(capabilities))
         .route("/auth/initialize", post(initialize))
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
         .route("/auth/me", get(me))
-        .route(
-            "/auth/avatar",
-            get(get_avatar).put(upload_avatar).delete(delete_avatar),
-        )
+        .route("/auth/avatar", get(get_avatar).delete(delete_avatar))
         .route("/nodes", get(list_nodes).post(create_node))
         .route("/nodes/folders", post(create_folder))
         .route("/nodes/batch/trash", post(batch_trash))
         .route(
             "/nodes/{id}",
-            axum::routing::patch(update_node).delete(trash_node),
+            get(get_node).patch(update_node).delete(trash_node),
         )
         .route("/nodes/{id}/content", get(node_content))
         .route("/nodes/{id}/metadata", get(node_metadata))
@@ -189,22 +191,42 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
             get(imagebed::get_imagebed_settings).put(imagebed::update_imagebed_settings),
         )
         .route(
+            "/admin/settings/imagebed/config",
+            put(imagebed::update_imagebed_overrides),
+        )
+        .route(
             "/admin/settings/imagebed/authorization",
             post(imagebed::reset_imagebed_authorization),
         )
-        .route("/imagebed/upload", post(imagebed::imagebed_upload))
-        .route(
-            "/imagebed/images",
-            get(imagebed::list_images).post(imagebed::browser_upload),
-        )
+        .route("/imagebed/images", get(imagebed::list_images))
         .route("/imagebed/images/{id}", delete(imagebed::delete_image))
-        .route("/picgo/upload", post(imagebed::picgo_upload))
         .route("/picgo/heartbeat", post(imagebed::picgo_heartbeat))
         .route("/admin/maintenance/cleanup", post(run_cleanup))
-        .layer(DefaultBodyLimit::max(body_limit))
+        .layer(DefaultBodyLimit::max(50 * 1024 * 1024 + 1024 * 1024))
         .with_state(state.clone());
 
     let index = options.web_dir.join("index.html");
+    let page = get_service(ServeFile::new(index.clone()));
+    let mut workspace = Router::new();
+    for path in [
+        "/files",
+        "/files/{id}",
+        "/gallery",
+        "/videos",
+        "/music",
+        "/snippets",
+        "/imagebed",
+        "/vault",
+        "/shares",
+        "/trash",
+        "/devices",
+        "/settings",
+        "/s/{token}",
+    ] {
+        workspace = workspace
+            .route(path, page.clone())
+            .route(&format!("{path}/"), page.clone());
+    }
     let static_files = ServeDir::new(&options.web_dir).not_found_service(ServeFile::new(index));
     let public_images = Router::new()
         .route("/i/{filename}", get(imagebed::public_image))
@@ -212,6 +234,7 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
     let router = Router::new()
         .nest("/api/v1", api)
         .merge(public_images)
+        .merge(workspace)
         .fallback_service(static_files)
         .layer(middleware::from_fn(web_cache_headers))
         .layer(TraceLayer::new_for_http());
@@ -309,8 +332,73 @@ async fn health(State(state): State<HttpState>) -> ApiResult<Json<HealthView>> {
     }))
 }
 
+async fn upload_limits(
+    State(state): State<HttpState>,
+    mut request: Request,
+    next: Next,
+) -> ApiResult<Response> {
+    let site = state.service.site_settings().await?;
+    let limit = if request.method() == axum::http::Method::PUT {
+        site.max_avatar_bytes
+    } else {
+        site.max_imagebed_bytes
+    };
+    request.extensions_mut().insert(site);
+    let body_limit = usize::try_from(limit)
+        .unwrap_or(0)
+        .saturating_add(1024 * 1024);
+    let Ok(response) = DefaultBodyLimit::max(body_limit)
+        .layer(next)
+        .oneshot(request)
+        .await;
+    Ok(response)
+}
+
+async fn public_site(State(state): State<HttpState>) -> ApiResult<Json<Value>> {
+    Ok(Json(
+        json!({ "title": state.service.site_settings().await?.title }),
+    ))
+}
+
+fn site_settings_view(
+    state: &HttpState,
+    overrides: rdrive_application::SiteSettingsUpdate,
+) -> Json<Value> {
+    let defaults = rdrive_application::SiteOverrides::default().resolve(state.service.config());
+    Json(json!({
+        "defaults": {
+            "title": defaults.title,
+            "default_chunk_size": defaults.default_chunk_size,
+            "max_part_size": defaults.max_part_size,
+            "max_media_bytes": defaults.max_media_bytes,
+        },
+        "overrides": overrides,
+    }))
+}
+
+async fn get_site_settings(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    authenticate_user(&state, &headers).await?;
+    Ok(site_settings_view(
+        &state,
+        state.service.site_overrides().await?.site_update(),
+    ))
+}
+
+async fn update_site_settings(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<rdrive_application::SiteSettingsUpdate>,
+) -> ApiResult<Json<Value>> {
+    authenticate_user(&state, &headers).await?;
+    let overrides = state.service.update_site_settings(input).await?;
+    Ok(site_settings_view(&state, overrides))
+}
+
 async fn capabilities(State(state): State<HttpState>) -> ApiResult<Json<Value>> {
-    let config = state.service.config();
+    let config = state.service.site_settings().await?;
     Ok(Json(json!({
         "instance_id": state.service.instance_id().await?,
         "sync_protocol_version": 1,
@@ -356,8 +444,9 @@ async fn capabilities(State(state): State<HttpState>) -> ApiResult<Json<Value>> 
             "max_part_size": config.max_part_size,
             "max_imagebed_bytes": config.max_imagebed_bytes,
             "max_avatar_bytes": config.max_avatar_bytes,
-            "default_quota_bytes": config.default_quota_bytes,
-            "max_document_bytes": config.max_document_bytes
+            "max_media_bytes": config.max_media_bytes,
+            "default_quota_bytes": state.service.config().default_quota_bytes,
+            "max_document_bytes": state.service.config().max_document_bytes
         }
     })))
 }
@@ -466,11 +555,12 @@ async fn get_avatar(State(state): State<HttpState>, headers: HeaderMap) -> ApiRe
 
 async fn upload_avatar(
     State(state): State<HttpState>,
+    axum::Extension(site): axum::Extension<rdrive_application::SiteSettings>,
     headers: HeaderMap,
     multipart: Multipart,
 ) -> ApiResult<Json<Value>> {
     let user = authenticate_user(&state, &headers).await?;
-    let bytes = read_avatar_multipart(multipart, state.service.config().max_avatar_bytes).await?;
+    let bytes = read_avatar_multipart(multipart, site.max_avatar_bytes).await?;
     let user = state.service.update_avatar(&user.id, bytes).await?;
     Ok(Json(json!({ "user": user })))
 }
@@ -587,6 +677,22 @@ async fn create_node(
     Json(input): Json<FolderInput>,
 ) -> ApiResult<Json<Node>> {
     create_folder(State(state), headers, Json(input)).await
+}
+
+async fn get_node(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Node>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let node = state
+        .service
+        .get_node(&owner_id, NodeSpace::Default, &id)
+        .await?;
+    if node.in_trash {
+        return Err(AppError::NotFound("文件或文件夹不存在".into()).into());
+    }
+    Ok(Json(node))
 }
 
 #[derive(Deserialize)]

@@ -1,5 +1,5 @@
 x-rdrive-environment: &rdrive-environment
-  RDRIVE_BIND: 0.0.0.0:7331
+  RDRIVE_BIND: 0.0.0.0:2778
   RDRIVE_DATA_DIR: /data
   RDRIVE_WEB_DIR: /app/web/dist
   RDRIVE_STORAGE_BACKEND: ${RDRIVE_STORAGE_BACKEND:-local}
@@ -15,6 +15,7 @@ x-rdrive-environment: &rdrive-environment
   RDRIVE_DEFAULT_CHUNK_BYTES: ${RDRIVE_DEFAULT_CHUNK_BYTES:-4194304}
   RDRIVE_MAX_PART_BYTES: ${RDRIVE_MAX_PART_BYTES:-33554432}
   RDRIVE_MAX_IMAGEBED_BYTES: ${RDRIVE_MAX_IMAGEBED_BYTES:-52428800}
+  RDRIVE_MAX_AVATAR_BYTES: ${RDRIVE_MAX_AVATAR_BYTES:-5242880}
   RDRIVE_PUBLIC_BASE_URL: ${RDRIVE_PUBLIC_BASE_URL:-}
   RDRIVE_MAINTENANCE_INTERVAL_SECONDS: ${RDRIVE_MAINTENANCE_INTERVAL_SECONDS:-3600}
 
@@ -26,7 +27,7 @@ services:
     image: rdrive:0.2.0
     restart: unless-stopped
     ports:
-      - "${RDRIVE_PORT:-7331}:7331"
+      - "${RDRIVE_PORT:-2778}:2778"
     environment: *rdrive-environment
     volumes:
       - rdrive-data:/data

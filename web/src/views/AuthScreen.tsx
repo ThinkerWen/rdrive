@@ -61,7 +61,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
           <span className="grid size-10 place-items-center rounded-xl bg-primary text-primary-foreground shadow-sm">
             <Cloud weight="fill" size={23} />
           </span>
-          <span className="text-2xl font-semibold tracking-[-0.03em]">rdrive</span>
+          <span className="text-2xl font-semibold tracking-[-0.03em]">RDrive</span>
         </div>
         <p className="text-xs text-muted-foreground">个人云工作台</p>
       </div>

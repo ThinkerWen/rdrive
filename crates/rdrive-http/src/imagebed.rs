@@ -81,6 +81,20 @@ pub(super) async fn update_imagebed_settings(
     ))
 }
 
+pub(super) async fn update_imagebed_overrides(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<rdrive_application::ImagebedOverrides>,
+) -> ApiResult<Json<ImagebedSettingsView>> {
+    let user = authenticate_user(&state, &headers).await?;
+    Ok(Json(
+        state
+            .service
+            .update_imagebed_overrides(&user.id, input)
+            .await?,
+    ))
+}
+
 pub(super) async fn reset_imagebed_authorization(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -97,26 +111,23 @@ pub(super) async fn reset_imagebed_authorization(
 
 pub(super) async fn imagebed_upload(
     State(state): State<HttpState>,
+    axum::Extension(site): axum::Extension<rdrive_application::SiteSettings>,
     headers: HeaderMap,
     multipart: Multipart,
 ) -> ApiResult<(StatusCode, Json<ImagebedUploadResponse>)> {
     let owner_id = authenticate_imagebed(&state, &headers).await?;
-    upload_from_multipart(&state, &headers, &owner_id, multipart).await
+    upload_from_multipart(&state, &site, &headers, &owner_id, multipart).await
 }
 
 async fn upload_from_multipart(
     state: &HttpState,
+    site: &rdrive_application::SiteSettings,
     headers: &HeaderMap,
     owner_id: &str,
     multipart: Multipart,
 ) -> ApiResult<(StatusCode, Json<ImagebedUploadResponse>)> {
     let idempotency_key = idempotency_key(headers)?;
-    let staged = parse_upload(
-        multipart,
-        &["file"],
-        state.service.config().max_imagebed_bytes,
-    )
-    .await?;
+    let staged = parse_upload(multipart, &["file"], site.max_imagebed_bytes).await?;
     if staged.files.len() != 1 {
         return Err(AppError::BadRequest("一次只能上传一张图片".to_string()).into());
     }
@@ -144,12 +155,13 @@ async fn upload_from_multipart(
         .await?;
     Ok((
         StatusCode::CREATED,
-        Json(image_response(state, headers, uploaded)),
+        Json(image_response(site, headers, uploaded)),
     ))
 }
 
 pub(super) async fn picgo_upload(
     State(state): State<HttpState>,
+    axum::Extension(site): axum::Extension<rdrive_application::SiteSettings>,
     headers: HeaderMap,
     multipart: Multipart,
 ) -> ApiResult<Response> {
@@ -158,13 +170,8 @@ pub(super) async fn picgo_upload(
     }
     let owner_id = authenticate_imagebed(&state, &headers).await?;
     let idempotency_key = idempotency_key(&headers)?;
-    let staged = parse_upload(
-        multipart,
-        &["files", "file"],
-        state.service.config().max_imagebed_bytes,
-    )
-    .await?;
-    let base = public_base_url(&state, &headers);
+    let staged = parse_upload(multipart, &["files", "file"], site.max_imagebed_bytes).await?;
+    let base = public_base_url(&site, &headers);
     let mut urls = Vec::new();
     let mut items = Vec::new();
     let mut last_error: Option<AppError> = None;
@@ -247,7 +254,7 @@ pub(super) async fn list_images(
 ) -> ApiResult<Json<Value>> {
     let user = authenticate_user(&state, &headers).await?;
     let items = state.service.list_imagebed_images(&user.id).await?;
-    let base = public_base_url(&state, &headers);
+    let base = public_base_url(&state.service.site_settings().await?, &headers);
     Ok(Json(json!({
         "items": items
             .into_iter()
@@ -258,11 +265,12 @@ pub(super) async fn list_images(
 
 pub(super) async fn browser_upload(
     State(state): State<HttpState>,
+    axum::Extension(site): axum::Extension<rdrive_application::SiteSettings>,
     headers: HeaderMap,
     multipart: Multipart,
 ) -> ApiResult<(StatusCode, Json<ImagebedUploadResponse>)> {
     let user = authenticate_user(&state, &headers).await?;
-    upload_from_multipart(&state, &headers, &user.id, multipart).await
+    upload_from_multipart(&state, &site, &headers, &user.id, multipart).await
 }
 
 pub(super) async fn delete_image(
@@ -496,11 +504,11 @@ fn detect_image_format(head: &[u8]) -> ApiResult<(&'static str, &'static str)> {
 }
 
 fn image_response(
-    state: &HttpState,
+    site: &rdrive_application::SiteSettings,
     headers: &HeaderMap,
     uploaded: ImagebedUploadView,
 ) -> ImagebedUploadResponse {
-    let base = public_base_url(state, headers);
+    let base = public_base_url(site, headers);
     let url = image_url(&base, &uploaded);
     ImagebedUploadResponse {
         id: uploaded.id,
@@ -574,10 +582,8 @@ fn image_url(base: &str, uploaded: &ImagebedUploadView) -> String {
     )
 }
 
-fn public_base_url(state: &HttpState, headers: &HeaderMap) -> String {
-    if let Some(base) = state
-        .service
-        .config()
+fn public_base_url(site: &rdrive_application::SiteSettings, headers: &HeaderMap) -> String {
+    if let Some(base) = site
         .public_base_url
         .as_deref()
         .filter(|value| !value.is_empty())
@@ -596,7 +602,7 @@ fn public_base_url(state: &HttpState, headers: &HeaderMap) -> String {
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .unwrap_or("localhost:7331");
+        .unwrap_or("localhost:2778");
     format!("{proto}://{host}")
 }
 

@@ -161,10 +161,47 @@ async fn imagebed_token_upload_idempotency_and_public_short_link() {
             .body(Body::from(body.clone()))
             .unwrap()
     };
+    let configure = |limit: usize| {
+        Request::builder()
+            .method(Method::PUT)
+            .uri("/api/v1/admin/settings/imagebed/config")
+            .header(header::AUTHORIZATION, format!("Bearer {session}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "public_base_url": "https://images.example.com/",
+                    "max_imagebed_bytes": limit
+                })
+                .to_string(),
+            ))
+            .unwrap()
+    };
+    let result = app.clone().oneshot(configure(png.len() - 1)).await.unwrap();
+    assert_eq!(result.status(), StatusCode::OK);
+    let rejected = app.clone().oneshot(upload_request()).await.unwrap();
+    assert_eq!(rejected.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let result = app
+        .clone()
+        .oneshot(configure(6 * 1024 * 1024))
+        .await
+        .unwrap();
+    assert_eq!(result.status(), StatusCode::OK);
+    let site_update = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/v1/admin/settings/site")
+        .header(header::AUTHORIZATION, format!("Bearer {session}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"max_media_bytes":1}).to_string()))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(site_update).await.unwrap().status(),
+        StatusCode::OK
+    );
     let response = app.clone().oneshot(upload_request()).await.unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
     let uploaded = json(response).await;
     let url = uploaded["url"].as_str().unwrap().to_string();
+    assert!(url.starts_with("https://images.example.com/i/"));
     let slug = uploaded["slug"].as_str().unwrap().to_string();
     let extension = uploaded["extension"].as_str().unwrap();
     assert_eq!(extension, "png");

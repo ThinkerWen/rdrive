@@ -206,6 +206,17 @@ paths:
               schema: { $ref: "#/components/schemas/Node" }
         "409": { $ref: "#/components/responses/Conflict" }
   /nodes/{id}:
+    get:
+      tags: [files]
+      summary: 获取普通空间节点信息
+      parameters: [{ $ref: "#/components/parameters/NodeId" }]
+      responses:
+        "200":
+          description: 节点信息
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Node" }
+        "404": { $ref: "#/components/responses/NotFound" }
     patch:
       tags: [files]
       summary: 重命名或移动
@@ -1428,6 +1439,51 @@ paths:
                   removed_blobs: { type: integer }
                   removed_changes: { type: integer }
 
+  /site:
+    get:
+      summary: 获取浏览器标签标题
+      security: []
+      responses:
+        "200":
+          description: 公开站点信息
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [title]
+                properties:
+                  title: { type: string }
+
+  /admin/settings/site:
+    get:
+      tags: [auth]
+      summary: 获取站点与上传设置
+      responses:
+        "200":
+          description: 部署默认值与后台覆盖值
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SiteSettingsView" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    put:
+      tags: [auth]
+      summary: 替换站点与上传设置
+      description: 省略或设为 null 的字段使用部署默认值。分片上限必须大于等于默认分片大小。媒体单文件上限为 0 时不限制。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SiteOverrides" }
+      responses:
+        "200":
+          description: 保存后的站点设置
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SiteSettingsView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "422": { description: 字段类型错误或包含未知字段 }
+
   /admin/settings/storage:
     get:
       tags: [auth]
@@ -1487,6 +1543,25 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ImagebedSettingsView" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /admin/settings/imagebed/config:
+    put:
+      tags: [imagebed]
+      summary: 保存图床公网地址与单张图片上限
+      description: 省略或设为 null 的字段恢复部署默认值。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ImagebedOverrides" }
+      responses:
+        "200":
+          description: 更新后的图床设置
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ImagebedSettingsView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
 
   /admin/settings/imagebed/authorization:
@@ -2102,13 +2177,35 @@ components:
         created_at: { type: [string, "null"], format: date-time }
         last_used_at: { type: [string, "null"], format: date-time }
         expires_at: { type: [string, "null"], format: date-time }
+    SiteSettingsView:
+      type: object
+      required: [defaults, overrides]
+      properties:
+        defaults: { $ref: "#/components/schemas/SiteOverrides" }
+        overrides: { $ref: "#/components/schemas/SiteOverrides" }
+    SiteOverrides:
+      type: object
+      additionalProperties: false
+      properties:
+        title: { type: [string, "null"], minLength: 1, maxLength: 80 }
+        default_chunk_size: { type: [integer, "null"], minimum: 65536 }
+        max_part_size: { type: [integer, "null"], minimum: 65536 }
+        max_media_bytes: { type: [integer, "null"], minimum: 0 }
+    ImagebedOverrides:
+      type: object
+      additionalProperties: false
+      properties:
+        public_base_url: { type: [string, "null"], format: uri }
+        max_imagebed_bytes: { type: [integer, "null"], minimum: 1 }
     ImagebedSettingsView:
       type: object
-      required: [enabled, public_base_url, max_upload_bytes, upload_scope, authorization]
+      required: [enabled, public_base_url, max_upload_bytes, defaults, overrides, upload_scope, authorization]
       properties:
         enabled: { type: boolean }
         public_base_url: { type: [string, "null"] }
         max_upload_bytes: { type: integer, minimum: 1 }
+        defaults: { $ref: "#/components/schemas/ImagebedOverrides" }
+        overrides: { $ref: "#/components/schemas/ImagebedOverrides" }
         upload_scope: { type: string, const: "imagebed:upload" }
         authorization: { $ref: "#/components/schemas/ImagebedAuthorizationView" }
     ImagebedSettingsUpdate:

@@ -75,6 +75,8 @@ import {
 } from '@/utils'
 
 interface FilesViewProps {
+  folderId: string | null
+  onNavigateFolder: (id: string | null, replace?: boolean) => void
   notify: (message: string, tone?: 'success' | 'error') => void
 }
 
@@ -96,8 +98,10 @@ function readFilesViewMode(): FilesViewMode {
   }
 }
 
-export function FilesView({ notify }: FilesViewProps) {
-  const [crumbs, setCrumbs] = useState<Crumb[]>([{ id: null, name: '我的空间' }])
+const rootCrumb: Crumb = { id: null, name: '我的空间' }
+
+export function FilesView({ folderId, onNavigateFolder, notify }: FilesViewProps) {
+  const [crumbs, setCrumbs] = useState<Crumb[]>([rootCrumb])
   const [items, setItems] = useState<Node[]>([])
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
@@ -130,6 +134,44 @@ export function FilesView({ notify }: FilesViewProps) {
   const current = crumbs[crumbs.length - 1]
 
   useEffect(() => {
+    if (current.id === folderId) return
+    let cancelled = false
+    const existing = crumbs.findIndex((crumb) => crumb.id === folderId)
+    setSearch('')
+    setItems([])
+    setSelected(new Set())
+    setLoading(true)
+    if (existing !== -1) {
+      setCrumbs(crumbs.slice(0, existing + 1))
+      return
+    }
+    async function restoreCrumbs() {
+      try {
+        const path: Crumb[] = []
+        const visited = new Set<string>()
+        let id = folderId
+        while (id && !cancelled) {
+          if (visited.has(id)) throw new Error('文件夹路径无效')
+          visited.add(id)
+          const node = await api.get<Node>(`/nodes/${encodeURIComponent(id)}`)
+          if (node.kind !== 'folder') throw new Error('该路径不是文件夹')
+          path.push({ id: node.id, name: node.name })
+          id = node.parent_id
+        }
+        if (!cancelled) setCrumbs([rootCrumb, ...path.reverse()])
+      } catch (cause) {
+        if (!cancelled) {
+          notify(errorMessage(cause), 'error')
+          onNavigateFolder(null, true)
+        }
+      }
+    }
+    void restoreCrumbs()
+    return () => { cancelled = true }
+  }, [folderId, current.id, crumbs, notify, onNavigateFolder])
+
+  useEffect(() => {
+    if (current.id !== folderId) return
     let active = true
     const timer = window.setTimeout(async () => {
       setLoading(true)
@@ -152,11 +194,17 @@ export function FilesView({ notify }: FilesViewProps) {
       active = false
       window.clearTimeout(timer)
     }
-  }, [current.id, search, reload])
+  }, [current.id, folderId, search, reload])
 
   function openFolder(node: Node) {
     setSearch('')
-    setCrumbs([...crumbs, { id: node.id, name: node.name }])
+    setItems([])
+    setSelected(new Set())
+    setLoading(true)
+    if (node.parent_id === current.id) {
+      setCrumbs([...crumbs, { id: node.id, name: node.name }])
+    }
+    onNavigateFolder(node.id)
   }
 
   function changeViewMode(value: string) {
@@ -229,7 +277,7 @@ export function FilesView({ notify }: FilesViewProps) {
   }
 
   function jumpTo(index: number) {
-    setCrumbs(crumbs.slice(0, index + 1))
+    onNavigateFolder(crumbs[index].id)
   }
 
   function toggleSelected(id: string, checked: boolean) {
@@ -445,6 +493,16 @@ export function FilesView({ notify }: FilesViewProps) {
         mimeType: previewTarget.mime_type,
       })
     : null
+
+  if (current.id !== folderId) {
+    return (
+      <ViewShell>
+        <div className="grid flex-1 place-items-center" role="status" aria-label="正在打开文件夹">
+          <Spinner className="text-primary" />
+        </div>
+      </ViewShell>
+    )
+  }
 
   return (
     <ViewShell>

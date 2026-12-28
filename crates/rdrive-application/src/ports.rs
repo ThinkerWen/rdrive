@@ -94,6 +94,12 @@ pub trait MediaProcessor: Send + Sync {
 
 #[async_trait]
 pub trait DriveStore: Send + Sync {
+    async fn site_overrides(&self) -> Result<crate::SiteOverrides, AppError>;
+    async fn patch_site_overrides(
+        &self,
+        settings: serde_json::Value,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
     async fn has_users(&self) -> Result<bool, AppError>;
     async fn create_initial_user(&self, user: &User) -> Result<User, AppError>;
 
@@ -323,6 +329,7 @@ pub trait DriveStore: Send + Sync {
         checksum_sha256: &str,
         policy: UploadConflictPolicy,
         now: DateTime<Utc>,
+        max_media_bytes: i64,
     ) -> Result<UploadFinalizeResult, AppError>;
     async fn cancel_upload(
         &self,
