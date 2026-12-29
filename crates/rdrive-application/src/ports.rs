@@ -17,6 +17,7 @@ use crate::models::{
     NewJob, ServerEvent, SnapshotPage, StorageBackend, StorageSettings, StoredDerivative,
     StoredImagePublication, StoredImagebedRequest, StoredObject, StoredStorageSettings,
     StoredUserAvatar, SyncApplyResult, SyncMutation, UploadCheck, UploadFinalizeResult,
+    VersionFileInfo,
 };
 
 pub type ChunkStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static>>;
@@ -248,6 +249,51 @@ pub trait DriveStore: Send + Sync {
         space: NodeSpace,
         node_id: &str,
     ) -> Result<Vec<Node>, AppError>;
+    async fn set_favorite(
+        &self,
+        owner_id: &str,
+        node_id: &str,
+        now: DateTime<Utc>,
+        favorite: bool,
+    ) -> Result<(), AppError>;
+    async fn is_favorite(&self, owner_id: &str, node_id: &str) -> Result<bool, AppError>;
+    async fn list_favorite_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        limit: i64,
+    ) -> Result<Vec<Node>, AppError>;
+    async fn touch_recent_access(
+        &self,
+        owner_id: &str,
+        node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn list_recent_accessed_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        limit: i64,
+    ) -> Result<Vec<Node>, AppError>;
+    async fn list_recent_uploaded_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        limit: i64,
+    ) -> Result<Vec<Node>, AppError>;
+    async fn search_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        query: &str,
+        limit: i64,
+    ) -> Result<Vec<Node>, AppError>;
+    async fn node_path(
+        &self,
+        owner_id: &str,
+        node_id: &str,
+        space: NodeSpace,
+    ) -> Result<Option<String>, AppError>;
     async fn get_node(
         &self,
         owner_id: &str,
@@ -366,6 +412,35 @@ pub trait DriveStore: Send + Sync {
         node_id: &str,
         include_trash: bool,
     ) -> Result<Option<FileInfo>, AppError>;
+    async fn list_node_versions(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+    ) -> Result<Vec<crate::NodeVersionView>, AppError>;
+    async fn get_node_version(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        version_id: &str,
+    ) -> Result<Option<VersionFileInfo>, AppError>;
+    async fn restore_node_version(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        version_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Node, AppError>;
+    async fn delete_node_version(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        version_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
     #[allow(clippy::too_many_arguments)]
     async fn create_document_file(
         &self,

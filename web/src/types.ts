@@ -25,6 +25,22 @@ export interface Node {
   updated_at: string
 }
 
+export interface LocatedNode extends Node {
+  path: string
+  favorited: boolean
+}
+
+export interface NodeVersion {
+  id: string
+  node_id: string
+  version: number
+  size_bytes: number
+  mime_type: string
+  created_at: string
+  current: boolean
+  published: boolean
+}
+
 export interface UploadSession {
   id: string
   parent_id: string | null

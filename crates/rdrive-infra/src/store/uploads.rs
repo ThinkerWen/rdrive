@@ -384,13 +384,17 @@ impl SqliteStore {
         let node = if let Some(current) = overwrite_current {
             let version_id = uuid::Uuid::now_v7().to_string();
             sqlx::query(
-                "INSERT INTO node_versions(id, node_id, version, blob_id, created_at)
-                 VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO node_versions(
+                 id, node_id, version, blob_id, size_bytes, mime_type, created_at
+                 )
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&version_id)
             .bind(&current.id)
             .bind(current.version + 1)
             .bind(&blob_id)
+            .bind(blob.size_bytes)
+            .bind(&upload.mime_type)
             .bind(now)
             .execute(&mut *tx)
             .await
@@ -442,12 +446,16 @@ impl SqliteStore {
                 .await
                 .map_err(database_error)?;
             sqlx::query(
-                "INSERT INTO node_versions(id, node_id, version, blob_id, created_at)
-                 VALUES (?, ?, 1, ?, ?)",
+                "INSERT INTO node_versions(
+                 id, node_id, version, blob_id, size_bytes, mime_type, created_at
+                 )
+                 VALUES (?, ?, 1, ?, ?, ?, ?)",
             )
             .bind(&version_id)
             .bind(&node_id)
             .bind(&blob_id)
+            .bind(blob.size_bytes)
+            .bind(&upload.mime_type)
             .bind(now)
             .execute(&mut *tx)
             .await
@@ -640,13 +648,17 @@ impl SqliteStore {
         let node = if let Some(current) = overwrite_current {
             let version_id = uuid::Uuid::now_v7().to_string();
             sqlx::query(
-                "INSERT INTO node_versions(id, node_id, version, blob_id, created_at)
-                 VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO node_versions(
+                 id, node_id, version, blob_id, size_bytes, mime_type, created_at
+                 )
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&version_id)
             .bind(&current.id)
             .bind(current.version + 1)
             .bind(&blob_id)
+            .bind(file_size)
+            .bind(&file_mime)
             .bind(now)
             .execute(&mut *tx)
             .await
@@ -698,12 +710,16 @@ impl SqliteStore {
                 .await
                 .map_err(database_error)?;
             sqlx::query(
-                "INSERT INTO node_versions(id, node_id, version, blob_id, created_at)
-                 VALUES (?, ?, 1, ?, ?)",
+                "INSERT INTO node_versions(
+                 id, node_id, version, blob_id, size_bytes, mime_type, created_at
+                 )
+                 VALUES (?, ?, 1, ?, ?, ?, ?)",
             )
             .bind(&version_id)
             .bind(&node_id)
             .bind(&blob_id)
+            .bind(file_size)
+            .bind(&node.mime_type)
             .bind(now)
             .execute(&mut *tx)
             .await

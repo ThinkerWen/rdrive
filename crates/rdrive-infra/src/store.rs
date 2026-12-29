@@ -205,6 +205,8 @@ mod settings;
 mod sharing;
 mod uploads;
 mod vault;
+mod versions;
+mod views;
 
 #[async_trait]
 impl DriveStore for SqliteStore {
@@ -488,6 +490,75 @@ impl DriveStore for SqliteStore {
         SqliteStore::list_subtree_nodes(self, owner_id, space, node_id).await
     }
 
+    async fn set_favorite(
+        &self,
+        owner_id: &str,
+        node_id: &str,
+        now: DateTime<Utc>,
+        favorite: bool,
+    ) -> Result<(), AppError> {
+        SqliteStore::set_favorite(self, owner_id, node_id, now, favorite).await
+    }
+
+    async fn is_favorite(&self, owner_id: &str, node_id: &str) -> Result<bool, AppError> {
+        SqliteStore::is_favorite(self, owner_id, node_id).await
+    }
+
+    async fn list_favorite_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        limit: i64,
+    ) -> Result<Vec<Node>, AppError> {
+        SqliteStore::list_favorite_nodes(self, owner_id, space, limit).await
+    }
+
+    async fn touch_recent_access(
+        &self,
+        owner_id: &str,
+        node_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        SqliteStore::touch_recent_access(self, owner_id, node_id, now).await
+    }
+
+    async fn list_recent_accessed_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        limit: i64,
+    ) -> Result<Vec<Node>, AppError> {
+        SqliteStore::list_recent_accessed_nodes(self, owner_id, space, limit).await
+    }
+
+    async fn list_recent_uploaded_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        limit: i64,
+    ) -> Result<Vec<Node>, AppError> {
+        SqliteStore::list_recent_uploaded_nodes(self, owner_id, space, limit).await
+    }
+
+    async fn search_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        query: &str,
+        limit: i64,
+    ) -> Result<Vec<Node>, AppError> {
+        SqliteStore::search_nodes(self, owner_id, space, query, limit).await
+    }
+
+    async fn node_path(
+        &self,
+        owner_id: &str,
+        node_id: &str,
+        space: NodeSpace,
+    ) -> Result<Option<String>, AppError> {
+        SqliteStore::node_path(self, owner_id, node_id, space).await
+    }
+
     async fn get_node(
         &self,
         owner_id: &str,
@@ -573,6 +644,47 @@ impl DriveStore for SqliteStore {
         include_trash: bool,
     ) -> Result<Option<FileInfo>, AppError> {
         SqliteStore::get_file_info(self, owner_id, node_id, include_trash).await
+    }
+
+    async fn list_node_versions(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+    ) -> Result<Vec<rdrive_application::NodeVersionView>, AppError> {
+        SqliteStore::list_node_versions(self, owner_id, space, node_id).await
+    }
+
+    async fn get_node_version(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        version_id: &str,
+    ) -> Result<Option<rdrive_application::VersionFileInfo>, AppError> {
+        SqliteStore::get_node_version(self, owner_id, space, node_id, version_id).await
+    }
+
+    async fn restore_node_version(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        version_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Node, AppError> {
+        SqliteStore::restore_node_version(self, owner_id, space, node_id, version_id, now).await
+    }
+
+    async fn delete_node_version(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        version_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        SqliteStore::delete_node_version(self, owner_id, space, node_id, version_id, now).await
     }
 
     async fn create_document_file(
@@ -2767,7 +2879,7 @@ mod tests {
                 .fetch_one(store.pool())
                 .await
                 .unwrap();
-        assert_eq!(version, "17");
+        assert_eq!(version, "19");
         for table in [
             "blobs",
             "media_derivatives",
@@ -2800,7 +2912,7 @@ mod tests {
                 .fetch_one(reopened.pool())
                 .await
                 .unwrap();
-        assert_eq!(version, "17");
+        assert_eq!(version, "19");
         let violations = sqlx::query("PRAGMA foreign_key_check")
             .fetch_all(reopened.pool())
             .await

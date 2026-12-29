@@ -8,6 +8,8 @@ import {
   type Crumb,
 } from '@/components/FileExplorer'
 import {
+  ArrowCounterClockwise,
+  ClockCounterClockwise,
   Copy,
   DownloadSimple,
   FolderOpen,
@@ -26,6 +28,7 @@ import { EmptyState } from '@/components/EmptyState'
 import { Modal } from '@/components/Modal'
 import { ToolbarActions, ToolbarRow, ViewShell } from '@/components/Workspace'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Field, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
@@ -43,10 +46,11 @@ import { inferDocumentFormat, isTextPreviewable } from '@/lib/document-preview'
 import { uploadDropHandlers } from '@/lib/upload-drop'
 import { useFileUploader } from '@/lib/use-file-uploader'
 import { useServerEvents } from '@/lib/server-events'
-import type { AccessLink, Node } from '@/types'
+import type { AccessLink, Node, NodeVersion } from '@/types'
 import {
   errorMessage,
   formatBytes,
+  formatDate,
   uploadSuccessMessage,
 } from '@/utils'
 
@@ -83,6 +87,11 @@ export function FilesView({ ownerId, folderId, onNavigateFolder, notify }: Files
   const [renameTarget, setRenameTarget] = useState<Node | null>(null)
   const [renameValue, setRenameValue] = useState('')
   const [shareTarget, setShareTarget] = useState<Node | null>(null)
+  const [versionTarget, setVersionTarget] = useState<Node | null>(null)
+  const [versions, setVersions] = useState<NodeVersion[]>([])
+  const [versionsLoading, setVersionsLoading] = useState(false)
+  const [versionBusy, setVersionBusy] = useState<string | null>(null)
+  const [versionDeleteTarget, setVersionDeleteTarget] = useState<NodeVersion | null>(null)
   const [sharePassword, setSharePassword] = useState('')
   const [shareHours, setShareHours] = useState('24')
   const [shareLimit, setShareLimit] = useState('')
@@ -235,6 +244,70 @@ export function FilesView({ ownerId, folderId, onNavigateFolder, notify }: Files
   function beginShare(node: Node) {
     setShareTarget(node)
     setCreatedLink(null)
+  }
+
+  async function loadVersions(node: Node) {
+    const response = await api.get<{ items: NodeVersion[] }>(
+      `/nodes/${encodeURIComponent(node.id)}/versions`,
+    )
+    setVersions(response.items)
+  }
+
+  async function openVersionHistory(node: Node) {
+    setVersionTarget(node)
+    setVersions([])
+    setVersionsLoading(true)
+    try {
+      await loadVersions(node)
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+      setVersionTarget(null)
+    } finally {
+      setVersionsLoading(false)
+    }
+  }
+
+  async function restoreVersion(version: NodeVersion) {
+    if (!versionTarget) return
+    setVersionBusy(version.id)
+    try {
+      await api.post<Node>(
+        `/nodes/${encodeURIComponent(versionTarget.id)}/versions/${encodeURIComponent(version.id)}/restore`,
+      )
+      await loadVersions(versionTarget)
+      setReload((value) => value + 1)
+      notify(t('files.versionRestored'))
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    } finally {
+      setVersionBusy(null)
+    }
+  }
+
+  async function deleteVersion() {
+    if (!versionTarget || !versionDeleteTarget) return
+    setVersionBusy(versionDeleteTarget.id)
+    try {
+      await api.delete(
+        `/nodes/${encodeURIComponent(versionTarget.id)}/versions/${encodeURIComponent(versionDeleteTarget.id)}`,
+      )
+      setVersionDeleteTarget(null)
+      await loadVersions(versionTarget)
+      notify(t('files.versionDeleted'))
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    } finally {
+      setVersionBusy(null)
+    }
+  }
+
+  async function favoriteNode(node: Node) {
+    try {
+      await api.put(`/nodes/${encodeURIComponent(node.id)}/favorite`)
+      notify(t('files.addedToFavorites'))
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    }
   }
 
   function jumpTo(index: number) {
@@ -625,6 +698,8 @@ export function FilesView({ ownerId, folderId, onNavigateFolder, notify }: Files
           canPreview: (node) => isTextPreviewable(node.name, node.mime_type),
           onPreview: (node) => void openPreview(node),
           onShare: beginShare,
+          onFavorite: (node) => void favoriteNode(node),
+          onVersions: (node) => void openVersionHistory(node),
           onRename: beginRename,
           onTrash: (node) => void moveToTrash(node),
         }}
@@ -855,6 +930,119 @@ export function FilesView({ ownerId, folderId, onNavigateFolder, notify }: Files
             </div>
           </FieldGroup>
         )}
+      </Modal>
+
+      <Modal
+        open={Boolean(versionTarget)}
+        title={t('files.versions')}
+        description={versionTarget?.name}
+        onClose={() => {
+          if (!versionBusy) {
+            setVersionTarget(null)
+            setVersions([])
+          }
+        }}
+        contentClassName="sm:max-w-2xl"
+        footer={(
+          <Button variant="ghost" onClick={() => setVersionTarget(null)} disabled={Boolean(versionBusy)}>
+            {t('files.close')}
+          </Button>
+        )}
+      >
+        {versionsLoading ? (
+          <div className="flex h-40 items-center justify-center gap-2 text-sm text-muted-foreground">
+            <Spinner />
+            {t('files.loading')}
+          </div>
+        ) : versions.length === 0 ? (
+          <div className="grid h-40 place-items-center text-sm text-muted-foreground">
+            {t('files.noVersionHistory')}
+          </div>
+        ) : (
+          <div className="max-h-[56vh] space-y-2 overflow-y-auto pr-1">
+            {versions.map((version) => (
+              <div
+                key={version.id}
+                className="flex items-center gap-3 rounded-xl border border-border/60 bg-card/70 px-4 py-3"
+              >
+                <div className="grid size-9 shrink-0 place-items-center rounded-lg bg-muted/70 text-muted-foreground">
+                  <ClockCounterClockwise className="size-4" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium">v{version.version}</span>
+                    {version.current && <Badge variant="secondary">{t('files.currentVersion')}</Badge>}
+                    {version.published && <Badge variant="outline">{t('files.publishedVersion')}</Badge>}
+                  </div>
+                  <div className="mt-0.5 truncate text-xs text-muted-foreground">
+                    {formatDate(version.created_at)} · {formatBytes(version.size_bytes)} · {version.mime_type}
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  <Button variant="ghost" size="icon-sm" asChild aria-label={t('files.download')}>
+                    <a
+                      href={`/api/v1/nodes/${encodeURIComponent(versionTarget?.id ?? '')}/versions/${encodeURIComponent(version.id)}/content`}
+                    >
+                      <DownloadSimple />
+                    </a>
+                  </Button>
+                  {!version.current && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={Boolean(versionBusy)}
+                      onClick={() => void restoreVersion(version)}
+                    >
+                      {versionBusy === version.id
+                        ? <Spinner />
+                        : <ArrowCounterClockwise data-icon="inline-start" />}
+                      <span className="hidden md:inline">{t('files.restoreVersion')}</span>
+                    </Button>
+                  )}
+                  {!version.current && !version.published && (
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      disabled={Boolean(versionBusy)}
+                      aria-label={t('files.deleteVersion')}
+                      onClick={() => setVersionDeleteTarget(version)}
+                    >
+                      <Trash />
+                    </Button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </Modal>
+
+      <Modal
+        open={Boolean(versionDeleteTarget)}
+        title={t('files.deleteVersionTitle')}
+        description={t('files.deleteVersionDescription')}
+        onClose={() => {
+          if (!versionBusy) setVersionDeleteTarget(null)
+        }}
+        footer={(
+          <>
+            <Button
+              variant="ghost"
+              onClick={() => setVersionDeleteTarget(null)}
+              disabled={Boolean(versionBusy)}
+            >
+              {t('files.cancel')}
+            </Button>
+            <Button variant="destructive" onClick={() => void deleteVersion()} disabled={Boolean(versionBusy)}>
+              {versionBusy && <Spinner data-icon="inline-start" />}
+              {t('files.deleteVersion')}
+            </Button>
+          </>
+        )}
+      >
+        <div className="rounded-xl bg-muted/55 px-4 py-3 text-sm">
+          v{versionDeleteTarget?.version} · {versionDeleteTarget && formatDate(versionDeleteTarget.created_at)}
+        </div>
       </Modal>
 
       <Modal

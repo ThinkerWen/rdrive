@@ -65,6 +65,9 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         .route("/auth/avatar", get(get_avatar).delete(delete_avatar))
         .route("/nodes", get(list_nodes).post(create_node))
         .route("/nodes/folders", post(create_folder))
+        .route("/nodes/favorites", get(list_favorites))
+        .route("/nodes/recent", get(list_recent_nodes))
+        .route("/nodes/search", get(search_nodes))
         .route("/nodes/archive/download", post(download_archive))
         .route("/nodes/batch/copy", post(batch_copy_nodes))
         .route("/nodes/batch/move", post(batch_move_nodes))
@@ -73,7 +76,24 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
             "/nodes/{id}",
             get(get_node).patch(update_node).delete(trash_node),
         )
+        .route(
+            "/nodes/{id}/favorite",
+            put(favorite_node).delete(unfavorite_node),
+        )
         .route("/nodes/{id}/content", get(node_content))
+        .route("/nodes/{id}/versions", get(list_node_versions))
+        .route(
+            "/nodes/{id}/versions/{version_id}/content",
+            get(node_version_content),
+        )
+        .route(
+            "/nodes/{id}/versions/{version_id}/restore",
+            post(restore_node_version),
+        )
+        .route(
+            "/nodes/{id}/versions/{version_id}",
+            delete(delete_node_version),
+        )
         .route("/nodes/{id}/metadata", get(node_metadata))
         .route("/nodes/{id}/derivatives/{profile}", get(node_derivative))
         .route("/trash", get(list_trash).delete(empty_trash))
@@ -311,6 +331,18 @@ pub(crate) struct NodeQuery {
     order: Option<String>,
     limit: Option<i64>,
     cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RecentQuery {
+    view: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SearchQuery {
+    q: String,
+    limit: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -570,13 +602,18 @@ fn file_response(opened: rdrive_application::OpenedFile, attachment: bool) -> Re
             .unwrap_or_else(|_| {
                 HeaderValue::from_static(if attachment { "attachment" } else { "inline" })
             });
+    let etag = opened
+        .node
+        .current_version_id
+        .as_deref()
+        .unwrap_or(&opened.node.id);
     let mut response = Response::builder()
         .status(status)
         .header(CONTENT_TYPE, content_type)
         .header(CONTENT_LENGTH, opened.range_len.to_string())
         .header(ACCEPT_RANGES, "bytes")
         .header(CACHE_CONTROL, "private, no-store")
-        .header("etag", format!("\"{}\"", opened.node.id));
+        .header("etag", format!("\"{etag}\""));
     if partial {
         response = response.header(
             CONTENT_RANGE,

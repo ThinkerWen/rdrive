@@ -116,6 +116,110 @@ impl DriveService {
         Ok(node)
     }
 
+    pub async fn set_favorite(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        favorite: bool,
+    ) -> Result<crate::LocatedNode, AppError> {
+        let node = self.get_node(owner_id, space, node_id).await?;
+        let Some(path) = self.store.node_path(owner_id, node_id, space).await? else {
+            return Err(AppError::NotFound("节点不存在".to_string()));
+        };
+        self.store
+            .set_favorite(owner_id, node_id, self.clock.now(), favorite)
+            .await?;
+        Ok(crate::LocatedNode {
+            node,
+            path,
+            favorited: favorite,
+        })
+    }
+
+    pub async fn list_favorites(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        limit: usize,
+    ) -> Result<Vec<crate::LocatedNode>, AppError> {
+        let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
+        let nodes = self
+            .store
+            .list_favorite_nodes(owner_id, space, limit)
+            .await?;
+        self.locate_nodes(owner_id, space, nodes, Some(true)).await
+    }
+
+    pub async fn list_recent_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        uploaded: bool,
+        limit: usize,
+    ) -> Result<Vec<crate::LocatedNode>, AppError> {
+        let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
+        let nodes = if uploaded {
+            self.store
+                .list_recent_uploaded_nodes(owner_id, space, limit)
+                .await?
+        } else {
+            self.store
+                .list_recent_accessed_nodes(owner_id, space, limit)
+                .await?
+        };
+        self.locate_nodes(owner_id, space, nodes, None).await
+    }
+
+    pub async fn search_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::LocatedNode>, AppError> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err(AppError::BadRequest("搜索关键词不能为空".to_string()));
+        }
+        if query.chars().count() > 200 {
+            return Err(AppError::BadRequest(
+                "搜索关键词不能超过 200 个字符".to_string(),
+            ));
+        }
+        let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
+        let nodes = self
+            .store
+            .search_nodes(owner_id, space, query, limit)
+            .await?;
+        self.locate_nodes(owner_id, space, nodes, None).await
+    }
+
+    async fn locate_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        nodes: Vec<Node>,
+        favorited: Option<bool>,
+    ) -> Result<Vec<crate::LocatedNode>, AppError> {
+        let mut located = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let Some(path) = self.store.node_path(owner_id, &node.id, space).await? else {
+                continue;
+            };
+            let is_favorite = match favorited {
+                Some(value) => value,
+                None => self.store.is_favorite(owner_id, &node.id).await?,
+            };
+            located.push(crate::LocatedNode {
+                node,
+                path,
+                favorited: is_favorite,
+            });
+        }
+        Ok(located)
+    }
+
     pub async fn create_folder(
         &self,
         owner_id: &str,
@@ -361,7 +465,73 @@ impl DriveService {
         if file.node.space != space {
             return Err(AppError::NotFound("文件不存在".to_string()));
         }
-        self.open_blob_file(file, range).await
+        let node_id = file.node.id.clone();
+        let opened = self.open_blob_file(file, range).await?;
+        let _ = self
+            .store
+            .touch_recent_access(owner_id, &node_id, self.clock.now())
+            .await;
+        Ok(opened)
+    }
+
+    pub async fn list_file_versions(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+    ) -> Result<Vec<crate::NodeVersionView>, AppError> {
+        let node = self.get_node(owner_id, space, node_id).await?;
+        if node.kind != NodeKind::File {
+            return Err(AppError::NotFound("文件不存在".to_string()));
+        }
+        self.store
+            .list_node_versions(owner_id, space, node_id)
+            .await
+    }
+
+    pub async fn open_file_version(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        version_id: &str,
+        range: Option<(u64, Option<u64>)>,
+    ) -> Result<OpenedFile, AppError> {
+        let version = self
+            .store
+            .get_node_version(owner_id, space, node_id, version_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("历史版本不存在".to_string()))?;
+        let opened = self.open_blob_file(version.file, range).await?;
+        let _ = self
+            .store
+            .touch_recent_access(owner_id, node_id, self.clock.now())
+            .await;
+        Ok(opened)
+    }
+
+    pub async fn restore_file_version(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        version_id: &str,
+    ) -> Result<Node, AppError> {
+        self.store
+            .restore_node_version(owner_id, space, node_id, version_id, self.clock.now())
+            .await
+    }
+
+    pub async fn delete_file_version(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        version_id: &str,
+    ) -> Result<(), AppError> {
+        self.store
+            .delete_node_version(owner_id, space, node_id, version_id, self.clock.now())
+            .await
     }
 
     pub(crate) async fn open_blob_file(

@@ -3,12 +3,14 @@ import {
   ArrowCounterClockwise,
   ArrowLeft,
   CaretRight,
+  ClockCounterClockwise,
   DownloadSimple,
   DotsThree,
   Eye,
   FolderOpen,
   PencilSimple,
   ShareFat,
+  Star,
   Trash,
 } from '@phosphor-icons/react'
 import {
@@ -238,6 +240,8 @@ interface FileActions {
   canPreview?: (node: Node) => boolean
   onPreview?: (node: Node) => void
   onShare?: (node: Node) => void
+  onFavorite?: (node: Node) => void
+  onVersions?: (node: Node) => void
   onRename?: (node: Node) => void
   onTrash?: (node: Node) => void
   onRestore?: (node: Node) => void
@@ -310,6 +314,8 @@ function FileBrowserView({ directory, uploader, selection, viewMode, onOpen, act
     }
     if (node.kind === 'folder') {
       return [
+        ...(actions.onFavorite ? [{ label: t('files.addToFavorites'), icon: <Star data-icon="inline-start" />,
+          onSelect: () => actions.onFavorite?.(node) }] : []),
         ...(actions.onRename ? [{ label: t('files.rename'), icon: <PencilSimple data-icon="inline-start" />,
           onSelect: () => actions.onRename?.(node) }] : []),
         ...(actions.onTrash ? [{ label: t('files.moveToTrash'), icon: <Trash data-icon="inline-start" />,
@@ -328,6 +334,14 @@ function FileBrowserView({ directory, uploader, selection, viewMode, onOpen, act
     if (actions.onShare) {
       result.push({ label: t('files.shareAction'), icon: <ShareFat data-icon="inline-start" />,
         onSelect: () => actions.onShare?.(node) })
+    }
+    if (actions.onFavorite) {
+      result.push({ label: t('files.addToFavorites'), icon: <Star data-icon="inline-start" />,
+        onSelect: () => actions.onFavorite?.(node) })
+    }
+    if (actions.onVersions) {
+      result.push({ label: t('files.versions'), icon: <ClockCounterClockwise data-icon="inline-start" />,
+        onSelect: () => actions.onVersions?.(node) })
     }
     if (actions.onRename) {
       result.push({ label: t('files.rename'), icon: <PencilSimple data-icon="inline-start" />,

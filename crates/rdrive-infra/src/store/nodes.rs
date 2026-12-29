@@ -377,12 +377,16 @@ impl SqliteStore {
                     .await
                     .map_err(database_error)?;
                 sqlx::query(
-                    "INSERT INTO node_versions(id, node_id, version, blob_id, created_at)
-                     VALUES (?, ?, 1, ?, ?)",
+                    "INSERT INTO node_versions(
+                 id, node_id, version, blob_id, size_bytes, mime_type, created_at
+                 )
+                     VALUES (?, ?, 1, ?, ?, ?, ?)",
                 )
                 .bind(&version_id)
                 .bind(&id)
                 .bind(&blob_id)
+                .bind(node.size_bytes)
+                .bind(&node.mime_type)
                 .bind(now)
                 .execute(&mut *tx)
                 .await
@@ -734,12 +738,16 @@ impl SqliteStore {
             .await
             .map_err(database_error)?;
         sqlx::query(
-            "INSERT INTO node_versions(id, node_id, version, blob_id, created_at)
-             VALUES (?, ?, 1, ?, ?)",
+            "INSERT INTO node_versions(
+                 id, node_id, version, blob_id, size_bytes, mime_type, created_at
+                 )
+             VALUES (?, ?, 1, ?, ?, ?, ?)",
         )
         .bind(&version_id)
         .bind(node_id)
         .bind(&blob.id)
+        .bind(blob.size_bytes)
+        .bind(mime_type)
         .bind(now)
         .execute(&mut *tx)
         .await
@@ -817,13 +825,17 @@ impl SqliteStore {
         )
         .await?;
         sqlx::query(
-            "INSERT INTO node_versions(id, node_id, version, blob_id, created_at)
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO node_versions(
+                 id, node_id, version, blob_id, size_bytes, mime_type, created_at
+                 )
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&version_id)
         .bind(node_id)
         .bind(current.version + 1)
         .bind(&blob.id)
+        .bind(blob.size_bytes)
+        .bind(mime_type)
         .bind(now)
         .execute(&mut *tx)
         .await

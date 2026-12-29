@@ -58,6 +58,88 @@ pub(crate) async fn list_nodes(
     Ok(Json(json!({ "items":items })))
 }
 
+pub(crate) async fn list_favorites(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(query): Query<RecentQuery>,
+) -> ApiResult<Json<Value>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let items = state
+        .service
+        .list_favorites(&owner_id, NodeSpace::Default, query.limit.unwrap_or(50))
+        .await?;
+    Ok(Json(json!({ "items": items })))
+}
+
+pub(crate) async fn list_recent_nodes(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(query): Query<RecentQuery>,
+) -> ApiResult<Json<Value>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let uploaded = match query.view.as_deref().unwrap_or("accessed") {
+        "accessed" => false,
+        "uploaded" => true,
+        _ => return Err(AppError::BadRequest("无效的最近项目视图".into()).into()),
+    };
+    let items = state
+        .service
+        .list_recent_nodes(
+            &owner_id,
+            NodeSpace::Default,
+            uploaded,
+            query.limit.unwrap_or(50),
+        )
+        .await?;
+    Ok(Json(json!({ "items": items })))
+}
+
+pub(crate) async fn search_nodes(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(query): Query<SearchQuery>,
+) -> ApiResult<Json<Value>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let items = state
+        .service
+        .search_nodes(
+            &owner_id,
+            NodeSpace::Default,
+            &query.q,
+            query.limit.unwrap_or(50),
+        )
+        .await?;
+    Ok(Json(json!({ "items": items, "query": query.q.trim() })))
+}
+
+pub(crate) async fn favorite_node(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<rdrive_application::LocatedNode>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    Ok(Json(
+        state
+            .service
+            .set_favorite(&owner_id, NodeSpace::Default, &id, true)
+            .await?,
+    ))
+}
+
+pub(crate) async fn unfavorite_node(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<rdrive_application::LocatedNode>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    Ok(Json(
+        state
+            .service
+            .set_favorite(&owner_id, NodeSpace::Default, &id, false)
+            .await?,
+    ))
+}
+
 #[derive(Deserialize)]
 pub(crate) struct FolderInput {
     pub(crate) parent_id: Option<String>,
@@ -361,6 +443,60 @@ pub(crate) async fn node_content(
         .open_file(&owner_id, NodeSpace::Default, &id, range)
         .await?;
     Ok(file_response(opened, true))
+}
+
+pub(crate) async fn list_node_versions(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Items<rdrive_application::NodeVersionView>>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let items = state
+        .service
+        .list_file_versions(&owner_id, NodeSpace::Default, &id)
+        .await?;
+    Ok(Json(Items { items }))
+}
+
+pub(crate) async fn node_version_content(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path((id, version_id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let range = parse_range(headers.get(RANGE))?;
+    let opened = state
+        .service
+        .open_file_version(&owner_id, NodeSpace::Default, &id, &version_id, range)
+        .await?;
+    Ok(file_response(opened, true))
+}
+
+pub(crate) async fn restore_node_version(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path((id, version_id)): Path<(String, String)>,
+) -> ApiResult<Json<Node>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    Ok(Json(
+        state
+            .service
+            .restore_file_version(&owner_id, NodeSpace::Default, &id, &version_id)
+            .await?,
+    ))
+}
+
+pub(crate) async fn delete_node_version(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path((id, version_id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    state
+        .service
+        .delete_file_version(&owner_id, NodeSpace::Default, &id, &version_id)
+        .await?;
+    Ok(Json(json!({ "deleted": true })))
 }
 
 pub(crate) async fn node_metadata(

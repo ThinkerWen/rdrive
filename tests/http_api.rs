@@ -516,6 +516,185 @@ async fn http_transport_supports_stream_range_share_and_etag() {
 }
 
 #[tokio::test]
+async fn version_routes_list_download_restore_and_delete_history() {
+    let app = app().await;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/initialize")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username":"version-http-owner","password":"correct-horse"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let auth = json(response).await;
+    let token = auth["token"].as_str().unwrap().to_string();
+    let bearer = format!("Bearer {token}");
+
+    async fn upload_file(
+        app: &axum::Router,
+        bearer: &str,
+        content: &'static str,
+        policy: Option<&str>,
+    ) -> Value {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/uploads")
+                    .header(header::AUTHORIZATION, bearer)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "parent_id": null,
+                            "name": "history.txt",
+                            "size_bytes": content.len(),
+                            "mime_type": if content.starts_with('{') {
+                                "application/json"
+                            } else {
+                                "text/plain"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let upload = json(response).await;
+        let upload_id = upload["id"].as_str().unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::put(format!("/api/v1/uploads/{upload_id}/parts/1"))
+                    .header(header::AUTHORIZATION, bearer)
+                    .body(Body::from(content))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let uri = policy.map_or_else(
+            || format!("/api/v1/uploads/{upload_id}/complete"),
+            |policy| format!("/api/v1/uploads/{upload_id}/complete?policy={policy}"),
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(uri)
+                    .header(header::AUTHORIZATION, bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        json(response).await
+    }
+
+    let first = upload_file(&app, &bearer, "first version", None).await;
+    let node_id = first["node"]["id"].as_str().unwrap().to_string();
+    let version_one = first["node"]["current_version_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let second = upload_file(&app, &bearer, "{\"version\":2}", Some("overwrite")).await;
+    let version_two = second["node"]["current_version_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(second["node"]["version"], 2);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/nodes/{node_id}/versions"))
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let versions = json(response).await;
+    assert_eq!(versions["items"].as_array().unwrap().len(), 2);
+    assert_eq!(versions["items"][0]["id"], version_two);
+    assert_eq!(versions["items"][0]["mime_type"], "application/json");
+    assert_eq!(versions["items"][1]["id"], version_one);
+    assert_eq!(versions["items"][1]["mime_type"], "text/plain");
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/v1/nodes/{node_id}/versions/{version_one}/content"
+            ))
+            .header(header::AUTHORIZATION, &bearer)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "text/plain");
+    assert_eq!(
+        response.headers()["etag"].to_str().unwrap(),
+        format!("\"{version_one}\"")
+    );
+    assert_eq!(
+        to_bytes(response.into_body(), 1024).await.unwrap().as_ref(),
+        b"first version"
+    );
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/api/v1/nodes/{node_id}/versions/{version_one}/restore"
+            ))
+            .header(header::AUTHORIZATION, &bearer)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let restored = json(response).await;
+    assert_eq!(restored["version"], 3);
+    let current_version = restored["current_version_id"].as_str().unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::delete(format!(
+                "/api/v1/nodes/{node_id}/versions/{current_version}"
+            ))
+            .header(header::AUTHORIZATION, &bearer)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::delete(format!("/api/v1/nodes/{node_id}/versions/{version_two}"))
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json(response).await, json!({"deleted": true}));
+}
+
+#[tokio::test]
 async fn storage_settings_api_switches_backend_without_exposing_secret() {
     let app = app().await;
     let response = app
@@ -1020,4 +1199,108 @@ async fn archive_download_streams_a_valid_zip_with_directory_entries() {
     let mut content = Vec::new();
     note.read_to_end(&mut content).await.unwrap();
     assert_eq!(content, b"hello archive");
+}
+
+#[tokio::test]
+async fn node_library_endpoints_expose_search_favorites_and_recent_access() {
+    let app = app().await;
+    let auth = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/initialize")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username":"libraryowner","password":"correct-horse"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let session = json(auth).await;
+    let bearer = format!("Bearer {}", session["token"].as_str().unwrap());
+    let document = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/documents")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"name":"quarterly-plan", "content":"plan"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let document = json(document).await;
+    let node_id = document["node"]["id"].as_str().unwrap();
+    let search = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/nodes/search?q=quarterly")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let search = json(search).await;
+    assert_eq!(search["items"][0]["id"], node_id);
+    assert_eq!(search["items"][0]["path"], "quarterly-plan.md");
+
+    let favorite = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/v1/nodes/{node_id}/favorite"))
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(favorite.status(), StatusCode::OK);
+    let favorites = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/nodes/favorites")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(json(favorites).await["items"][0]["id"], node_id);
+
+    let content = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/nodes/{node_id}/content"))
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(content.status(), StatusCode::OK);
+    let recent = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/nodes/recent?view=accessed")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(json(recent).await["items"][0]["id"], node_id);
+
+    let removed = app
+        .oneshot(
+            Request::delete(format!("/api/v1/nodes/{node_id}/favorite"))
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), StatusCode::OK);
 }

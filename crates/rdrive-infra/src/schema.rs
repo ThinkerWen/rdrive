@@ -21,8 +21,13 @@ const MIGRATIONS: &[(i64, &str)] = &[
         17,
         include_str!("../../../migrations/0005_media_paging.sql"),
     ),
+    (18, include_str!("../../../migrations/0006_node_views.sql")),
+    (
+        19,
+        include_str!("../../../migrations/0007_version_metadata.sql"),
+    ),
 ];
-const CURRENT_VERSION: &str = "17";
+const CURRENT_VERSION: &str = "19";
 const VERSION: &str = "SELECT value FROM schema_meta WHERE key='schema_version'";
 
 fn failure(error: impl std::fmt::Display) -> AppError {
@@ -404,6 +409,118 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(version, CURRENT_VERSION);
+    }
+
+    #[tokio::test]
+    async fn upgrades_v18_and_backfills_version_size_and_mime() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("rdrive.db");
+        legacy_v13(&path).await;
+        let mut db =
+            SqliteConnection::connect_with(&connect_options(&path, false).create_if_missing(true))
+                .await
+                .unwrap();
+        for (_, sql) in &MIGRATIONS[1..=5] {
+            sqlx::raw_sql(sql).execute(&mut db).await.unwrap();
+        }
+        for (version, sql) in MIGRATIONS.iter().take(6) {
+            sqlx::query("INSERT INTO schema_history(version, checksum) VALUES (?, ?)")
+                .bind(version)
+                .bind(checksum(sql))
+                .execute(&mut db)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO blobs(
+                id, storage_key, size_bytes, checksum_sha256, ref_count,
+                created_at, owner_id
+             ) VALUES
+                ('old-blob', 'old-key', 7, 'old-checksum', 1,
+                 '2026-01-01T00:00:00Z', 'legacy-user'),
+                ('current-blob', 'current-key', 11, 'current-checksum', 1,
+                 '2026-01-02T00:00:00Z', 'legacy-user')",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO files(
+                id, owner_id, blob_id, size_bytes, mime_type, name, created_at, updated_at
+             ) VALUES ('legacy-file', 'legacy-user', 'current-blob', 11,
+                       'application/json', 'report.json',
+                       '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z')",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO nodes(
+                id, owner_id, name, name_key, kind, size_bytes, mime_type,
+                version, created_at, updated_at, file_id
+             ) VALUES ('legacy-node', 'legacy-user', 'report.json', 'report.json',
+                       'file', 11, 'application/json', 2,
+                       '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', 'legacy-file')",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO node_versions(id, node_id, version, blob_id, created_at)
+             VALUES
+                ('old-version', 'legacy-node', 1, 'old-blob', '2026-01-01T00:00:00Z'),
+                ('current-version', 'legacy-node', 2, 'current-blob',
+                 '2026-01-02T00:00:00Z')",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE nodes SET current_version_id = 'current-version'
+             WHERE id = 'legacy-node'",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        drop(db);
+
+        let pool = pool_at(&path).await;
+        upgrade(&pool, &path).await.unwrap();
+        drop(pool);
+        verify(&path).await.unwrap();
+
+        let mut db = SqliteConnection::connect_with(&connect_options(&path, true))
+            .await
+            .unwrap();
+        let version: String = sqlx::query_scalar(VERSION)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(version, CURRENT_VERSION);
+        let versions: Vec<(String, i64, String)> = sqlx::query_as(
+            "SELECT id, size_bytes, mime_type FROM node_versions
+             WHERE node_id = 'legacy-node' ORDER BY version",
+        )
+        .fetch_all(&mut db)
+        .await
+        .unwrap();
+        assert_eq!(
+            versions,
+            vec![
+                ("old-version".to_string(), 7, "application/json".to_string()),
+                (
+                    "current-version".to_string(),
+                    11,
+                    "application/json".to_string()
+                )
+            ]
+        );
+        let backup = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|entry| entry.file_name().to_string_lossy().contains(".v18-"))
+            .expect("v18 upgrade must create a verified backup");
+        verify(&backup.path()).await.unwrap();
     }
 
     #[tokio::test]

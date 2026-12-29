@@ -1304,6 +1304,317 @@ async fn reuse_policy_regular_upload_reuses_existing_node_without_extra_referenc
 }
 
 #[tokio::test]
+async fn file_versions_preserve_history_and_restore_appends_a_new_version() {
+    let (service, _directory) = test_service(1_000_000).await;
+    let auth = service
+        .initialize_owner(InitializeOwner {
+            username: "version-owner".to_string(),
+            password: "correct-horse".to_string(),
+        })
+        .await
+        .unwrap();
+    let owner = &auth.user.id;
+    let original = upload(
+        &service,
+        owner,
+        None,
+        "notes.txt",
+        "text/plain",
+        b"version one",
+    )
+    .await;
+    let version_one = original.current_version_id.clone().unwrap();
+    let overwritten = upload_owned(
+        &service,
+        owner,
+        None,
+        "notes.txt",
+        "application/json",
+        b"{\"version\":2}".to_vec(),
+        UploadConflictPolicy::Overwrite,
+    )
+    .await;
+    assert_eq!(overwritten.version, 2);
+    let version_two = overwritten.current_version_id.clone().unwrap();
+
+    let versions = service
+        .list_file_versions(owner, NodeSpace::Default, &overwritten.id)
+        .await
+        .unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0].id, version_two);
+    assert!(versions[0].current);
+    assert_eq!(versions[0].mime_type, "application/json");
+    assert_eq!(versions[1].id, version_one);
+    assert_eq!(versions[1].size_bytes, b"version one".len() as i64);
+    assert_eq!(versions[1].mime_type, "text/plain");
+
+    let mut historical = service
+        .open_file_version(
+            owner,
+            NodeSpace::Default,
+            &overwritten.id,
+            &version_one,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(historical.content_type, "text/plain");
+    let mut historical_bytes = Vec::new();
+    historical
+        .reader
+        .read_to_end(&mut historical_bytes)
+        .await
+        .unwrap();
+    assert_eq!(historical_bytes, b"version one");
+
+    assert!(matches!(
+        service
+            .restore_file_version(owner, NodeSpace::Default, &overwritten.id, &version_two)
+            .await,
+        Err(AppError::Conflict(_))
+    ));
+    let restored = service
+        .restore_file_version(owner, NodeSpace::Default, &overwritten.id, &version_one)
+        .await
+        .unwrap();
+    assert_eq!(restored.version, 3);
+    assert_eq!(restored.mime_type, "text/plain");
+    assert_ne!(
+        restored.current_version_id.as_deref(),
+        Some(version_one.as_str())
+    );
+    let versions = service
+        .list_file_versions(owner, NodeSpace::Default, &overwritten.id)
+        .await
+        .unwrap();
+    assert_eq!(versions.len(), 3);
+    assert!(versions.iter().any(|version| version.id == version_one));
+    assert!(versions.iter().any(|version| version.id == version_two));
+
+    let mut current = service
+        .open_file(owner, NodeSpace::Default, &overwritten.id, None)
+        .await
+        .unwrap();
+    let mut current_bytes = Vec::new();
+    current
+        .reader
+        .read_to_end(&mut current_bytes)
+        .await
+        .unwrap();
+    assert_eq!(current_bytes, b"version one");
+
+    assert!(matches!(
+        service
+            .delete_file_version(
+                owner,
+                NodeSpace::Default,
+                &overwritten.id,
+                restored.current_version_id.as_deref().unwrap(),
+            )
+            .await,
+        Err(AppError::Conflict(_))
+    ));
+    service
+        .delete_file_version(owner, NodeSpace::Default, &overwritten.id, &version_two)
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .list_file_versions(owner, NodeSpace::Default, &overwritten.id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn restoring_a_large_historical_version_rolls_back_when_quota_is_insufficient() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        SqliteStore::connect(directory.path().join("rdrive.db"))
+            .await
+            .unwrap(),
+    );
+    let service_store: Arc<dyn DriveStore> = store.clone();
+    let service = DriveService::new(
+        service_store,
+        Arc::new(
+            LocalBlobStore::new(directory.path().join("objects"))
+                .await
+                .unwrap(),
+        ),
+        Arc::new(Argon2PasswordHasher),
+        Arc::new(SystemClock),
+        Arc::new(LocalMediaProcessor::new()),
+        AppConfig {
+            default_quota_bytes: 100,
+            ..AppConfig::default()
+        },
+    );
+    let auth = service
+        .initialize_owner(InitializeOwner {
+            username: "version-quota-owner".to_string(),
+            password: "correct-horse".to_string(),
+        })
+        .await
+        .unwrap();
+    let owner = &auth.user.id;
+    let original = upload(
+        &service,
+        owner,
+        None,
+        "quota.txt",
+        "text/plain",
+        b"0123456789",
+    )
+    .await;
+    let first_version = original.current_version_id.clone().unwrap();
+    let current = upload_owned(
+        &service,
+        owner,
+        None,
+        "quota.txt",
+        "text/plain",
+        b"ok".to_vec(),
+        UploadConflictPolicy::Overwrite,
+    )
+    .await;
+    sqlx::query("UPDATE users SET quota_bytes = 5 WHERE id = ?")
+        .bind(owner)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let rejected = service
+        .restore_file_version(owner, NodeSpace::Default, &current.id, &first_version)
+        .await;
+    assert!(matches!(rejected, Err(AppError::QuotaExceeded(_))));
+
+    let node = service
+        .get_node(owner, NodeSpace::Default, &current.id)
+        .await
+        .unwrap();
+    assert_eq!(node.version, 2);
+    assert_eq!(
+        node.current_version_id.as_deref(),
+        current.current_version_id.as_deref()
+    );
+    assert_eq!(
+        service
+            .list_file_versions(owner, NodeSpace::Default, &current.id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    let mut opened = service
+        .open_file(owner, NodeSpace::Default, &current.id, None)
+        .await
+        .unwrap();
+    let mut bytes = Vec::new();
+    opened.reader.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, b"ok");
+}
+
+#[tokio::test]
+async fn imagebed_published_version_is_locked_after_overwrite() {
+    let (service, directory) = test_service(1_000_000).await;
+    let auth = service
+        .initialize_owner(InitializeOwner {
+            username: "version-imagebed-owner".to_string(),
+            password: "correct-horse".to_string(),
+        })
+        .await
+        .unwrap();
+    let owner = &auth.user.id;
+    service
+        .update_imagebed_settings(owner, ImagebedSettingsUpdate { enabled: true })
+        .await
+        .unwrap();
+    let bytes = b"published-image-v1".to_vec();
+    let source = directory.path().join("published.png");
+    std::fs::write(&source, &bytes).unwrap();
+    service
+        .upload_imagebed(
+            owner,
+            ImagebedUploadInput {
+                name: "published.png".to_string(),
+                mime_type: "image/png".to_string(),
+                extension: "png".to_string(),
+                size_bytes: bytes.len() as i64,
+                checksum_sha256: Some(hex::encode(Sha256::digest(&bytes))),
+                source_path: source,
+                expires_at: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let image = service
+        .list_imagebed_images(owner)
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let node = service
+        .get_node(owner, NodeSpace::Default, &image.node_id)
+        .await
+        .unwrap();
+    let published_version = node.current_version_id.clone().unwrap();
+    let overwritten = upload_owned(
+        &service,
+        owner,
+        node.parent_id.as_deref(),
+        "published.png",
+        "image/png",
+        b"unpublished-image-v2".to_vec(),
+        UploadConflictPolicy::Overwrite,
+    )
+    .await;
+    let versions = service
+        .list_file_versions(owner, NodeSpace::Default, &overwritten.id)
+        .await
+        .unwrap();
+    let published = versions
+        .iter()
+        .find(|version| version.id == published_version)
+        .unwrap();
+    assert!(published.published);
+    assert!(!published.current);
+    assert!(matches!(
+        service
+            .delete_file_version(
+                owner,
+                NodeSpace::Default,
+                &overwritten.id,
+                &published_version,
+            )
+            .await,
+        Err(AppError::Conflict(_))
+    ));
+    let mut historical = service
+        .open_file_version(
+            owner,
+            NodeSpace::Default,
+            &overwritten.id,
+            &published_version,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut downloaded = Vec::new();
+    historical
+        .reader
+        .read_to_end(&mut downloaded)
+        .await
+        .unwrap();
+    assert_eq!(downloaded, bytes);
+}
+
+#[tokio::test]
 async fn imagebed_uploads_stay_in_hidden_folder_and_out_of_media_album() {
     let (service, directory) = test_service(1_000_000).await;
     let auth = service
@@ -1985,4 +2296,117 @@ async fn archive_manifest_keeps_tree_paths_and_excludes_hidden_subtrees() {
         )
         .await;
     assert!(matches!(nested_archive, Err(AppError::BadRequest(_))));
+}
+
+#[tokio::test]
+async fn favorites_recent_and_global_search_filter_hidden_nodes() {
+    let (service, _directory) = test_service(10_000).await;
+    let auth = service
+        .initialize_owner(InitializeOwner {
+            username: "owner".to_string(),
+            password: "correct-horse".to_string(),
+        })
+        .await
+        .unwrap();
+    let owner = auth.user.id.as_str();
+    let folder = service
+        .create_folder(owner, NodeSpace::Default, None, "Reports")
+        .await
+        .unwrap();
+    let report = upload(
+        &service,
+        owner,
+        Some(&folder.id),
+        "100% report.txt",
+        "text/plain",
+        b"report",
+    )
+    .await;
+    let hidden = service
+        .create_folder(owner, NodeSpace::Default, None, ".图床")
+        .await
+        .unwrap();
+    upload(
+        &service,
+        owner,
+        Some(&hidden.id),
+        "100% hidden.txt",
+        "text/plain",
+        b"hidden",
+    )
+    .await;
+    let _ = service
+        .open_file(owner, NodeSpace::Default, &report.id, None)
+        .await
+        .unwrap();
+
+    let recent_accessed = service
+        .list_recent_nodes(owner, NodeSpace::Default, false, 20)
+        .await
+        .unwrap();
+    assert!(recent_accessed.iter().any(|item| item.node.id == report.id));
+    assert!(
+        recent_accessed
+            .iter()
+            .all(|item| !item.node.name.contains("hidden"))
+    );
+    let recent_uploaded = service
+        .list_recent_nodes(owner, NodeSpace::Default, true, 20)
+        .await
+        .unwrap();
+    assert!(recent_uploaded.iter().any(|item| item.node.id == report.id));
+    assert!(
+        recent_uploaded
+            .iter()
+            .all(|item| item.node.kind == NodeKind::File)
+    );
+
+    let favorite = service
+        .set_favorite(owner, NodeSpace::Default, &report.id, true)
+        .await
+        .unwrap();
+    assert!(favorite.favorited);
+    assert_eq!(favorite.path, "Reports / 100% report.txt");
+    let favorites = service
+        .list_favorites(owner, NodeSpace::Default, 20)
+        .await
+        .unwrap();
+    assert_eq!(favorites.len(), 1);
+    assert_eq!(favorites[0].node.id, report.id);
+    service
+        .set_favorite(owner, NodeSpace::Default, &report.id, false)
+        .await
+        .unwrap();
+    assert!(
+        service
+            .list_favorites(owner, NodeSpace::Default, 20)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let literal = service
+        .search_nodes(owner, NodeSpace::Default, "100%", 20)
+        .await
+        .unwrap();
+    assert_eq!(literal.len(), 1);
+    assert_eq!(literal[0].node.id, report.id);
+    assert_eq!(literal[0].path, "Reports / 100% report.txt");
+    let hidden_search = service
+        .search_nodes(owner, NodeSpace::Default, "hidden", 20)
+        .await
+        .unwrap();
+    assert!(hidden_search.is_empty());
+
+    service
+        .trash_nodes(owner, NodeSpace::Default, std::slice::from_ref(&report.id))
+        .await
+        .unwrap();
+    assert!(
+        service
+            .search_nodes(owner, NodeSpace::Default, "100% report", 20)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

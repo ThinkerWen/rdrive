@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use rdrive_domain::{
-    AccessLink, BlobLocator, Collection, Device, MediaAsset, MediaDuplicateItem, MediaMetadata,
-    Node, SyncChange, User,
+    AccessLink, BlobLocator, Collection, Device, FileInfo, MediaAsset, MediaDuplicateItem,
+    MediaMetadata, Node, SyncChange, User,
 };
 use serde::{Deserialize, Serialize};
 
@@ -574,6 +574,24 @@ pub struct OpenedFile {
     pub reader: crate::ports::ByteReader,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeVersionView {
+    pub id: String,
+    pub node_id: String,
+    pub version: i64,
+    pub size_bytes: i64,
+    pub mime_type: String,
+    pub created_at: DateTime<Utc>,
+    pub current: bool,
+    pub published: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct VersionFileInfo {
+    pub version: NodeVersionView,
+    pub file: FileInfo,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollectionInput {
     pub name: String,
@@ -968,6 +986,14 @@ pub struct ArchiveEntry {
 pub struct ArchiveManifest {
     pub filename: String,
     pub entries: Vec<ArchiveEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LocatedNode {
+    #[serde(flatten)]
+    pub node: Node,
+    pub path: String,
+    pub favorited: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

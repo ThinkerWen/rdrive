@@ -1,5 +1,6 @@
 import {
   CaretRight,
+  ClockCounterClockwise,
   Cloud,
   Devices,
   FilmStrip,
@@ -10,11 +11,13 @@ import {
   Images,
   LockKey,
   Moon,
+  MagnifyingGlass,
   MusicNotes,
   Notebook,
   ShareNetwork,
   SidebarSimple,
   SignOut,
+  Star,
   Sun,
   Trash,
   X,
@@ -56,6 +59,7 @@ import { DevicesView } from '@/views/DevicesView'
 import { FilesView } from '@/views/FilesView'
 import { GalleryView } from '@/views/GalleryView'
 import { ImagebedView } from '@/views/ImagebedView'
+import { NodeLibraryView } from '@/views/NodeLibraryView'
 import { PublicShare } from '@/views/PublicShare'
 import { SettingsView } from '@/views/SettingsView'
 import { SharesView } from '@/views/SharesView'
@@ -65,6 +69,9 @@ import { VaultView } from '@/views/VaultView'
 
 type ViewKey =
   | 'files'
+  | 'recent'
+  | 'favorites'
+  | 'search'
   | 'gallery'
   | 'videos'
   | 'music'
@@ -86,6 +93,9 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   { key: 'files', label: 'app.mySpace', icon: Folders, group: 'app.workspace' },
+  { key: 'recent', label: 'app.recent', icon: ClockCounterClockwise, group: 'app.workspace' },
+  { key: 'favorites', label: 'app.favorites', icon: Star, group: 'app.workspace' },
+  { key: 'search', label: 'app.search', icon: MagnifyingGlass, group: 'app.workspace' },
   { key: 'gallery', label: 'app.photos', icon: Images, group: 'app.workspace', nested: true },
   { key: 'videos', label: 'app.videos', icon: FilmStrip, group: 'app.workspace', nested: true },
   { key: 'music', label: 'app.music', icon: MusicNotes, group: 'app.workspace', nested: true },
@@ -100,6 +110,9 @@ const NAV_ITEMS: NavItem[] = [
 
 const VIEW_TITLES: Record<ViewKey, MessageKey> = {
   files: 'app.mySpace',
+  recent: 'app.recent',
+  favorites: 'app.favorites',
+  search: 'app.search',
   gallery: 'app.photos',
   videos: 'app.videos',
   music: 'app.music',
@@ -385,6 +398,9 @@ function WorkbenchApp() {
 
           <main className="flex min-h-0 flex-1 flex-col px-2 pb-2 md:px-3 md:pb-3">
             {active === 'files' && <FilesView ownerId={user.id} folderId={folderId} onNavigateFolder={navigateFolder} notify={notify} />}
+            {active === 'recent' && <NodeLibraryView mode="recent" onNavigateFolder={navigateFolder} notify={notify} />}
+            {active === 'favorites' && <NodeLibraryView mode="favorites" onNavigateFolder={navigateFolder} notify={notify} />}
+            {active === 'search' && <NodeLibraryView mode="search" onNavigateFolder={navigateFolder} notify={notify} />}
             {active === 'gallery' && <GalleryView ownerId={user.id} notify={notify} kind="photo" />}
             {active === 'videos' && <GalleryView ownerId={user.id} notify={notify} kind="video" />}
             {active === 'music' && <GalleryView ownerId={user.id} notify={notify} kind="music" />}
