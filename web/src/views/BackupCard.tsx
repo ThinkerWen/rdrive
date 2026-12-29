@@ -2,7 +2,9 @@ import {
   ArrowsClockwise,
   CheckCircle,
   Clock,
+  CloudArrowUp,
   FloppyDisk,
+  HardDrives,
   ShieldCheck,
   WarningCircle,
 } from '@phosphor-icons/react'
@@ -25,6 +27,7 @@ import { Separator } from '@/components/ui/separator'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { useTranslation } from '@/i18n/react'
 import { errorMessage, formatBytes, formatDate } from '@/utils'
 
@@ -32,6 +35,16 @@ interface BackupSettings {
   enabled: boolean
   interval_hours: number
   retention_count: number
+  destination: 'local' | 's3'
+  local_directory: string | null
+  s3: {
+    endpoint: string
+    region: string
+    bucket: string
+    prefix: string
+    access_key: string
+    secret_key_configured: boolean
+  } | null
 }
 
 interface BackupRuntimeState {
@@ -53,7 +66,9 @@ interface BackupSummary {
 interface BackupStatus {
   settings: BackupSettings
   directory: string
+  default_directory: string
   runtime: BackupRuntimeState
+  scan_error: string | null
   backups: BackupSummary[]
 }
 
@@ -80,11 +95,13 @@ export function BackupCard({ notify }: BackupCardProps) {
   const [saving, setSaving] = useState(false)
   const [creating, setCreating] = useState(false)
   const [verifying, setVerifying] = useState<string | null>(null)
+  const [secretKey, setSecretKey] = useState('')
   const [verifications, setVerifications] = useState<Record<string, BackupVerification>>({})
 
   function applyStatus(next: BackupStatus) {
     setStatus(next)
     setSettings(next.settings)
+    setSecretKey('')
   }
 
   async function load(showSpinner = true) {
@@ -117,7 +134,10 @@ export function BackupCard({ notify }: BackupCardProps) {
     }
     setSaving(true)
     try {
-      const next = await api.put<BackupStatus>('/admin/maintenance/backups/settings', settings)
+      const next = await api.put<BackupStatus>('/admin/maintenance/backups/settings', {
+        ...settings,
+        s3: settings.s3 ? { ...settings.s3, secret_key: secretKey } : null,
+      })
       applyStatus(next)
       notify(t('backup.settingsSaved'))
     } catch (cause) {
@@ -240,6 +260,148 @@ export function BackupCard({ notify }: BackupCardProps) {
               </Field>
             </div>
 
+            <div className="flex flex-col gap-4 rounded-xl border p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-sm font-medium">{t('backup.destination')}</div>
+                  <div className="mt-1 text-xs text-muted-foreground">
+                    {t('backup.destinationDescription')}
+                  </div>
+                </div>
+                <ToggleGroup
+                  type="single"
+                  value={settings.destination}
+                  onValueChange={(value) => {
+                    if (value !== 'local' && value !== 's3') return
+                    setSettings((current) => current ? {
+                      ...current,
+                      destination: value,
+                      s3: value === 's3' && !current.s3 ? {
+                        endpoint: '',
+                        region: 'us-east-1',
+                        bucket: '',
+                        prefix: 'rdrive-backups',
+                        access_key: '',
+                        secret_key_configured: false,
+                      } : current.s3,
+                    } : current)
+                  }}
+                  variant="outline"
+                  size="sm"
+                  spacing={0}
+                >
+                  <ToggleGroupItem value="local">
+                    <HardDrives />
+                    {t('backup.localDirectory')}
+                  </ToggleGroupItem>
+                  <ToggleGroupItem value="s3">
+                    <CloudArrowUp />
+                    {t('backup.remoteS3')}
+                  </ToggleGroupItem>
+                </ToggleGroup>
+              </div>
+
+              {settings.destination === 'local' ? (
+                <Field>
+                  <FieldLabel htmlFor="backup-local-directory">
+                    {t('backup.localDirectory')}
+                  </FieldLabel>
+                  <Input
+                    id="backup-local-directory"
+                    maxLength={1024}
+                    placeholder={status?.default_directory}
+                    value={settings.local_directory ?? ''}
+                    disabled={saving || creating}
+                    onChange={(event) => setSettings((current) => current ? {
+                      ...current,
+                      local_directory: event.target.value || null,
+                    } : current)}
+                  />
+                  <span className="text-xs text-muted-foreground">
+                    {t('backup.emptyUsesServerDefault')}
+                  </span>
+                </Field>
+              ) : settings.s3 && (
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <Field className="sm:col-span-2">
+                    <FieldLabel htmlFor="backup-s3-endpoint">{t('backup.s3Endpoint')}</FieldLabel>
+                    <Input
+                      id="backup-s3-endpoint"
+                      placeholder="https://s3.example.com"
+                      value={settings.s3.endpoint}
+                      disabled={saving || creating}
+                      onChange={(event) => setSettings((current) => current?.s3 ? {
+                        ...current,
+                        s3: { ...current.s3, endpoint: event.target.value },
+                      } : current)}
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="backup-s3-bucket">{t('backup.s3Bucket')}</FieldLabel>
+                    <Input
+                      id="backup-s3-bucket"
+                      value={settings.s3.bucket}
+                      disabled={saving || creating}
+                      onChange={(event) => setSettings((current) => current?.s3 ? {
+                        ...current,
+                        s3: { ...current.s3, bucket: event.target.value },
+                      } : current)}
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="backup-s3-prefix">{t('backup.s3Prefix')}</FieldLabel>
+                    <Input
+                      id="backup-s3-prefix"
+                      value={settings.s3.prefix}
+                      disabled={saving || creating}
+                      onChange={(event) => setSettings((current) => current?.s3 ? {
+                        ...current,
+                        s3: { ...current.s3, prefix: event.target.value },
+                      } : current)}
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="backup-s3-region">{t('backup.s3Region')}</FieldLabel>
+                    <Input
+                      id="backup-s3-region"
+                      value={settings.s3.region}
+                      disabled={saving || creating}
+                      onChange={(event) => setSettings((current) => current?.s3 ? {
+                        ...current,
+                        s3: { ...current.s3, region: event.target.value },
+                      } : current)}
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="backup-s3-access">{t('backup.s3AccessKey')}</FieldLabel>
+                    <Input
+                      id="backup-s3-access"
+                      value={settings.s3.access_key}
+                      disabled={saving || creating}
+                      onChange={(event) => setSettings((current) => current?.s3 ? {
+                        ...current,
+                        s3: { ...current.s3, access_key: event.target.value },
+                      } : current)}
+                    />
+                  </Field>
+                  <Field className="sm:col-span-2">
+                    <FieldLabel htmlFor="backup-s3-secret">{t('backup.s3SecretKey')}</FieldLabel>
+                    <Input
+                      id="backup-s3-secret"
+                      type="password"
+                      autoComplete="new-password"
+                      placeholder={settings.s3.secret_key_configured
+                        ? t('backup.secretConfigured')
+                        : ''}
+                      value={secretKey}
+                      disabled={saving || creating}
+                      onChange={(event) => setSecretKey(event.target.value)}
+                    />
+                  </Field>
+                </div>
+              )}
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-muted/20 p-4">
               <div className="min-w-0">
                 <div className="flex items-center gap-2 text-sm font-medium">
@@ -266,6 +428,15 @@ export function BackupCard({ notify }: BackupCardProps) {
                 <WarningCircle className="text-destructive" />
                 <AlertDescription className="break-words text-destructive">
                   {status.runtime.last_error}
+                </AlertDescription>
+              </Alert>
+            )}
+
+            {status?.scan_error && (
+              <Alert className="border-destructive/30 bg-destructive/5">
+                <WarningCircle className="text-destructive" />
+                <AlertDescription className="break-words text-destructive">
+                  {status.scan_error}
                 </AlertDescription>
               </Alert>
             )}

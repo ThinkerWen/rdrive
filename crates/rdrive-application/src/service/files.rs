@@ -151,6 +151,27 @@ impl DriveService {
         self.locate_nodes(owner_id, space, nodes, Some(true)).await
     }
 
+    pub async fn list_favorites_page(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<crate::LocatedNodePage, AppError> {
+        let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
+        let page = self
+            .store
+            .list_favorite_nodes_page(owner_id, space, limit, cursor)
+            .await?;
+        let items = self
+            .locate_nodes(owner_id, space, page.items, Some(true))
+            .await?;
+        Ok(crate::LocatedNodePage {
+            items,
+            next_cursor: page.next_cursor,
+        })
+    }
+
     pub async fn list_recent_nodes(
         &self,
         owner_id: &str,
@@ -169,6 +190,31 @@ impl DriveService {
                 .await?
         };
         self.locate_nodes(owner_id, space, nodes, None).await
+    }
+
+    pub async fn list_recent_nodes_page(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        uploaded: bool,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<crate::LocatedNodePage, AppError> {
+        let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
+        let page = if uploaded {
+            self.store
+                .list_recent_uploaded_nodes_page(owner_id, space, limit, cursor)
+                .await?
+        } else {
+            self.store
+                .list_recent_accessed_nodes_page(owner_id, space, limit, cursor)
+                .await?
+        };
+        let items = self.locate_nodes(owner_id, space, page.items, None).await?;
+        Ok(crate::LocatedNodePage {
+            items,
+            next_cursor: page.next_cursor,
+        })
     }
 
     pub async fn search_nodes(
@@ -193,6 +239,35 @@ impl DriveService {
             .search_nodes(owner_id, space, query, limit)
             .await?;
         self.locate_nodes(owner_id, space, nodes, None).await
+    }
+
+    pub async fn search_nodes_page(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        query: &str,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<crate::LocatedNodePage, AppError> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err(AppError::BadRequest("搜索关键词不能为空".to_string()));
+        }
+        if query.chars().count() > 200 {
+            return Err(AppError::BadRequest(
+                "搜索关键词不能超过 200 个字符".to_string(),
+            ));
+        }
+        let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
+        let page = self
+            .store
+            .search_nodes_page(owner_id, space, query, limit, cursor)
+            .await?;
+        let items = self.locate_nodes(owner_id, space, page.items, None).await?;
+        Ok(crate::LocatedNodePage {
+            items,
+            next_cursor: page.next_cursor,
+        })
     }
 
     async fn locate_nodes(

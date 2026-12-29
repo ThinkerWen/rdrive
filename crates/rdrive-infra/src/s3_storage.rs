@@ -9,7 +9,7 @@ use minio::s3::{
     creds::StaticProvider,
     error::{Error as MinioError, S3ServerError},
     http::BaseUrl,
-    types::{BucketName, ObjectKey, Region, S3Api, minio_error_response::MinioErrorCode},
+    types::{BucketName, ObjectKey, Region, S3Api, ToStream, minio_error_response::MinioErrorCode},
 };
 use rdrive_application::{BlobStore, ByteReader, ChunkStream, S3StorageSettings, StoredObject};
 use rdrive_domain::{AppError, BlobLocator};
@@ -129,6 +129,45 @@ impl S3BlobStore {
         };
         ObjectKey::new(full_key)
             .map_err(|error| AppError::Internal(format!("S3 Key 无效: {error}")))
+    }
+
+    pub async fn list_keys(&self, relative_prefix: &str) -> Result<Vec<(String, u64)>, AppError> {
+        let relative_prefix = relative_prefix.trim_matches('/');
+        if !relative_prefix.is_empty() {
+            validate_relative_key(relative_prefix)?;
+        }
+        let full_prefix = match (self.prefix.is_empty(), relative_prefix.is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => format!("{relative_prefix}/"),
+            (false, true) => format!("{}/", self.prefix),
+            (false, false) => format!("{}/{relative_prefix}/", self.prefix),
+        };
+        let mut stream = self
+            .client
+            .list_objects(self.bucket.clone())
+            .map_err(|error| s3_error(error.into()))?
+            .prefix(full_prefix)
+            .recursive(true)
+            .build()
+            .to_stream()
+            .await;
+        let mut keys = Vec::new();
+        while let Some(page) = stream.next().await {
+            let page = page.map_err(s3_error)?;
+            for entry in page.contents {
+                let key = if self.prefix.is_empty() {
+                    entry.name.clone()
+                } else {
+                    entry
+                        .name
+                        .strip_prefix(&format!("{}/", self.prefix))
+                        .unwrap_or(&entry.name)
+                        .to_string()
+                };
+                keys.push((key, entry.size.unwrap_or(0)));
+            }
+        }
+        Ok(keys)
     }
 
     async fn upload_file(

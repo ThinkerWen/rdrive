@@ -41,6 +41,40 @@ pub(crate) async fn migrate_storage(
     Ok(Json(state.service.migrate_storage().await?))
 }
 
+pub(crate) async fn start_storage_migration(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<rdrive_application::StorageMigrationJob>> {
+    let _ = authenticate_user(&state, &headers).await?;
+    Ok(Json(state.service.start_storage_migration().await?))
+}
+
+pub(crate) async fn latest_storage_migration(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Option<rdrive_application::StorageMigrationJob>>> {
+    let _ = authenticate_user(&state, &headers).await?;
+    Ok(Json(state.service.latest_storage_migration().await?))
+}
+
+pub(crate) async fn cancel_storage_migration(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<rdrive_application::StorageMigrationJob>> {
+    let _ = authenticate_user(&state, &headers).await?;
+    Ok(Json(state.service.cancel_storage_migration(&id).await?))
+}
+
+pub(crate) async fn retry_storage_migration(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<rdrive_application::StorageMigrationJob>> {
+    let _ = authenticate_user(&state, &headers).await?;
+    Ok(Json(state.service.retry_storage_migration(&id).await?))
+}
+
 pub(crate) async fn rebuild_media(
     State(state): State<HttpState>,
     headers: HeaderMap,

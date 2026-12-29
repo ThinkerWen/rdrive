@@ -1,4 +1,6 @@
-use rdrive_infra::{restore_bundle, schema, verify_bundle};
+use rdrive_infra::{
+    restore_bundle, restore_remote_bundle, schema, verify_bundle, verify_remote_bundle,
+};
 use std::{env, path::PathBuf};
 
 #[tokio::main]
@@ -21,8 +23,22 @@ async fn main() -> anyhow::Result<()> {
             let report = restore_bundle(&PathBuf::from(bundle), &PathBuf::from(out)).await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        [cmd, database, id] if cmd == "verify-remote-bundle" => {
+            let report =
+                verify_remote_bundle(&PathBuf::from(database), &id.to_string_lossy()).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        [cmd, database, id, out] if cmd == "restore-remote-bundle" => {
+            let report = restore_remote_bundle(
+                &PathBuf::from(database),
+                &id.to_string_lossy(),
+                &PathBuf::from(out),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         _ => anyhow::bail!(
-            "rdrive-admin verify DB | upgrade DB | backup DB NEW_BACKUP | restore BACKUP NEW_DB | verify-bundle BUNDLE | restore-bundle BUNDLE NEW_DATA_DIR"
+            "rdrive-admin verify DB | upgrade DB | backup DB NEW_BACKUP | restore BACKUP NEW_DB | verify-bundle BUNDLE | restore-bundle BUNDLE NEW_DATA_DIR | verify-remote-bundle DB BACKUP_ID | restore-remote-bundle DB BACKUP_ID NEW_DATA_DIR"
         ),
     }
     println!("操作完成");

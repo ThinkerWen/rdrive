@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const ROUTER_SOURCE: &str = include_str!("../crates/rdrive-http/src/lib.rs");
 const OPENAPI: &str = include_str!("../docs/openapi.yaml");
@@ -126,6 +126,58 @@ fn documented_routes() -> BTreeSet<(String, String)> {
     routes
 }
 
+fn component_names() -> BTreeMap<String, BTreeSet<String>> {
+    let mut sections: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut in_components = false;
+    let mut current_section: Option<String> = None;
+    for line in OPENAPI.lines() {
+        if line == "components:" {
+            in_components = true;
+            continue;
+        }
+        if !in_components {
+            continue;
+        }
+        if !line.is_empty() && !line.starts_with(' ') {
+            break;
+        }
+        let indent = line.len() - line.trim_start().len();
+        let trimmed = line.trim();
+        if indent == 2
+            && let Some(section) = trimmed.strip_suffix(':')
+        {
+            current_section = Some(section.to_string());
+            sections.entry(section.to_string()).or_default();
+        } else if indent == 4
+            && let Some(section) = current_section.as_ref()
+            && let Some(name) = trimmed.strip_suffix(':')
+        {
+            sections
+                .entry(section.clone())
+                .or_default()
+                .insert(name.to_string());
+        }
+    }
+    sections
+}
+
+fn component_references() -> BTreeSet<(String, String)> {
+    let mut references = BTreeSet::new();
+    let mut search = 0;
+    while let Some(relative) = OPENAPI[search..].find("\"#/components/") {
+        let start = search + relative + "\"#/components/".len();
+        let Some(end) = OPENAPI[start..].find('"') else {
+            break;
+        };
+        let raw = &OPENAPI[start..start + end];
+        if let Some((section, name)) = raw.split_once('/') {
+            references.insert((section.to_string(), name.to_string()));
+        }
+        search = start + end + 1;
+    }
+    references
+}
+
 #[test]
 fn every_http_route_is_documented_in_openapi() {
     let actual = router_routes();
@@ -135,5 +187,22 @@ fn every_http_route_is_documented_in_openapi() {
     assert!(
         missing.is_empty() && extra.is_empty(),
         "OpenAPI contract mismatch\nmissing documentation: {missing:#?}\ndocumented without route: {extra:#?}"
+    );
+}
+
+#[test]
+fn every_openapi_component_reference_resolves() {
+    let components = component_names();
+    let unresolved: Vec<_> = component_references()
+        .into_iter()
+        .filter(|(section, name)| {
+            !components
+                .get(section)
+                .is_some_and(|names| names.contains(name))
+        })
+        .collect();
+    assert!(
+        unresolved.is_empty(),
+        "OpenAPI references point to missing components: {unresolved:#?}"
     );
 }

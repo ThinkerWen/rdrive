@@ -226,6 +226,22 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         .route("/admin/maintenance/storage/usage", get(storage_usage))
         .route("/admin/maintenance/storage/check", post(check_storage))
         .route("/admin/maintenance/storage/migrate", post(migrate_storage))
+        .route(
+            "/admin/maintenance/storage/migrations",
+            post(start_storage_migration),
+        )
+        .route(
+            "/admin/maintenance/storage/migrations/latest",
+            get(latest_storage_migration),
+        )
+        .route(
+            "/admin/maintenance/storage/migrations/{id}/cancel",
+            post(cancel_storage_migration),
+        )
+        .route(
+            "/admin/maintenance/storage/migrations/{id}/retry",
+            post(retry_storage_migration),
+        )
         .route("/admin/maintenance/media/rebuild", post(rebuild_media))
         .route(
             "/admin/maintenance/backups",
@@ -372,12 +388,14 @@ pub(crate) struct NodeQuery {
 pub(crate) struct RecentQuery {
     view: Option<String>,
     limit: Option<usize>,
+    cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct SearchQuery {
     q: String,
     limit: Option<usize>,
+    cursor: Option<String>,
 }
 
 #[derive(Serialize)]

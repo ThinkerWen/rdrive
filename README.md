@@ -181,7 +181,12 @@ RDRIVE_S3_SECRET_KEY=minioadmin
 
 “设置 → 存储运维”提供按后端和用途统计的物理用量、对象完整性检查（可选 SHA-256 校验）、本地与 S3 间迁移以及缩略图和播放派生资源重建。完整性检查默认只报告问题，不会自动删除或覆盖原件。
 
-“设置 → 备份与恢复”可以配置自动备份间隔和保留份数，也可立即创建备份。每个备份包包含经 `VACUUM INTO` 生成并校验的 SQLite 快照、原件与头像的独立副本以及带大小和 SHA-256 的 `manifest.json`；缩略图和播放派生资源不进入备份包，恢复后由媒体任务重建。自动备份默认关闭，间隔为 1–168 小时，保留 1–30 份。
+“设置 → 备份与恢复”可以配置自动备份间隔、保留份数以及备份目标，也可立即创建备份。备份目标支持两种选择：
+
+- **本地目录**：默认使用 `RDRIVE_BACKUP_DIR`，也可以在设置中填写自定义目录（绝对路径或相对服务工作目录的路径）。
+- **远程 S3 兼容存储**：填写 Endpoint、Region、Bucket、Prefix、Access Key 与 Secret Key，备份包会上传到该 Bucket 的 Prefix 下。这里维护的是独立灾备用的**单个** S3 配置，与“存储模式”中的单个 S3 相互独立，不影响在线对象存储选择。Secret Key 只写入数据库，接口只返回“是否已配置”，留空保存时会沿用上次密钥。
+
+每个备份包包含经 `VACUUM INTO` 生成并校验的 SQLite 快照、原件与头像的独立副本以及带大小和 SHA-256 的 `manifest.json`；缩略图和播放派生资源不进入备份包，恢复后由媒体任务重建。远程备份会先上传数据库快照与全部对象，最后才上传 `manifest.json`，未完成的包不会被列为可用备份。自动备份默认关闭，间隔为 1–168 小时，保留 1–30 份。
 
 在线服务不会直接覆盖当前数据库。恢复先在独立目录验证数据库、清单、原件副本及短链引用，再构造一个本地存储模式的新实例；历史同步游标会失效并要求客户端重新建立快照：
 
@@ -201,9 +206,16 @@ RDRIVE_DATABASE_PATH=/srv/rdrive-restored/rdrive.db \
 RDRIVE_STORAGE_PATH=/srv/rdrive-restored/objects \
 RDRIVE_WEB_DIR=$PWD/web/dist \
 target/release/rdrive
+
+# 远程 S3 备份包：校验或恢复到全新数据目录
+rdrive-admin verify-remote-bundle /data/rdrive.db 20261231T020000Z-1a2b3c4d
+rdrive-admin restore-remote-bundle \
+  /data/rdrive.db \
+  20261231T020000Z-1a2b3c4d \
+  /srv/rdrive-restored
 ```
 
-S3 中的对象也会通过已配置凭据下载到备份包，因此备份目录本身需要放在独立磁盘或异地副本中；仅保存对象键或同一存储桶的快照不能应对 Bucket 丢失。备份目录和文件在 Unix 上分别限制为 `0700` 与 `0600`。
+`verify-remote-bundle` / `restore-remote-bundle` 会从数据库中读取已保存的远程备份配置并下载对应备份包，适合异地灾备演练；如果线上配置改过密钥，请确保当前数据库中的配置仍能访问旧备份。S3 存储模式中的对象也会通过已配置凭据下载到备份包，因此本地备份目录需要放在独立磁盘，远程备份应使用与在线对象 Bucket 不同的 Bucket 或 Prefix；仅保存对象键或同一存储桶的快照不能应对 Bucket 丢失。备份目录和文件在 Unix 上分别限制为 `0700` 与 `0600`。
 
 ## 开发与测试
 

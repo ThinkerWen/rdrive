@@ -537,6 +537,7 @@ impl SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<Vec<String>, AppError> {
         let mut tx = self.pool.begin().await.map_err(database_error)?;
+        let mut removed = Vec::new();
         for root_id in node_ids {
             let is_root: Option<i64> = sqlx::query_scalar(
                 "SELECT 1 FROM nodes
@@ -596,6 +597,7 @@ impl SqliteStore {
                 )
                 .await?;
             }
+            removed.extend(ids.iter().cloned());
             for id in &ids {
                 sqlx::query("DELETE FROM nodes WHERE id = ? AND owner_id = ?")
                     .bind(id)
@@ -608,7 +610,7 @@ impl SqliteStore {
         cleanup_orphan_files(&mut tx, owner_id, now).await?;
         recompute_used_bytes(&mut tx, owner_id).await?;
         tx.commit().await.map_err(database_error)?;
-        Ok(Vec::new())
+        Ok(removed)
     }
 
     pub(crate) async fn get_file_info(

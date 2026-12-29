@@ -17,12 +17,16 @@ const limits = [
 ] as const
 
 type Limit = typeof limits[number][0]
-type SiteValues = Record<Limit, number | null> & { title: string | null }
+type SiteValues = Record<Limit, number | null> & {
+  title: string | null
+  trash_retention_days: number | null
+}
 const inherited: SiteValues = {
   title: null,
   default_chunk_size: null,
   max_part_size: null,
   max_media_bytes: null,
+  trash_retention_days: null,
 }
 export interface SiteSettings {
   defaults: SiteValues
@@ -42,7 +46,13 @@ function toDraft(values: SiteValues) {
   for (const [key] of limits) {
     sizes[key] = values[key] == null ? '' : String(values[key] / MiB)
   }
-  return { title: values.title ?? '', ...sizes }
+  return {
+    title: values.title ?? '',
+    ...sizes,
+    trash_retention_days: values.trash_retention_days == null
+      ? ''
+      : String(values.trash_retention_days),
+  }
 }
 
 export function SiteSettingsCard({ settings, saving, onSaving, onSaved, notify }: Props) {
@@ -50,7 +60,8 @@ export function SiteSettingsCard({ settings, saving, onSaving, onSaved, notify }
   const defaults = toDraft(settings.defaults)
   const original = toDraft(settings.overrides)
   const dirty = draft.title !== original.title ||
-    limits.some(([key]) => draft[key] !== original[key])
+    limits.some(([key]) => draft[key] !== original[key]) ||
+    draft.trash_retention_days !== original.trash_retention_days
 
   async function save(event: FormEvent) {
     event.preventDefault()
@@ -71,6 +82,14 @@ export function SiteSettingsCard({ settings, saving, onSaving, onSaved, notify }
       }
       input[key] = draft[key] ? bytes : null
     }
+    const trashDays = draft.trash_retention_days
+      ? Number(draft.trash_retention_days)
+      : null
+    if (trashDays !== null && (!Number.isInteger(trashDays) || trashDays < 1 || trashDays > 365)) {
+      notify(t('settings.trashRetentionRange'), 'error')
+      return
+    }
+    input.trash_retention_days = trashDays
     onSaving(true)
     try {
       const result = await api.put<SiteSettings>('/admin/settings/site', input)
@@ -112,6 +131,30 @@ export function SiteSettingsCard({ settings, saving, onSaving, onSaved, notify }
               </div>
             </Field>
           ))}
+          <Field>
+            <FieldLabel htmlFor="trash-retention-days">{t('settings.trashRetentionDays')}</FieldLabel>
+            <div className="relative">
+              <Input
+                id="trash-retention-days"
+                type="number"
+                min={1}
+                max={365}
+                step={1}
+                inputMode="numeric"
+                placeholder={defaults.trash_retention_days}
+                className="pr-14"
+                disabled={saving}
+                value={draft.trash_retention_days}
+                onChange={(event) => setDraft({
+                  ...draft,
+                  trash_retention_days: event.target.value,
+                })}
+              />
+              <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs text-muted-foreground">
+                {t('settings.days')}
+              </span>
+            </div>
+          </Field>
         </CardContent>
         <CardFooter className="justify-end gap-2">
           <Button type="button" variant="outline" size="sm" disabled={saving}

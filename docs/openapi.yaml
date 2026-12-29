@@ -554,6 +554,7 @@ paths:
       summary: 收藏的节点
       parameters:
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { type: string } }
       responses:
         "200":
           description: 当前空间的收藏项目
@@ -566,6 +567,7 @@ paths:
                   items:
                     type: array
                     items: { $ref: "#/components/schemas/LocatedNode" }
+                  next_cursor: { type: string, nullable: true }
   /nodes/recent:
     get:
       tags: [files]
@@ -573,6 +575,7 @@ paths:
       parameters:
         - { name: view, in: query, schema: { type: string, enum: [accessed, uploaded], default: accessed } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { type: string } }
       responses:
         "200":
           description: 按时间倒序排列的项目
@@ -585,6 +588,7 @@ paths:
                   items:
                     type: array
                     items: { $ref: "#/components/schemas/LocatedNode" }
+                  next_cursor: { type: string, nullable: true }
         "400": { description: 无效的视图 }
   /nodes/search:
     get:
@@ -593,6 +597,7 @@ paths:
       parameters:
         - { name: q, in: query, required: true, schema: { type: string, minLength: 1, maxLength: 200 } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { type: string } }
       responses:
         "200":
           description: 搜索结果及所在路径
@@ -606,6 +611,7 @@ paths:
                   items:
                     type: array
                     items: { $ref: "#/components/schemas/LocatedNode" }
+                  next_cursor: { type: string, nullable: true }
         "400": { description: 空关键词或关键词过长 }
   /nodes/{id}/favorite:
     put:
@@ -2274,6 +2280,7 @@ paths:
                   removed_blobs: { type: integer }
                   removed_changes: { type: integer }
                   removed_events: { type: integer }
+                  removed_sync_mutations: { type: integer }
 
   /admin/maintenance/storage/usage:
     get:
@@ -2314,6 +2321,59 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/StorageMigrationReport" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /admin/maintenance/storage/migrations:
+    post:
+      tags: [auth]
+      summary: 创建持久化后台存储迁移任务
+      responses:
+        "200":
+          description: 新建的迁移任务
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StorageMigrationJob" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /admin/maintenance/storage/migrations/latest:
+    get:
+      tags: [auth]
+      summary: 获取最近一次后台存储迁移任务及失败项
+      responses:
+        "200":
+          description: 最近任务；尚未执行过时为 null
+          content:
+            application/json:
+              schema:
+                nullable: true
+                allOf:
+                  - $ref: "#/components/schemas/StorageMigrationJob"
+
+  /admin/maintenance/storage/migrations/{id}/cancel:
+    post:
+      tags: [auth]
+      summary: 取消排队中的迁移或请求当前任务在处理完当前对象后停止
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: 更新后的迁移任务
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StorageMigrationJob" }
+
+  /admin/maintenance/storage/migrations/{id}/retry:
+    post:
+      tags: [auth]
+      summary: 创建仅包含原任务失败项的新迁移任务
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: 新建的重试任务
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StorageMigrationJob" }
         "409": { $ref: "#/components/responses/Conflict" }
 
   /admin/maintenance/media/rebuild:
@@ -3379,6 +3439,51 @@ components:
         failures:
           type: array
           items: { $ref: "#/components/schemas/StorageIssue" }
+    StorageMigrationJob:
+      type: object
+      required:
+        - id
+        - target_storage_id
+        - state
+        - total_objects
+        - processed_objects
+        - migrated_objects
+        - migrated_bytes
+        - skipped_objects
+        - failed_objects
+        - cancel_requested
+        - created_at
+        - updated_at
+        - failures
+      properties:
+        id: { type: string }
+        target_storage_id: { type: string }
+        state:
+          type: string
+          enum: [queued, running, completed, failed, cancelled]
+        total_objects: { type: integer }
+        processed_objects: { type: integer }
+        migrated_objects: { type: integer }
+        migrated_bytes: { type: integer }
+        skipped_objects: { type: integer }
+        failed_objects: { type: integer }
+        cancel_requested: { type: boolean }
+        last_error:
+          type: string
+          nullable: true
+        created_at: { type: string, format: date-time }
+        started_at:
+          type: string
+          format: date-time
+          nullable: true
+        finished_at:
+          type: string
+          format: date-time
+          nullable: true
+        updated_at: { type: string, format: date-time }
+        failures:
+          type: array
+          items: { $ref: "#/components/schemas/StorageIssue" }
     MediaRebuildReport:
       type: object
       required: [queued_assets, removed_derivatives]
@@ -3392,6 +3497,54 @@ components:
         enabled: { type: boolean }
         interval_hours: { type: integer, minimum: 1, maximum: 168 }
         retention_count: { type: integer, minimum: 1, maximum: 30 }
+        destination:
+          type: string
+          enum: [local, s3]
+          default: local
+        local_directory: { type: [string, "null"], maxLength: 1024 }
+        s3:
+          anyOf:
+            - $ref: "#/components/schemas/BackupRemoteSettingsInput"
+            - type: "null"
+    BackupRemoteSettingsInput:
+      type: object
+      required: [endpoint, bucket, access_key, secret_key]
+      properties:
+        endpoint: { type: string }
+        region: { type: string, default: us-east-1 }
+        bucket: { type: string }
+        prefix: { type: string, default: rdrive-backups }
+        access_key: { type: string }
+        secret_key: { type: string, writeOnly: true }
+    BackupRemoteSettingsView:
+      type: object
+      required: [endpoint, region, bucket, prefix, access_key, secret_key_configured]
+      properties:
+        endpoint: { type: string }
+        region: { type: string }
+        bucket: { type: string }
+        prefix: { type: string }
+        access_key: { type: string }
+        secret_key_configured: { type: boolean }
+    BackupSettingsView:
+      type: object
+      required:
+        - enabled
+        - interval_hours
+        - retention_count
+        - destination
+        - local_directory
+        - s3
+      properties:
+        enabled: { type: boolean }
+        interval_hours: { type: integer }
+        retention_count: { type: integer }
+        destination: { type: string, enum: [local, s3] }
+        local_directory: { type: [string, "null"] }
+        s3:
+          anyOf:
+            - $ref: "#/components/schemas/BackupRemoteSettingsView"
+            - type: "null"
     BackupRuntimeState:
       type: object
       required: [last_attempt_at, last_success_at, last_error]
@@ -3419,11 +3572,13 @@ components:
         schema_version: { type: string }
     BackupStatusView:
       type: object
-      required: [settings, directory, runtime, backups]
+      required: [settings, directory, default_directory, runtime, scan_error, backups]
       properties:
-        settings: { $ref: "#/components/schemas/BackupSettings" }
+        settings: { $ref: "#/components/schemas/BackupSettingsView" }
         directory: { type: string }
+        default_directory: { type: string }
         runtime: { $ref: "#/components/schemas/BackupRuntimeState" }
+        scan_error: { type: [string, "null"] }
         backups:
           type: array
           items: { $ref: "#/components/schemas/BackupSummary" }
@@ -3481,6 +3636,7 @@ components:
         default_chunk_size: { type: [integer, "null"], minimum: 65536 }
         max_part_size: { type: [integer, "null"], minimum: 65536 }
         max_media_bytes: { type: [integer, "null"], minimum: 0 }
+        trash_retention_days: { type: [integer, "null"], minimum: 1, maximum: 365 }
     ImagebedOverrides:
       type: object
       additionalProperties: false

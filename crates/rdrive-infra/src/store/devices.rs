@@ -278,11 +278,7 @@ impl SqliteStore {
     ) -> Result<SnapshotPage, AppError> {
         let limit = limit.clamp(1, 500);
         let Some(snapshot_id) = snapshot_id else {
-            let mut tx = self
-                .pool
-                .begin_with("BEGIN IMMEDIATE")
-                .await
-                .map_err(database_error)?;
+            let mut tx = self.pool.begin().await.map_err(database_error)?;
             let high_water: i64 =
                 sqlx::query_scalar("SELECT current_seq FROM sync_sequences WHERE owner_id = ?")
                     .bind(owner_id)
@@ -323,6 +319,7 @@ impl SqliteStore {
             .fetch_all(&mut *tx)
             .await
             .map_err(database_error)?;
+            tx.commit().await.map_err(database_error)?;
             let mut visible_files = std::collections::HashSet::new();
             let mut items: Vec<(String, String)> = Vec::new();
             for row in &node_rows {
@@ -372,11 +369,21 @@ impl SqliteStore {
                         .map_err(|error| AppError::Internal(error.to_string()))?,
                 ));
             }
-            sqlx::query("DELETE FROM sync_snapshots WHERE device_id = ?")
-                .bind(device_id)
-                .execute(&mut *tx)
+            let mut tx = self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map_err(database_error)?;
+            sqlx::query(
+                "DELETE FROM sync_snapshots
+                 WHERE device_id = ? AND high_water < ? AND id <> ?",
+            )
+            .bind(device_id)
+            .bind(high_water)
+            .bind(&snapshot_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
             sqlx::query(
                 "INSERT INTO sync_snapshots(id, device_id, high_water, expires_at)
                  VALUES (?, ?, ?, ?)",

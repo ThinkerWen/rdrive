@@ -11,11 +11,11 @@ use rdrive_application::{
     ApiTokenRecord, AssetReference, AssetReferences, AssetTrash, BackupRuntimeState,
     BackupSettings, ClaimedJob, CleanupReport, CompletedMediaProcessing, DatabaseBackupSnapshot,
     DeviceAssetInput, DeviceAssetStatus, DriveStore, JobRecord, MediaJobFailure,
-    MediaProcessingJob, MediaRebuildReport, NewBlob, NewImagePublication, NewJob, PublicShareItem,
-    SecurityEventView, ServerEvent, SessionView, SnapshotPage, StorageObjectRecord,
-    StorageSettings, StorageUsageView, StoredDerivative, StoredImagePublication,
-    StoredImagebedRequest, StoredStorageSettings, StoredUserAvatar, SyncApplyResult, SyncMutation,
-    UploadCheck, UploadFinalizeResult,
+    MediaProcessingJob, MediaRebuildReport, NewBlob, NewImagePublication, NewJob, NodeCursorPage,
+    PublicShareItem, SecurityEventView, ServerEvent, SessionView, SnapshotPage,
+    StorageObjectRecord, StorageSettings, StorageUsageView, StoredDerivative,
+    StoredImagePublication, StoredImagebedRequest, StoredStorageSettings, StoredUserAvatar,
+    SyncApplyResult, SyncMutation, UploadCheck, UploadFinalizeResult,
 };
 use rdrive_domain::{
     AccessLink, AppError, Blob, BlobLocator, Collection, Device, FileInfo, MediaAsset,
@@ -256,6 +256,116 @@ impl DriveStore for SqliteStore {
 
     async fn storage_objects(&self) -> Result<Vec<StorageObjectRecord>, AppError> {
         SqliteStore::storage_objects(self).await
+    }
+
+    async fn pin_backup_objects(
+        &self,
+        backup_id: &str,
+        objects: &[StorageObjectRecord],
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        SqliteStore::pin_backup_objects(self, backup_id, objects, expires_at, now).await
+    }
+
+    async fn refresh_backup_pins(
+        &self,
+        backup_id: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        SqliteStore::refresh_backup_pins(self, backup_id, expires_at).await
+    }
+
+    async fn release_backup_pins(&self, backup_id: &str) -> Result<(), AppError> {
+        SqliteStore::release_backup_pins(self, backup_id).await
+    }
+
+    async fn create_storage_migration(
+        &self,
+        target_storage_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<rdrive_application::StorageMigrationJob, AppError> {
+        SqliteStore::create_storage_migration(self, target_storage_id, now).await
+    }
+
+    async fn latest_storage_migration(
+        &self,
+    ) -> Result<Option<rdrive_application::StorageMigrationJob>, AppError> {
+        SqliteStore::latest_storage_migration(self).await
+    }
+
+    async fn cancel_storage_migration(
+        &self,
+        job_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<rdrive_application::StorageMigrationJob, AppError> {
+        SqliteStore::cancel_storage_migration(self, job_id, now).await
+    }
+
+    async fn retry_storage_migration(
+        &self,
+        job_id: &str,
+        target_storage_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<rdrive_application::StorageMigrationJob, AppError> {
+        SqliteStore::retry_storage_migration(self, job_id, target_storage_id, now).await
+    }
+
+    async fn claim_storage_migration(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<rdrive_application::StorageMigrationJob>, AppError> {
+        SqliteStore::claim_storage_migration(self, now).await
+    }
+
+    async fn next_storage_migration_item(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<rdrive_application::StorageMigrationItem>, AppError> {
+        SqliteStore::next_storage_migration_item(self, job_id).await
+    }
+
+    async fn finish_storage_migration_item(
+        &self,
+        job_id: &str,
+        item: &rdrive_application::StorageMigrationItem,
+        state: &str,
+        message: Option<&str>,
+        migrated_bytes: i64,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        SqliteStore::finish_storage_migration_item(
+            self,
+            job_id,
+            item,
+            state,
+            message,
+            migrated_bytes,
+            now,
+        )
+        .await
+    }
+
+    async fn storage_migration_cancel_requested(&self, job_id: &str) -> Result<bool, AppError> {
+        SqliteStore::storage_migration_cancel_requested(self, job_id).await
+    }
+
+    async fn finish_storage_migration(
+        &self,
+        job_id: &str,
+        state: &str,
+        last_error: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        SqliteStore::finish_storage_migration(self, job_id, state, last_error, now).await
+    }
+
+    async fn storage_object(
+        &self,
+        kind: rdrive_application::StorageObjectKind,
+        id: &str,
+    ) -> Result<Option<StorageObjectRecord>, AppError> {
+        SqliteStore::storage_object(self, kind, id).await
     }
 
     async fn switch_storage_object(
@@ -699,6 +809,47 @@ impl DriveStore for SqliteStore {
         SqliteStore::search_nodes(self, owner_id, space, query, limit).await
     }
 
+    async fn list_favorite_nodes_page(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        limit: i64,
+        cursor: Option<&str>,
+    ) -> Result<rdrive_application::NodeCursorPage, AppError> {
+        SqliteStore::list_favorite_nodes_page(self, owner_id, space, limit, cursor).await
+    }
+
+    async fn list_recent_accessed_nodes_page(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        limit: i64,
+        cursor: Option<&str>,
+    ) -> Result<rdrive_application::NodeCursorPage, AppError> {
+        SqliteStore::list_recent_accessed_nodes_page(self, owner_id, space, limit, cursor).await
+    }
+
+    async fn list_recent_uploaded_nodes_page(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        limit: i64,
+        cursor: Option<&str>,
+    ) -> Result<rdrive_application::NodeCursorPage, AppError> {
+        SqliteStore::list_recent_uploaded_nodes_page(self, owner_id, space, limit, cursor).await
+    }
+
+    async fn search_nodes_page(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        query: &str,
+        limit: i64,
+        cursor: Option<&str>,
+    ) -> Result<rdrive_application::NodeCursorPage, AppError> {
+        SqliteStore::search_nodes_page(self, owner_id, space, query, limit, cursor).await
+    }
+
     async fn node_path(
         &self,
         owner_id: &str,
@@ -1051,6 +1202,22 @@ impl DriveStore for SqliteStore {
         filter: &MediaSearchFilter,
     ) -> Result<Vec<MediaAsset>, AppError> {
         SqliteStore::list_media(self, owner_id, filter).await
+    }
+
+    async fn media_map_points(
+        &self,
+        owner_id: &str,
+        bbox: Option<(f64, f64, f64, f64)>,
+    ) -> Result<Vec<rdrive_application::MediaMapPoint>, AppError> {
+        SqliteStore::media_map_points(self, owner_id, bbox).await
+    }
+
+    async fn media_by_ids(
+        &self,
+        owner_id: &str,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, MediaAsset>, AppError> {
+        SqliteStore::media_by_ids(self, owner_id, ids).await
     }
 
     async fn media_timeline(
@@ -1541,8 +1708,12 @@ impl DriveStore for SqliteStore {
         SqliteStore::apply_sync_mutation(self, owner_id, device_id, mutation, v2, now).await
     }
 
-    async fn cleanup(&self, now: DateTime<Utc>) -> Result<CleanupReport, AppError> {
-        SqliteStore::cleanup(self, now).await
+    async fn cleanup(
+        &self,
+        now: DateTime<Utc>,
+        trash_retention_days: i64,
+    ) -> Result<CleanupReport, AppError> {
+        SqliteStore::cleanup(self, now, trash_retention_days).await
     }
 
     async fn confirm_blob_deletions(&self, locators: &[BlobLocator]) -> Result<u64, AppError> {
@@ -3275,7 +3446,7 @@ mod tests {
                 .fetch_one(store.pool())
                 .await
                 .unwrap();
-        assert_eq!(version, "23");
+        assert_eq!(version, "24");
         for table in [
             "blobs",
             "media_derivatives",
@@ -3309,7 +3480,7 @@ mod tests {
                 .fetch_one(reopened.pool())
                 .await
                 .unwrap();
-        assert_eq!(version, "23");
+        assert_eq!(version, "24");
         let violations = sqlx::query("PRAGMA foreign_key_check")
             .fetch_all(reopened.pool())
             .await

@@ -886,6 +886,26 @@ async fn media_metadata_is_replayed_and_invalidated_on_overwrite() {
     assert_eq!(summary.timezone.as_deref(), Some("+08:00"));
     assert!((summary.latitude.unwrap() - 31.236_761).abs() < 0.000_01);
 
+    let clusters = service
+        .media_map_clusters(&auth.user.id, 5, None)
+        .await
+        .unwrap();
+    assert_eq!(clusters.len(), 1);
+    assert_eq!(clusters[0].count, 1);
+    assert_eq!(clusters[0].cover.id, asset.id);
+    assert!((clusters[0].latitude - 31.236_761).abs() < 0.000_01);
+    let outside = service
+        .media_map_clusters(&auth.user.id, 5, Some((0.0, 0.0, 10.0, 10.0)))
+        .await
+        .unwrap();
+    assert!(outside.is_empty());
+    let inside = service
+        .media_map_clusters(&auth.user.id, 5, Some((120.0, 30.0, 122.0, 32.0)))
+        .await
+        .unwrap();
+    assert_eq!(inside.len(), 1);
+    assert_eq!(inside[0].cover.id, asset.id);
+
     let detail = service
         .get_media_metadata(&auth.user.id, &node.id)
         .await

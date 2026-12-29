@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
-use rdrive_application::{StorageUsageBackend, StorageUsageCategory};
+use rdrive_application::{
+    StorageIssue, StorageMigrationItem, StorageMigrationJob, StorageUsageBackend,
+    StorageUsageCategory,
+};
 
 use super::*;
 
@@ -77,6 +80,524 @@ async fn load_storage_objects(pool: &SqlitePool) -> Result<Vec<StorageObjectReco
 impl SqliteStore {
     pub(crate) async fn storage_objects(&self) -> Result<Vec<StorageObjectRecord>, AppError> {
         load_storage_objects(&self.pool).await
+    }
+
+    pub(crate) async fn pin_backup_objects(
+        &self,
+        backup_id: &str,
+        objects: &[StorageObjectRecord],
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        for object in objects {
+            sqlx::query(
+                "INSERT INTO backup_object_pins(
+                    backup_id, storage_id, storage_key, expires_at, created_at
+                 ) VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT(backup_id, storage_id, storage_key) DO UPDATE SET
+                    expires_at = excluded.expires_at",
+            )
+            .bind(backup_id)
+            .bind(&object.storage_id)
+            .bind(&object.storage_key)
+            .bind(expires_at)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+        }
+        tx.commit().await.map_err(database_error)?;
+        Ok(())
+    }
+
+    pub(crate) async fn refresh_backup_pins(
+        &self,
+        backup_id: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        sqlx::query("UPDATE backup_object_pins SET expires_at = ? WHERE backup_id = ?")
+            .bind(expires_at)
+            .bind(backup_id)
+            .execute(&self.pool)
+            .await
+            .map_err(database_error)?;
+        Ok(())
+    }
+
+    pub(crate) async fn release_backup_pins(&self, backup_id: &str) -> Result<(), AppError> {
+        sqlx::query("DELETE FROM backup_object_pins WHERE backup_id = ?")
+            .bind(backup_id)
+            .execute(&self.pool)
+            .await
+            .map_err(database_error)?;
+        Ok(())
+    }
+
+    pub(crate) async fn storage_object(
+        &self,
+        kind: rdrive_application::StorageObjectKind,
+        id: &str,
+    ) -> Result<Option<StorageObjectRecord>, AppError> {
+        let object = match kind {
+            rdrive_application::StorageObjectKind::Blob => sqlx::query_as(
+                "SELECT id, storage_id, storage_key, size_bytes, checksum_sha256
+                 FROM blobs
+                 WHERE id = ? AND state NOT IN ('derivative', 'deleting')",
+            )
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(database_error)?
+            .map(
+                |(id, storage_id, storage_key, size_bytes, checksum_sha256)| StorageObjectRecord {
+                    kind,
+                    id,
+                    storage_id,
+                    storage_key,
+                    size_bytes,
+                    checksum_sha256: Some(checksum_sha256),
+                },
+            ),
+            rdrive_application::StorageObjectKind::Derivative => sqlx::query_as(
+                "SELECT d.id, d.storage_id, d.storage_key, d.size_bytes, b.checksum_sha256
+                 FROM media_derivatives d
+                 LEFT JOIN blobs b
+                   ON b.storage_id = d.storage_id
+                  AND b.storage_key = d.storage_key
+                  AND b.state = 'derivative'
+                 WHERE d.id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(database_error)?
+            .map(
+                |(id, storage_id, storage_key, size_bytes, checksum_sha256)| StorageObjectRecord {
+                    kind,
+                    id,
+                    storage_id,
+                    storage_key,
+                    size_bytes,
+                    checksum_sha256,
+                },
+            ),
+            rdrive_application::StorageObjectKind::Avatar => sqlx::query_as(
+                "SELECT owner_id, storage_id, storage_key, size_bytes
+                 FROM user_avatars WHERE owner_id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(database_error)?
+            .map(
+                |(id, storage_id, storage_key, size_bytes)| StorageObjectRecord {
+                    kind,
+                    id,
+                    storage_id,
+                    storage_key,
+                    size_bytes,
+                    checksum_sha256: None,
+                },
+            ),
+        };
+        Ok(object)
+    }
+
+    pub(crate) async fn create_storage_migration(
+        &self,
+        target_storage_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<StorageMigrationJob, AppError> {
+        let objects = self.storage_objects().await?;
+        let job_id = uuid::Uuid::now_v7().to_string();
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM storage_migration_jobs WHERE state IN ('queued', 'running')",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        if active > 0 {
+            return Err(AppError::Conflict(
+                "已有存储迁移任务正在等待或运行".to_string(),
+            ));
+        }
+        sqlx::query(
+            "INSERT INTO storage_migration_jobs(
+                id, target_storage_id, state, total_objects, created_at, updated_at
+             ) VALUES (?, ?, 'queued', ?, ?, ?)",
+        )
+        .bind(&job_id)
+        .bind(target_storage_id)
+        .bind(objects.len() as i64)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        for object in &objects {
+            sqlx::query(
+                "INSERT INTO storage_migration_items(
+                    job_id, object_kind, object_id, storage_id, storage_key,
+                    size_bytes, checksum_sha256, state, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+            )
+            .bind(&job_id)
+            .bind(object.kind.as_str())
+            .bind(&object.id)
+            .bind(&object.storage_id)
+            .bind(&object.storage_key)
+            .bind(object.size_bytes)
+            .bind(&object.checksum_sha256)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+        }
+        tx.commit().await.map_err(database_error)?;
+        self.storage_migration_job(&job_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("迁移任务不存在".to_string()))
+    }
+
+    pub(crate) async fn latest_storage_migration(
+        &self,
+    ) -> Result<Option<StorageMigrationJob>, AppError> {
+        let id: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM storage_migration_jobs ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(database_error)?;
+        match id {
+            Some(id) => self.storage_migration_job(&id).await,
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn cancel_storage_migration(
+        &self,
+        job_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<StorageMigrationJob, AppError> {
+        sqlx::query(
+            "UPDATE storage_migration_jobs
+             SET cancel_requested = 1,
+                 state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END,
+                 finished_at = CASE WHEN state = 'queued' THEN ? ELSE finished_at END,
+                 updated_at = ?
+             WHERE id = ? AND state IN ('queued', 'running')",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(job_id)
+        .execute(&self.pool)
+        .await
+        .map_err(database_error)?;
+        self.storage_migration_job(job_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("迁移任务不存在".to_string()))
+    }
+
+    pub(crate) async fn retry_storage_migration(
+        &self,
+        job_id: &str,
+        target_storage_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<StorageMigrationJob, AppError> {
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM storage_migration_jobs WHERE state IN ('queued', 'running')",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(database_error)?;
+        if active > 0 {
+            return Err(AppError::Conflict(
+                "已有存储迁移任务正在等待或运行".to_string(),
+            ));
+        }
+        let new_id = uuid::Uuid::now_v7().to_string();
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        let failed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM storage_migration_items
+             WHERE job_id = ? AND state = 'failed'",
+        )
+        .bind(job_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        if failed == 0 {
+            return Err(AppError::Conflict("该迁移任务没有失败项可重试".to_string()));
+        }
+        sqlx::query(
+            "INSERT INTO storage_migration_jobs(
+                id, target_storage_id, state, total_objects, created_at, updated_at
+             ) VALUES (?, ?, 'queued', ?, ?, ?)",
+        )
+        .bind(&new_id)
+        .bind(target_storage_id)
+        .bind(failed)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        sqlx::query(
+            "INSERT INTO storage_migration_items(
+                job_id, object_kind, object_id, storage_id, storage_key,
+                size_bytes, checksum_sha256, state, updated_at
+             )
+             SELECT ?, object_kind, object_id, storage_id, storage_key,
+                    size_bytes, checksum_sha256, 'pending', ?
+             FROM storage_migration_items
+             WHERE job_id = ? AND state = 'failed'",
+        )
+        .bind(&new_id)
+        .bind(now)
+        .bind(job_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        tx.commit().await.map_err(database_error)?;
+        self.storage_migration_job(&new_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("迁移任务不存在".to_string()))
+    }
+
+    pub(crate) async fn claim_storage_migration(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<StorageMigrationJob>, AppError> {
+        let stale = now - chrono::Duration::minutes(2);
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        sqlx::query(
+            "UPDATE storage_migration_jobs
+             SET state = 'queued', updated_at = ?
+             WHERE state = 'running' AND (heartbeat_at IS NULL OR heartbeat_at <= ?)",
+        )
+        .bind(now)
+        .bind(stale)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        let job_id: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM storage_migration_jobs
+             WHERE state = 'queued' AND cancel_requested = 0
+             ORDER BY created_at, id LIMIT 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        let Some(job_id) = job_id else {
+            tx.commit().await.map_err(database_error)?;
+            return Ok(None);
+        };
+        sqlx::query(
+            "UPDATE storage_migration_jobs
+             SET state = 'running', started_at = COALESCE(started_at, ?),
+                 heartbeat_at = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .bind(&job_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        tx.commit().await.map_err(database_error)?;
+        self.storage_migration_job(&job_id).await
+    }
+
+    pub(crate) async fn next_storage_migration_item(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<StorageMigrationItem>, AppError> {
+        let row: Option<(String, String, String, String, i64, Option<String>)> = sqlx::query_as(
+            "SELECT object_kind, object_id, storage_id, storage_key,
+                        size_bytes, checksum_sha256
+                 FROM storage_migration_items
+                 WHERE job_id = ? AND state = 'pending'
+                 ORDER BY object_kind, object_id LIMIT 1",
+        )
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(database_error)?;
+        Ok(row.map(
+            |(kind, object_id, storage_id, storage_key, size_bytes, checksum_sha256)| {
+                StorageMigrationItem {
+                    job_id: job_id.to_string(),
+                    object_kind: match kind.as_str() {
+                        "derivative" => rdrive_application::StorageObjectKind::Derivative,
+                        "avatar" => rdrive_application::StorageObjectKind::Avatar,
+                        _ => rdrive_application::StorageObjectKind::Blob,
+                    },
+                    object_id,
+                    storage_id,
+                    storage_key,
+                    size_bytes,
+                    checksum_sha256,
+                }
+            },
+        ))
+    }
+
+    pub(crate) async fn finish_storage_migration_item(
+        &self,
+        job_id: &str,
+        item: &StorageMigrationItem,
+        state: &str,
+        message: Option<&str>,
+        migrated_bytes: i64,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        let changed = sqlx::query(
+            "UPDATE storage_migration_items
+             SET state = ?, message = ?, updated_at = ?
+             WHERE job_id = ? AND object_kind = ? AND object_id = ? AND state = 'pending'",
+        )
+        .bind(state)
+        .bind(message)
+        .bind(now)
+        .bind(job_id)
+        .bind(item.object_kind.as_str())
+        .bind(&item.object_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?
+        .rows_affected();
+        if changed == 1 {
+            sqlx::query(
+                "UPDATE storage_migration_jobs
+                 SET processed_objects = processed_objects + 1,
+                     migrated_objects = migrated_objects + ?,
+                     migrated_bytes = migrated_bytes + ?,
+                     skipped_objects = skipped_objects + ?,
+                     failed_objects = failed_objects + ?,
+                     heartbeat_at = ?, updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(i64::from(state == "migrated"))
+            .bind(if state == "migrated" {
+                migrated_bytes
+            } else {
+                0
+            })
+            .bind(i64::from(state == "skipped"))
+            .bind(i64::from(state == "failed"))
+            .bind(now)
+            .bind(now)
+            .bind(job_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+        }
+        tx.commit().await.map_err(database_error)?;
+        Ok(())
+    }
+
+    pub(crate) async fn storage_migration_cancel_requested(
+        &self,
+        job_id: &str,
+    ) -> Result<bool, AppError> {
+        let requested: Option<i64> =
+            sqlx::query_scalar("SELECT cancel_requested FROM storage_migration_jobs WHERE id = ?")
+                .bind(job_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(database_error)?;
+        Ok(requested.unwrap_or(0) != 0)
+    }
+
+    pub(crate) async fn finish_storage_migration(
+        &self,
+        job_id: &str,
+        state: &str,
+        last_error: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            "UPDATE storage_migration_jobs
+             SET state = ?, last_error = ?, finished_at = ?, heartbeat_at = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(state)
+        .bind(last_error)
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .bind(job_id)
+        .execute(&self.pool)
+        .await
+        .map_err(database_error)?;
+        Ok(())
+    }
+
+    async fn storage_migration_job(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<StorageMigrationJob>, AppError> {
+        let row = sqlx::query(
+            "SELECT id, target_storage_id, state, total_objects, processed_objects,
+                    migrated_objects, migrated_bytes, skipped_objects, failed_objects,
+                    cancel_requested, last_error, created_at, started_at, finished_at,
+                    updated_at
+             FROM storage_migration_jobs WHERE id = ?",
+        )
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(database_error)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let failures: Vec<(String, String, String, String, String)> = sqlx::query_as(
+            "SELECT object_kind, object_id, storage_id, storage_key, message
+             FROM storage_migration_items
+             WHERE job_id = ? AND state = 'failed'
+             ORDER BY object_kind, object_id LIMIT 500",
+        )
+        .bind(job_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(database_error)?;
+        Ok(Some(StorageMigrationJob {
+            id: row.get("id"),
+            target_storage_id: row.get("target_storage_id"),
+            state: row.get("state"),
+            total_objects: row.get("total_objects"),
+            processed_objects: row.get("processed_objects"),
+            migrated_objects: row.get("migrated_objects"),
+            migrated_bytes: row.get("migrated_bytes"),
+            skipped_objects: row.get("skipped_objects"),
+            failed_objects: row.get("failed_objects"),
+            cancel_requested: row.get::<i64, _>("cancel_requested") != 0,
+            last_error: row.get("last_error"),
+            created_at: row.get("created_at"),
+            started_at: row.get("started_at"),
+            finished_at: row.get("finished_at"),
+            updated_at: row.get("updated_at"),
+            failures: failures
+                .into_iter()
+                .map(
+                    |(kind, object_id, storage_id, storage_key, message)| StorageIssue {
+                        kind: "migration_failed".to_string(),
+                        object_kind: Some(match kind.as_str() {
+                            "derivative" => rdrive_application::StorageObjectKind::Derivative,
+                            "avatar" => rdrive_application::StorageObjectKind::Avatar,
+                            _ => rdrive_application::StorageObjectKind::Blob,
+                        }),
+                        object_id: Some(object_id),
+                        storage_id: Some(storage_id),
+                        storage_key: Some(storage_key),
+                        message,
+                    },
+                )
+                .collect(),
+        }))
     }
 
     pub(crate) async fn storage_usage(
@@ -662,6 +1183,55 @@ mod tests {
                 .switch_storage_object(&stale, &target, now)
                 .await
                 .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn backup_pins_prevent_zero_reference_objects_from_being_reclaimed() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SqliteStore::connect(directory.path().join("rdrive.db"))
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let old = now - chrono::Duration::days(2);
+        sqlx::query(
+            "INSERT INTO blobs(
+                id, storage_key, size_bytes, checksum_sha256, ref_count, state,
+                created_at, storage_id
+             ) VALUES (
+                'pinned', 'pinned.bin', 4, 'pinned-checksum', 0, 'active', ?, 'local'
+             )",
+        )
+        .bind(old)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let object = StorageObjectRecord {
+            kind: rdrive_application::StorageObjectKind::Blob,
+            id: "pinned".to_string(),
+            storage_id: "local".to_string(),
+            storage_key: "pinned.bin".to_string(),
+            size_bytes: 4,
+            checksum_sha256: Some("pinned-checksum".to_string()),
+        };
+        store
+            .pin_backup_objects("backup", &[object], now + chrono::Duration::hours(1), now)
+            .await
+            .unwrap();
+        let report = store.cleanup(now, 7).await.unwrap();
+        assert!(
+            report
+                .orphan_object_keys
+                .iter()
+                .all(|locator| locator.key != "pinned.bin")
+        );
+        store.release_backup_pins("backup").await.unwrap();
+        let report = store.cleanup(now, 7).await.unwrap();
+        assert!(
+            report
+                .orphan_object_keys
+                .iter()
+                .any(|locator| locator.key == "pinned.bin")
         );
     }
 }

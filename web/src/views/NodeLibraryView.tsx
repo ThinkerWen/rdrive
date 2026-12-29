@@ -26,6 +26,8 @@ interface NodeLibraryViewProps {
 export function NodeLibraryView({ mode, onNavigateFolder, notify }: NodeLibraryViewProps) {
   const [items, setItems] = useState<LocatedNode[]>([])
   const [loading, setLoading] = useState(true)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [nextCursor, setNextCursor] = useState<string | null>(null)
   const [reload, setReload] = useState(0)
   const [recentView, setRecentView] = useState<'accessed' | 'uploaded'>('accessed')
   const [query, setQuery] = useState('')
@@ -38,23 +40,37 @@ export function NodeLibraryView({ mode, onNavigateFolder, notify }: NodeLibraryV
     return () => window.clearTimeout(timer)
   }, [query])
 
+  function libraryUrl(cursor?: string) {
+    const params = new URLSearchParams({ limit: '50' })
+    if (cursor) params.set('cursor', cursor)
+    if (mode === 'recent') params.set('view', recentView)
+    if (mode === 'search') params.set('q', debouncedQuery)
+    const path = mode === 'favorites'
+      ? '/nodes/favorites'
+      : mode === 'recent'
+        ? '/nodes/recent'
+        : '/nodes/search'
+    return `${path}?${params.toString()}`
+  }
+
   useEffect(() => {
     let cancelled = false
     async function load() {
       if (mode === 'search' && !debouncedQuery) {
         setItems([])
+        setNextCursor(null)
         setLoading(false)
         return
       }
       setLoading(true)
       try {
-        const url = mode === 'favorites'
-          ? '/nodes/favorites'
-          : mode === 'recent'
-            ? `/nodes/recent?view=${recentView}`
-            : `/nodes/search?q=${encodeURIComponent(debouncedQuery)}`
-        const result = await api.get<{ items: LocatedNode[] }>(url)
-        if (!cancelled) setItems(result.items)
+        const result = await api.get<{ items: LocatedNode[]; next_cursor: string | null }>(
+          libraryUrl(),
+        )
+        if (!cancelled) {
+          setItems(result.items)
+          setNextCursor(result.next_cursor)
+        }
       } catch (cause) {
         if (!cancelled) notify(errorMessage(cause), 'error')
       } finally {
@@ -64,6 +80,22 @@ export function NodeLibraryView({ mode, onNavigateFolder, notify }: NodeLibraryV
     void load()
     return () => { cancelled = true }
   }, [debouncedQuery, mode, notify, recentView, reload])
+
+  async function loadMore() {
+    if (!nextCursor || loadingMore) return
+    setLoadingMore(true)
+    try {
+      const result = await api.get<{ items: LocatedNode[]; next_cursor: string | null }>(
+        libraryUrl(nextCursor),
+      )
+      setItems((current) => [...current, ...result.items])
+      setNextCursor(result.next_cursor)
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    } finally {
+      setLoadingMore(false)
+    }
+  }
 
   function openNode(node: LocatedNode) {
     if (node.kind === 'folder') {
@@ -187,6 +219,20 @@ export function NodeLibraryView({ mode, onNavigateFolder, notify }: NodeLibraryV
                 </Button>
               </div>
             ))}
+            {nextCursor && (
+              <div className="flex justify-center px-4 py-4">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={loadingMore}
+                  onClick={() => void loadMore()}
+                >
+                  {loadingMore && <Spinner data-icon="inline-start" />}
+                  {t('files.loadMore')}
+                </Button>
+              </div>
+            )}
           </div>
         )}
       </Surface>

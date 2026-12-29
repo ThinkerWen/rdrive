@@ -199,6 +199,45 @@ async fn storage_operations_and_backup_routes_expose_reports() {
     assert_eq!(check.status(), StatusCode::OK);
     assert_eq!(json(check).await["missing_objects"], 0);
 
+    let queued = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/admin/maintenance/storage/migrations")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued.status(), StatusCode::OK);
+    let job_id = json(queued).await["id"].as_str().unwrap().to_string();
+    let latest = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/admin/maintenance/storage/migrations/latest")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(latest.status(), StatusCode::OK);
+    assert_eq!(json(latest).await["id"], job_id);
+    let cancelled = app
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/api/v1/admin/maintenance/storage/migrations/{job_id}/cancel"
+            ))
+            .header(header::AUTHORIZATION, &bearer)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status(), StatusCode::OK);
+    assert_eq!(json(cancelled).await["state"], "cancelled");
+
     let settings = app
         .clone()
         .oneshot(
@@ -1472,6 +1511,50 @@ async fn node_library_endpoints_expose_search_favorites_and_recent_access() {
     let search = json(search).await;
     assert_eq!(search["items"][0]["id"], node_id);
     assert_eq!(search["items"][0]["path"], "quarterly-plan.md");
+    assert!(search["next_cursor"].is_null());
+
+    for name in ["quarterly-second", "quarterly-third"] {
+        let created = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/documents")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"name": name, "content": "plan"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+    }
+    let first_page = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/nodes/search?q=quarterly&limit=1")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let first_page = json(first_page).await;
+    let cursor = first_page["next_cursor"].as_str().unwrap();
+    let second_page = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/v1/nodes/search?q=quarterly&limit=1&cursor={cursor}"
+            ))
+            .header(header::AUTHORIZATION, &bearer)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let second_page = json(second_page).await;
+    assert_ne!(first_page["items"][0]["id"], second_page["items"][0]["id"]);
 
     let favorite = app
         .clone()

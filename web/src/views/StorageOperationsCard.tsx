@@ -8,7 +8,7 @@ import {
   MagnifyingGlass,
   WarningCircle,
 } from '@phosphor-icons/react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api } from '@/api'
 import { Modal } from '@/components/Modal'
 import { Badge } from '@/components/ui/badge'
@@ -68,14 +68,21 @@ interface IntegrityReport {
   issues: StorageIssue[]
 }
 
-interface MigrationReport {
-  generated_at: string
+interface MigrationJob {
+  id: string
+  state: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
   target_storage_id: string
-  attempted_objects: number
+  total_objects: number
+  processed_objects: number
   migrated_objects: number
   migrated_bytes: number
   skipped_objects: number
   failed_objects: number
+  cancel_requested: boolean
+  last_error: string | null
+  created_at: string
+  updated_at: string
+  finished_at: string | null
   failures: StorageIssue[]
 }
 
@@ -96,6 +103,14 @@ const CATEGORY_LABEL: Record<string, MessageKey> = {
   other: 'ops.other',
 }
 
+const MIGRATION_STATE_LABEL: Record<MigrationJob['state'], MessageKey> = {
+  queued: 'ops.migrationState.queued',
+  running: 'ops.migrationState.running',
+  completed: 'ops.migrationState.completed',
+  failed: 'ops.migrationState.failed',
+  cancelled: 'ops.migrationState.cancelled',
+}
+
 type PendingAction = 'migrate' | 'rebuild' | null
 
 interface StorageOperationsCardProps {
@@ -112,11 +127,12 @@ export function StorageOperationsCard({
   const { t } = useTranslation()
   const [usage, setUsage] = useState<UsageReport | null>(null)
   const [integrity, setIntegrity] = useState<IntegrityReport | null>(null)
-  const [migration, setMigration] = useState<MigrationReport | null>(null)
+  const [migration, setMigration] = useState<MigrationJob | null>(null)
   const [rebuild, setRebuild] = useState<RebuildReport | null>(null)
   const [busy, setBusy] = useState<'usage' | 'check' | 'migrate' | 'rebuild' | null>(null)
   const [verifyChecksums, setVerifyChecksums] = useState(true)
   const [pendingAction, setPendingAction] = useState<PendingAction>(null)
+  const notifiedJob = useRef<string | null>(null)
 
   async function loadUsage() {
     setBusy('usage')
@@ -132,6 +148,45 @@ export function StorageOperationsCard({
   useEffect(() => {
     void loadUsage()
   }, [storage.backend, storage.has_s3_objects])
+
+  async function loadMigration() {
+    try {
+      const job = await api.get<MigrationJob | null>(
+        '/admin/maintenance/storage/migrations/latest',
+      )
+      setMigration(job)
+      if (
+        job &&
+        !['queued', 'running'].includes(job.state)
+      ) {
+        if (notifiedJob.current !== job.id) {
+          notifiedJob.current = job.id
+          notify(
+            job.state === 'completed'
+              ? t('ops.migratedObjects', [job.migrated_objects])
+              : job.state === 'cancelled'
+                ? t('ops.migrationCancelled')
+                : t('ops.migrationFinishedWithFailures', [job.failed_objects]),
+            job.state === 'completed' ? 'success' : 'error',
+          )
+          await loadUsage()
+          onMigrated?.()
+        }
+      }
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    }
+  }
+
+  useEffect(() => {
+    void loadMigration()
+  }, [storage.backend])
+
+  useEffect(() => {
+    if (!migration || !['queued', 'running'].includes(migration.state)) return
+    const timer = window.setInterval(() => void loadMigration(), 1000)
+    return () => window.clearInterval(timer)
+  }, [migration?.id, migration?.state])
 
   async function checkStorage() {
     setBusy('check')
@@ -155,25 +210,51 @@ export function StorageOperationsCard({
     }
   }
 
-  async function migrateStorage() {
+  async function startMigration() {
     setPendingAction(null)
     setBusy('migrate')
     try {
-      const report = await api.post<MigrationReport>('/admin/maintenance/storage/migrate', {})
-      setMigration(report)
-      setIntegrity(null)
-      notify(
-        report.failed_objects === 0
-          ? t('ops.migratedObjects', [report.migrated_objects])
-          : t('ops.migrationFinishedWithFailures', [report.failed_objects]),
-        report.failed_objects === 0 ? 'success' : 'error',
+      const job = await api.post<MigrationJob>(
+        '/admin/maintenance/storage/migrations',
+        {},
       )
-      await loadUsage()
-      onMigrated?.()
+      notifiedJob.current = null
+      setMigration(job)
+      setIntegrity(null)
+      notify(t('ops.migrationQueued'))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     } finally {
       setBusy(null)
+    }
+  }
+
+  async function cancelMigration() {
+    if (!migration) return
+    try {
+      const job = await api.post<MigrationJob>(
+        `/admin/maintenance/storage/migrations/${migration.id}/cancel`,
+        {},
+      )
+      setMigration(job)
+      notify(t('ops.cancellingMigration'))
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    }
+  }
+
+  async function retryMigration() {
+    if (!migration) return
+    try {
+      const job = await api.post<MigrationJob>(
+        `/admin/maintenance/storage/migrations/${migration.id}/retry`,
+        {},
+      )
+      notifiedJob.current = null
+      setMigration(job)
+      notify(t('ops.migrationQueued'))
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
     }
   }
 
@@ -343,11 +424,16 @@ export function StorageOperationsCard({
             type="button"
             variant="outline"
             size="sm"
-            disabled={busy !== null}
+            disabled={
+              busy !== null ||
+              ['queued', 'running'].includes(migration?.state ?? '')
+            }
             onClick={() => setPendingAction('migrate')}
           >
             {busy === 'migrate' ? <Spinner data-icon="inline-start" /> : <ArrowRight data-icon="inline-start" />}
-            {t('ops.migrateTo', [targetName])}
+            {t(['queued', 'running'].includes(migration?.state ?? '')
+              ? 'ops.migrationInProgress'
+              : 'ops.migrateTo', [targetName])}
           </Button>
         </div>
 
@@ -383,12 +469,48 @@ export function StorageOperationsCard({
         {migration && (
           <div className="rounded-xl border bg-muted/20 p-4 text-sm">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-medium">{t('ops.migrationResult')}</span>
-              <Badge variant={migration.failed_objects === 0 ? 'secondary' : 'destructive'}>
-                {t('ops.migratedCount', [migration.migrated_objects])}
-              </Badge>
+              <div className="flex items-center gap-2">
+                <span className="font-medium">{t('ops.migrationResult')}</span>
+                <Badge variant={migration.state === 'failed' || migration.state === 'cancelled'
+                  ? 'destructive'
+                  : 'secondary'}>
+                  {t(MIGRATION_STATE_LABEL[migration.state])}
+                </Badge>
+              </div>
+              <div className="flex items-center gap-2">
+                {['queued', 'running'].includes(migration.state) && (
+                  <Button type="button" size="sm" variant="ghost"
+                    disabled={migration.cancel_requested}
+                    onClick={() => void cancelMigration()}>
+                    {t('common.cancel')}
+                  </Button>
+                )}
+                {migration.state === 'failed' && migration.failed_objects > 0 && (
+                  <Button type="button" size="sm" variant="ghost"
+                    onClick={() => void retryMigration()}>
+                    {t('ops.retryFailed')}
+                  </Button>
+                )}
+              </div>
+            </div>
+            <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-muted">
+              <div
+                className="h-full rounded-full bg-primary transition-[width] duration-500"
+                style={{
+                  width: `${migration.total_objects === 0
+                    ? (['queued', 'running'].includes(migration.state) ? 0 : 100)
+                    : Math.round(
+                      migration.processed_objects / migration.total_objects * 100,
+                    )}%`,
+                }}
+              />
             </div>
             <div className="mt-3 flex flex-wrap gap-x-5 gap-y-1 text-xs text-muted-foreground">
+              <span>{t('ops.processedCount', [
+                migration.processed_objects,
+                migration.total_objects,
+              ])}</span>
+              <span>{t('ops.migratedCount', [migration.migrated_objects])}</span>
               <span>{formatBytes(migration.migrated_bytes)}</span>
               <span>{t('ops.skippedCount', [migration.skipped_objects])}</span>
               <span>{t('ops.failedCount', [migration.failed_objects])}</span>
@@ -439,7 +561,7 @@ export function StorageOperationsCard({
               type="button"
               onClick={() =>
                 pendingAction === 'migrate'
-                  ? void migrateStorage()
+                  ? void startMigration()
                   : void rebuildMedia()
               }
             >

@@ -54,6 +54,7 @@ pub(crate) fn site_settings_view(
             "default_chunk_size": defaults.default_chunk_size,
             "max_part_size": defaults.max_part_size,
             "max_media_bytes": defaults.max_media_bytes,
+            "trash_retention_days": defaults.trash_retention_days,
         },
         "overrides": overrides,
     }))

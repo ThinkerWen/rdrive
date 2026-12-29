@@ -15,14 +15,37 @@ use crate::models::{
     CleanupReport, CompletedMediaProcessing, DatabaseBackupSnapshot, DeviceAssetInput,
     DeviceAssetStatus, JobRecord, MediaJobFailure, MediaProcessInput, MediaProcessOutput,
     MediaProcessingJob, MediaRebuildReport, NewBlob, NewImagePublication, NewJob, ServerEvent,
-    SnapshotPage, StorageBackend, StorageObjectRecord, StorageSettings, StorageUsageView,
-    StoredDerivative, StoredImagePublication, StoredImagebedRequest, StoredObject,
-    StoredStorageSettings, StoredUserAvatar, SyncApplyResult, SyncMutation, UploadCheck,
-    UploadFinalizeResult, VersionFileInfo,
+    SnapshotPage, StorageBackend, StorageMigrationItem, StorageMigrationJob, StorageObjectKind,
+    StorageObjectRecord, StorageSettings, StorageUsageView, StoredDerivative,
+    StoredImagePublication, StoredImagebedRequest, StoredObject, StoredStorageSettings,
+    StoredUserAvatar, SyncApplyResult, SyncMutation, UploadCheck, UploadFinalizeResult,
+    VersionFileInfo,
 };
 
 pub type ChunkStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static>>;
 pub type ByteReader = Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin + 'static>>;
+
+#[derive(Debug, Clone)]
+pub struct BackupStoredFile {
+    pub key: String,
+    pub size_bytes: u64,
+}
+
+#[async_trait]
+pub trait BackupStorage: Send + Sync {
+    async fn put_file(&self, key: &str, source: &Path) -> Result<(), AppError>;
+    async fn copy_to_path(&self, key: &str, target: &Path) -> Result<(), AppError>;
+    async fn delete_prefix(&self, prefix: &str) -> Result<(), AppError>;
+    async fn list(&self, prefix: &str) -> Result<Vec<BackupStoredFile>, AppError>;
+}
+
+#[async_trait]
+pub trait BackupStorageFactory: Send + Sync {
+    async fn create(
+        &self,
+        settings: &crate::BackupRemoteSettings,
+    ) -> Result<std::sync::Arc<dyn BackupStorage>, AppError>;
+}
 
 #[async_trait]
 pub trait Clock: Send + Sync {
@@ -117,6 +140,66 @@ pub trait DriveStore: Send + Sync {
     async fn storage_has_objects(&self, storage_id: &str) -> Result<bool, AppError>;
     async fn storage_usage(&self, now: DateTime<Utc>) -> Result<StorageUsageView, AppError>;
     async fn storage_objects(&self) -> Result<Vec<StorageObjectRecord>, AppError>;
+    async fn pin_backup_objects(
+        &self,
+        backup_id: &str,
+        objects: &[StorageObjectRecord],
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn refresh_backup_pins(
+        &self,
+        backup_id: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn release_backup_pins(&self, backup_id: &str) -> Result<(), AppError>;
+    async fn create_storage_migration(
+        &self,
+        target_storage_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<StorageMigrationJob, AppError>;
+    async fn latest_storage_migration(&self) -> Result<Option<StorageMigrationJob>, AppError>;
+    async fn cancel_storage_migration(
+        &self,
+        job_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<StorageMigrationJob, AppError>;
+    async fn retry_storage_migration(
+        &self,
+        job_id: &str,
+        target_storage_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<StorageMigrationJob, AppError>;
+    async fn claim_storage_migration(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<StorageMigrationJob>, AppError>;
+    async fn next_storage_migration_item(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<StorageMigrationItem>, AppError>;
+    async fn finish_storage_migration_item(
+        &self,
+        job_id: &str,
+        item: &StorageMigrationItem,
+        state: &str,
+        message: Option<&str>,
+        migrated_bytes: i64,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn storage_migration_cancel_requested(&self, job_id: &str) -> Result<bool, AppError>;
+    async fn finish_storage_migration(
+        &self,
+        job_id: &str,
+        state: &str,
+        last_error: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn storage_object(
+        &self,
+        kind: StorageObjectKind,
+        id: &str,
+    ) -> Result<Option<StorageObjectRecord>, AppError>;
     async fn switch_storage_object(
         &self,
         object: &StorageObjectRecord,
@@ -362,6 +445,35 @@ pub trait DriveStore: Send + Sync {
         query: &str,
         limit: i64,
     ) -> Result<Vec<Node>, AppError>;
+    async fn list_favorite_nodes_page(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        limit: i64,
+        cursor: Option<&str>,
+    ) -> Result<crate::NodeCursorPage, AppError>;
+    async fn list_recent_accessed_nodes_page(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        limit: i64,
+        cursor: Option<&str>,
+    ) -> Result<crate::NodeCursorPage, AppError>;
+    async fn list_recent_uploaded_nodes_page(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        limit: i64,
+        cursor: Option<&str>,
+    ) -> Result<crate::NodeCursorPage, AppError>;
+    async fn search_nodes_page(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        query: &str,
+        limit: i64,
+        cursor: Option<&str>,
+    ) -> Result<crate::NodeCursorPage, AppError>;
     async fn node_path(
         &self,
         owner_id: &str,
@@ -583,6 +695,16 @@ pub trait DriveStore: Send + Sync {
         owner_id: &str,
         filter: &MediaSearchFilter,
     ) -> Result<Vec<MediaAsset>, AppError>;
+    async fn media_map_points(
+        &self,
+        owner_id: &str,
+        bbox: Option<(f64, f64, f64, f64)>,
+    ) -> Result<Vec<crate::MediaMapPoint>, AppError>;
+    async fn media_by_ids(
+        &self,
+        owner_id: &str,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, MediaAsset>, AppError>;
     async fn media_timeline(
         &self,
         owner_id: &str,
@@ -895,6 +1017,10 @@ pub trait DriveStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<(SyncApplyResult, bool), AppError>;
 
-    async fn cleanup(&self, now: DateTime<Utc>) -> Result<CleanupReport, AppError>;
+    async fn cleanup(
+        &self,
+        now: DateTime<Utc>,
+        trash_retention_days: i64,
+    ) -> Result<CleanupReport, AppError>;
     async fn confirm_blob_deletions(&self, locators: &[BlobLocator]) -> Result<u64, AppError>;
 }

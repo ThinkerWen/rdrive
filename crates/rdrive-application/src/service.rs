@@ -134,6 +134,8 @@ pub struct DriveService {
     fallback_storage_source: StorageSettingsSource,
     backup_directory: std::path::PathBuf,
     backup_lock: tokio::sync::Mutex<()>,
+    migration_lock: tokio::sync::Mutex<()>,
+    backup_storage_factory: Option<Arc<dyn crate::BackupStorageFactory>>,
 }
 
 impl DriveService {
@@ -158,7 +160,17 @@ impl DriveService {
             fallback_storage_source: StorageSettingsSource::Default,
             backup_directory,
             backup_lock: tokio::sync::Mutex::new(()),
+            migration_lock: tokio::sync::Mutex::new(()),
+            backup_storage_factory: None,
         }
+    }
+
+    pub fn with_backup_storage_factory(
+        mut self,
+        factory: Arc<dyn crate::BackupStorageFactory>,
+    ) -> Self {
+        self.backup_storage_factory = Some(factory);
+        self
     }
 }
 

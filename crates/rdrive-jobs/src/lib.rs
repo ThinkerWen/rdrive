@@ -35,6 +35,7 @@ impl MaintenanceWorker {
                                 expired_uploads = report.expired_uploads,
                                 removed_blobs = report.removed_blobs,
                                 removed_changes = report.removed_changes,
+                                removed_sync_mutations = report.removed_sync_mutations,
                                 "维护任务完成"
                             );
                         }

@@ -5,6 +5,11 @@ use super::*;
 const BACKUP_FORMAT_VERSION: u32 = 1;
 const MAX_REPORTED_ISSUES: usize = 500;
 
+enum BackupTarget {
+    Local(PathBuf),
+    Remote(Arc<dyn crate::BackupStorage>),
+}
+
 impl DriveService {
     pub async fn storage_usage(&self) -> Result<crate::models::StorageUsageView, AppError> {
         self.reload_storage_settings().await?;
@@ -121,6 +126,10 @@ impl DriveService {
     }
 
     pub async fn migrate_storage(&self) -> Result<crate::models::StorageMigrationReport, AppError> {
+        let _guard = self
+            .migration_lock
+            .try_lock()
+            .map_err(|_| AppError::Conflict("已有存储迁移任务正在运行".to_string()))?;
         self.reload_storage_settings().await?;
         let target_storage_id = self.blobs.default_storage_id().to_string();
         let objects = self.store.storage_objects().await?;
@@ -181,6 +190,152 @@ impl DriveService {
         Ok(report)
     }
 
+    pub async fn start_storage_migration(
+        &self,
+    ) -> Result<crate::models::StorageMigrationJob, AppError> {
+        self.reload_storage_settings().await?;
+        let target = self.blobs.default_storage_id().to_string();
+        self.store
+            .create_storage_migration(&target, self.clock.now())
+            .await
+    }
+
+    pub async fn latest_storage_migration(
+        &self,
+    ) -> Result<Option<crate::models::StorageMigrationJob>, AppError> {
+        self.store.latest_storage_migration().await
+    }
+
+    pub async fn cancel_storage_migration(
+        &self,
+        job_id: &str,
+    ) -> Result<crate::models::StorageMigrationJob, AppError> {
+        self.store
+            .cancel_storage_migration(job_id, self.clock.now())
+            .await
+    }
+
+    pub async fn retry_storage_migration(
+        &self,
+        job_id: &str,
+    ) -> Result<crate::models::StorageMigrationJob, AppError> {
+        self.reload_storage_settings().await?;
+        let target = self.blobs.default_storage_id().to_string();
+        self.store
+            .retry_storage_migration(job_id, &target, self.clock.now())
+            .await
+    }
+
+    pub async fn process_next_storage_migration(&self) -> Result<bool, AppError> {
+        let Ok(_guard) = self.migration_lock.try_lock() else {
+            return Ok(false);
+        };
+        self.reload_storage_settings().await?;
+        let Some(job) = self.store.claim_storage_migration(self.clock.now()).await? else {
+            return Ok(false);
+        };
+        let target_storage_id = job.target_storage_id.clone();
+        loop {
+            if self
+                .store
+                .storage_migration_cancel_requested(&job.id)
+                .await?
+            {
+                self.store
+                    .finish_storage_migration(
+                        &job.id,
+                        "cancelled",
+                        Some("迁移已由用户取消"),
+                        self.clock.now(),
+                    )
+                    .await?;
+                return Ok(true);
+            }
+            let Some(item) = self.store.next_storage_migration_item(&job.id).await? else {
+                break;
+            };
+            let current = self
+                .store
+                .storage_object(item.object_kind, &item.object_id)
+                .await?;
+            let outcome = match current {
+                None => Err(AppError::NotFound("迁移对象已不存在".to_string())),
+                Some(current) if current.storage_id == target_storage_id => {
+                    if item.storage_id == target_storage_id
+                        && item.storage_key == current.storage_key
+                    {
+                        Ok("skipped")
+                    } else {
+                        Ok("migrated")
+                    }
+                }
+                Some(current)
+                    if current.storage_id != item.storage_id
+                        || current.storage_key != item.storage_key =>
+                {
+                    Err(AppError::Conflict(
+                        "对象定位在迁移期间发生变化，未切换引用".to_string(),
+                    ))
+                }
+                Some(current) => match self
+                    .migrate_storage_object(&current, &target_storage_id)
+                    .await
+                {
+                    Ok(true) => Ok("migrated"),
+                    Ok(false) => Err(AppError::Conflict(
+                        "对象定位在迁移期间发生变化，未切换引用".to_string(),
+                    )),
+                    Err(error) => Err(error),
+                },
+            };
+            let now = self.clock.now();
+            match outcome {
+                Ok(state) => {
+                    self.store
+                        .finish_storage_migration_item(
+                            &job.id,
+                            &item,
+                            state,
+                            None,
+                            if state == "migrated" {
+                                item.size_bytes
+                            } else {
+                                0
+                            },
+                            now,
+                        )
+                        .await?;
+                }
+                Err(error) => {
+                    self.store
+                        .finish_storage_migration_item(
+                            &job.id,
+                            &item,
+                            "failed",
+                            Some(&error.to_string()),
+                            0,
+                            now,
+                        )
+                        .await?;
+                }
+            }
+        }
+        let latest = self.store.latest_storage_migration().await?;
+        let failed = latest
+            .as_ref()
+            .filter(|current| current.id == job.id)
+            .is_some_and(|current| current.failed_objects > 0);
+        self.store
+            .finish_storage_migration(
+                &job.id,
+                if failed { "failed" } else { "completed" },
+                failed.then_some("部分对象迁移失败，可重试失败项"),
+                self.clock.now(),
+            )
+            .await?;
+        Ok(true)
+    }
+
     async fn migrate_storage_object(
         &self,
         object: &crate::models::StorageObjectRecord,
@@ -217,13 +372,22 @@ impl DriveService {
             .store
             .switch_storage_object(object, &target, self.clock.now())
             .await?;
-        if !switched && let Err(error) = self.blobs.delete(&target).await {
-            tracing::warn!(
-                %error,
-                storage_id = %target.storage_id,
-                storage_key = %target.key,
-                "清理未切换引用的迁移副本失败"
-            );
+        if !switched {
+            let current = self.store.storage_object(object.kind, &object.id).await?;
+            if current
+                .as_ref()
+                .is_some_and(|current| current.locator() == target)
+            {
+                return Ok(true);
+            }
+            if let Err(error) = self.blobs.delete(&target).await {
+                tracing::warn!(
+                    %error,
+                    storage_id = %target.storage_id,
+                    storage_key = %target.key,
+                    "清理未切换引用的迁移副本失败"
+                );
+            }
         }
         Ok(switched)
     }
@@ -235,20 +399,40 @@ impl DriveService {
     }
 
     pub async fn backup_status(&self) -> Result<crate::models::BackupStatusView, AppError> {
-        let mut backups = self.scan_backups().await?;
+        let settings = self.store.backup_settings().await?;
+        let mut scan_error = None;
+        let mut backups = match self.backup_target(&settings).await {
+            Ok(target) => match self.scan_backups(&target).await {
+                Ok(backups) => backups,
+                Err(error) => {
+                    scan_error = Some(error.to_string());
+                    Vec::new()
+                }
+            },
+            Err(error) => {
+                scan_error = Some(error.to_string());
+                Vec::new()
+            }
+        };
         backups.sort_by_key(|backup| Reverse(backup.created_at));
         Ok(crate::models::BackupStatusView {
-            settings: self.store.backup_settings().await?,
-            directory: self.backup_directory.to_string_lossy().to_string(),
+            settings: settings.view(),
+            directory: backup_location(&settings, &self.backup_directory),
+            default_directory: self.backup_directory.to_string_lossy().to_string(),
             runtime: self.store.backup_runtime_state().await?,
+            scan_error,
             backups,
         })
     }
 
     pub async fn update_backup_settings(
         &self,
-        settings: crate::models::BackupSettings,
+        mut settings: crate::models::BackupSettings,
     ) -> Result<crate::models::BackupStatusView, AppError> {
+        let _guard = self
+            .backup_lock
+            .try_lock()
+            .map_err(|_| AppError::Conflict("备份任务运行期间不能修改备份设置".to_string()))?;
         if !(1..=168).contains(&settings.interval_hours) {
             return Err(AppError::BadRequest(
                 "自动备份间隔必须在 1 到 168 小时之间".to_string(),
@@ -259,10 +443,86 @@ impl DriveService {
                 "备份保留份数必须在 1 到 30 之间".to_string(),
             ));
         }
+        match settings.destination {
+            crate::models::BackupDestination::Local => {
+                settings.local_directory = settings.local_directory.and_then(|directory| {
+                    let directory = directory.trim().to_string();
+                    (!directory.is_empty()).then_some(directory)
+                });
+                if settings.local_directory.as_ref().is_some_and(|directory| {
+                    directory.chars().count() > 1024 || directory.chars().any(char::is_control)
+                }) {
+                    return Err(AppError::BadRequest("本地备份目录格式无效".to_string()));
+                }
+            }
+            crate::models::BackupDestination::S3 => {
+                let remote = settings.s3.as_mut().ok_or_else(|| {
+                    AppError::BadRequest("选择远程备份时必须填写 S3 配置".to_string())
+                })?;
+                remote.endpoint = remote.endpoint.trim().to_string();
+                remote.region = remote.region.trim().to_string();
+                remote.bucket = remote.bucket.trim().to_string();
+                remote.prefix = remote.prefix.trim().trim_matches('/').to_string();
+                remote.access_key = remote.access_key.trim().to_string();
+                if remote.endpoint.is_empty()
+                    || remote.bucket.is_empty()
+                    || remote.access_key.is_empty()
+                {
+                    return Err(AppError::BadRequest(
+                        "远程备份的 Endpoint、Bucket 和 Access Key 不能为空".to_string(),
+                    ));
+                }
+                if remote.secret_key.trim().is_empty() {
+                    let previous = self.store.backup_settings().await?.s3;
+                    if let Some(previous) = previous.filter(|previous| {
+                        previous.endpoint == remote.endpoint
+                            && previous.bucket == remote.bucket
+                            && previous.access_key == remote.access_key
+                    }) {
+                        remote.secret_key = previous.secret_key;
+                    } else {
+                        return Err(AppError::BadRequest(
+                            "远程备份的 Secret Key 不能为空".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        let _ = self.backup_target(&settings).await?;
         self.store
             .save_backup_settings(&settings, self.clock.now())
             .await?;
         self.backup_status().await
+    }
+
+    async fn backup_target(
+        &self,
+        settings: &crate::models::BackupSettings,
+    ) -> Result<BackupTarget, AppError> {
+        match settings.destination {
+            crate::models::BackupDestination::Local => {
+                let directory = settings
+                    .local_directory
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.backup_directory.clone());
+                if directory.as_os_str().is_empty() {
+                    return Err(AppError::BadRequest("本地备份目录不能为空".to_string()));
+                }
+                Ok(BackupTarget::Local(directory))
+            }
+            crate::models::BackupDestination::S3 => {
+                let remote = settings
+                    .s3
+                    .as_ref()
+                    .ok_or_else(|| AppError::BadRequest("尚未配置远程备份存储".to_string()))?;
+                let factory = self
+                    .backup_storage_factory
+                    .as_ref()
+                    .ok_or_else(|| AppError::Internal("当前实例未启用远程备份存储".to_string()))?;
+                Ok(BackupTarget::Remote(factory.create(remote).await?))
+            }
+        }
     }
 
     pub async fn create_backup(&self) -> Result<crate::models::BackupSummary, AppError> {
@@ -320,19 +580,25 @@ impl DriveService {
         &self,
         now: DateTime<Utc>,
     ) -> Result<(crate::models::BackupSummary, crate::models::BackupManifest), AppError> {
-        tokio::fs::create_dir_all(&self.backup_directory)
+        let settings = self.store.backup_settings().await?;
+        let target = self.backup_target(&settings).await?;
+        let working_directory = match &target {
+            BackupTarget::Local(directory) => directory.clone(),
+            BackupTarget::Remote(_) => self.backup_directory.clone(),
+        };
+        tokio::fs::create_dir_all(&working_directory)
             .await
             .map_err(|error| AppError::Internal(format!("创建备份目录失败: {error}")))?;
-        restrict_backup_permissions(&self.backup_directory, true).await?;
+        restrict_backup_permissions(&working_directory, true).await?;
         let uuid = Uuid::now_v7().simple().to_string();
         let id = format!(
             "{}-{}",
             now.format("%Y%m%dT%H%M%SZ"),
             &uuid[uuid.len() - 8..]
         );
-        let staging = self.backup_directory.join(format!(".staging-{id}"));
-        let final_directory = self.backup_directory.join(&id);
-        if final_directory.exists() {
+        let staging = working_directory.join(format!(".staging-{id}"));
+        let final_directory = working_directory.join(&id);
+        if matches!(&target, BackupTarget::Local(_)) && final_directory.exists() {
             return Err(AppError::Conflict("备份目录已存在".to_string()));
         }
         if let Err(error) = tokio::fs::create_dir_all(&staging).await {
@@ -340,6 +606,17 @@ impl DriveService {
         }
         restrict_backup_permissions(&staging, true).await?;
         let result = async {
+            let pin_expiry = now + chrono::Duration::hours(24);
+            let protected: Vec<_> = self
+                .store
+                .storage_objects()
+                .await?
+                .into_iter()
+                .filter(|object| object.kind != crate::models::StorageObjectKind::Derivative)
+                .collect();
+            self.store
+                .pin_backup_objects(&id, &protected, pin_expiry, now)
+                .await?;
             let database_path = staging.join("rdrive.db");
             let snapshot = self
                 .store
@@ -347,8 +624,16 @@ impl DriveService {
                 .await?;
             let (database_size, database_checksum) = checksum_file(&database_path).await?;
             let mut objects = Vec::with_capacity(snapshot.objects.len());
+            self.store
+                .pin_backup_objects(&id, &snapshot.objects, pin_expiry, now)
+                .await?;
             let mut object_bytes = 0_i64;
-            for object in snapshot.objects {
+            for (index, object) in snapshot.objects.into_iter().enumerate() {
+                if index > 0 && index % 32 == 0 {
+                    self.store
+                        .refresh_backup_pins(&id, self.clock.now() + chrono::Duration::hours(24))
+                        .await?;
+                }
                 let filename = format!(
                     "objects/{}/{}.blob",
                     object.kind.as_str(),
@@ -414,21 +699,75 @@ impl DriveService {
             if let Ok(file) = tokio::fs::File::open(&manifest_path).await {
                 let _ = file.sync_all().await;
             }
-            tokio::fs::rename(&staging, &final_directory)
-                .await
-                .map_err(|error| AppError::Internal(format!("提交备份目录失败: {error}")))?;
+            match &target {
+                BackupTarget::Local(_) => {
+                    tokio::fs::rename(&staging, &final_directory)
+                        .await
+                        .map_err(|error| {
+                            AppError::Internal(format!("提交备份目录失败: {error}"))
+                        })?;
+                }
+                BackupTarget::Remote(storage) => {
+                    let database_destination = staging.join(&manifest.database.path);
+                    storage
+                        .put_file(
+                            &format!("{id}/{}", manifest.database.path),
+                            &database_destination,
+                        )
+                        .await?;
+                    for object in &manifest.objects {
+                        let source = safe_join(&staging, &object.backup_path)?;
+                        storage
+                            .put_file(&format!("{id}/{}", object.backup_path), &source)
+                            .await?;
+                    }
+                    storage
+                        .put_file(&format!("{id}/manifest.json"), &manifest_path)
+                        .await?;
+                    tokio::fs::remove_dir_all(&staging).await.map_err(|error| {
+                        AppError::Internal(format!("清理远程备份暂存目录失败: {error}"))
+                    })?;
+                }
+            }
             Ok((crate::models::BackupSummary::from(&manifest), manifest))
         }
         .await;
+        if let Err(error) = self.store.release_backup_pins(&id).await {
+            tracing::warn!(%error, backup_id = %id, "释放备份对象保留锁失败");
+        }
         if result.is_err() {
             let _ = tokio::fs::remove_dir_all(&staging).await;
         }
         result
     }
 
-    async fn scan_backups(&self) -> Result<Vec<crate::models::BackupSummary>, AppError> {
+    async fn scan_backups(
+        &self,
+        target: &BackupTarget,
+    ) -> Result<Vec<crate::models::BackupSummary>, AppError> {
         let mut backups = Vec::new();
-        let mut entries = match tokio::fs::read_dir(&self.backup_directory).await {
+        let directory = match target {
+            BackupTarget::Local(directory) => directory,
+            BackupTarget::Remote(storage) => {
+                let files = storage.list("").await?;
+                let mut ids = std::collections::BTreeSet::new();
+                for file in files {
+                    if let Some((id, remainder)) = file.key.split_once('/')
+                        && remainder == "manifest.json"
+                        && !id.starts_with('.')
+                    {
+                        ids.insert(id.to_string());
+                    }
+                }
+                for id in ids {
+                    if let Ok(manifest) = read_remote_backup_manifest(storage, &id).await {
+                        backups.push(crate::models::BackupSummary::from(&manifest));
+                    }
+                }
+                return Ok(backups);
+            }
+        };
+        let mut entries = match tokio::fs::read_dir(directory).await {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(backups),
             Err(error) => {
@@ -457,7 +796,8 @@ impl DriveService {
 
     async fn prune_backups(&self, newest_id: &str) -> Result<(), AppError> {
         let settings = self.store.backup_settings().await?;
-        let mut backups = self.scan_backups().await?;
+        let target = self.backup_target(&settings).await?;
+        let mut backups = self.scan_backups(&target).await?;
         backups.sort_by(|left, right| {
             right
                 .created_at
@@ -470,11 +810,20 @@ impl DriveService {
             return Ok(());
         }
         for backup in backups.into_iter().skip(keep) {
-            let path = safe_join(&self.backup_directory, &backup.id)?;
-            if path.is_dir()
-                && let Err(error) = tokio::fs::remove_dir_all(&path).await
-            {
-                tracing::warn!(%error, backup_id = %backup.id, "清理超出保留策略的备份失败");
+            match &target {
+                BackupTarget::Local(directory) => {
+                    let path = safe_join(directory, &backup.id)?;
+                    if path.is_dir()
+                        && let Err(error) = tokio::fs::remove_dir_all(&path).await
+                    {
+                        tracing::warn!(%error, backup_id = %backup.id, "清理超出保留策略的备份失败");
+                    }
+                }
+                BackupTarget::Remote(storage) => {
+                    if let Err(error) = storage.delete_prefix(&format!("{}/", backup.id)).await {
+                        tracing::warn!(%error, backup_id = %backup.id, "清理远程存量备份失败");
+                    }
+                }
             }
         }
         Ok(())
@@ -485,8 +834,29 @@ impl DriveService {
         id: &str,
     ) -> Result<crate::models::BackupVerification, AppError> {
         validate_backup_id(id)?;
-        let directory = safe_join(&self.backup_directory, id)?;
-        let manifest = read_backup_manifest(&directory).await?;
+        let settings = self.store.backup_settings().await?;
+        let target = self.backup_target(&settings).await?;
+        match target {
+            BackupTarget::Local(directory) => {
+                let directory = safe_join(&directory, id)?;
+                self.verify_backup_directory(id, &directory).await
+            }
+            BackupTarget::Remote(storage) => {
+                let temporary = tempfile::tempdir().map_err(|error| {
+                    AppError::Internal(format!("创建远程备份校验目录失败: {error}"))
+                })?;
+                download_remote_bundle(&storage, id, temporary.path()).await?;
+                self.verify_backup_directory(id, temporary.path()).await
+            }
+        }
+    }
+
+    async fn verify_backup_directory(
+        &self,
+        id: &str,
+        directory: &Path,
+    ) -> Result<crate::models::BackupVerification, AppError> {
+        let manifest = read_backup_manifest(directory).await?;
         if manifest.id != id || manifest.format_version != BACKUP_FORMAT_VERSION {
             return Err(AppError::BadRequest("备份清单与目录不匹配".to_string()));
         }
@@ -496,7 +866,7 @@ impl DriveService {
         let mut missing_objects = 0_i64;
         let mut checksum_mismatches = 0_i64;
         let mut messages = Vec::new();
-        let database_path = safe_join(&directory, &manifest.database.path)?;
+        let database_path = safe_join(directory, &manifest.database.path)?;
         match checksum_file(&database_path).await {
             Ok((size, checksum))
                 if size == u64::try_from(manifest.database.size_bytes).unwrap_or(u64::MAX)
@@ -521,7 +891,7 @@ impl DriveService {
         }
 
         for object in &manifest.objects {
-            let path = match safe_join(&directory, &object.backup_path) {
+            let path = match safe_join(directory, &object.backup_path) {
                 Ok(path) => path,
                 Err(error) => {
                     objects_ok = false;
@@ -578,6 +948,92 @@ impl DriveService {
         }
         Ok(hex::encode(hasher.finalize()))
     }
+}
+
+fn backup_location(settings: &crate::models::BackupSettings, default_directory: &Path) -> String {
+    match settings.destination {
+        crate::models::BackupDestination::Local => settings
+            .local_directory
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_directory.to_path_buf())
+            .to_string_lossy()
+            .to_string(),
+        crate::models::BackupDestination::S3 => {
+            let bucket = settings
+                .s3
+                .as_ref()
+                .map(|remote| remote.bucket.as_str())
+                .unwrap_or("");
+            let prefix = settings
+                .s3
+                .as_ref()
+                .map(|remote| remote.prefix.trim_matches('/'))
+                .unwrap_or("");
+            if prefix.is_empty() {
+                format!("s3://{bucket}")
+            } else {
+                format!("s3://{bucket}/{prefix}")
+            }
+        }
+    }
+}
+
+async fn read_remote_backup_manifest(
+    storage: &Arc<dyn crate::BackupStorage>,
+    id: &str,
+) -> Result<crate::models::BackupManifest, AppError> {
+    let temporary = tempfile::tempdir()
+        .map_err(|error| AppError::Internal(format!("创建远程清单暂存目录失败: {error}")))?;
+    let path = temporary.path().join("manifest.json");
+    storage
+        .copy_to_path(&format!("{id}/manifest.json"), &path)
+        .await?;
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|error| AppError::Internal(format!("读取远程备份清单失败: {error}")))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| AppError::BadRequest(format!("远程备份清单格式无效: {error}")))
+}
+
+async fn download_remote_bundle(
+    storage: &Arc<dyn crate::BackupStorage>,
+    id: &str,
+    destination: &Path,
+) -> Result<(), AppError> {
+    validate_backup_id(id)?;
+    let manifest = read_remote_backup_manifest(storage, id).await?;
+    if manifest.id != id || manifest.format_version != BACKUP_FORMAT_VERSION {
+        return Err(AppError::BadRequest("远程备份清单与标识不匹配".to_string()));
+    }
+    tokio::fs::create_dir_all(destination)
+        .await
+        .map_err(|error| AppError::Internal(format!("创建远程备份下载目录失败: {error}")))?;
+    let manifest_path = safe_join(destination, "manifest.json")?;
+    storage
+        .copy_to_path(&format!("{id}/manifest.json"), &manifest_path)
+        .await?;
+    let database_path = safe_join(destination, &manifest.database.path)?;
+    if let Some(parent) = database_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|error| AppError::Internal(format!("创建数据库下载目录失败: {error}")))?;
+    }
+    storage
+        .copy_to_path(&format!("{id}/{}", manifest.database.path), &database_path)
+        .await?;
+    for object in &manifest.objects {
+        let path = safe_join(destination, &object.backup_path)?;
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|error| AppError::Internal(format!("创建对象下载目录失败: {error}")))?;
+        }
+        storage
+            .copy_to_path(&format!("{id}/{}", object.backup_path), &path)
+            .await?;
+    }
+    Ok(())
 }
 
 async fn checksum_file(path: &Path) -> Result<(u64, String), AppError> {

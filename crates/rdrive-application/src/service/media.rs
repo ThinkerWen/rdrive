@@ -130,19 +130,23 @@ impl DriveService {
         zoom: u8,
         bbox: Option<(f64, f64, f64, f64)>,
     ) -> Result<Vec<MediaMapCluster>, AppError> {
-        let filter = MediaSearchFilter::default();
-        let items = self.store.list_media(owner_id, &filter).await?;
+        let points = self.store.media_map_points(owner_id, bbox).await?;
         let zoom = zoom.clamp(0, 20);
         let cell = 360.0 / 2f64.powi(i32::from(zoom) + 2);
-        type GeoBucket = HashMap<(i64, i64), Vec<(f64, f64, MediaAsset)>>;
-        let mut buckets: GeoBucket = HashMap::new();
-        for item in items {
-            let Some(metadata) = item.metadata.as_ref() else {
-                continue;
-            };
-            let (Some(latitude), Some(longitude)) = (metadata.latitude, metadata.longitude) else {
-                continue;
-            };
+        struct GeoBucket {
+            count: usize,
+            sum_latitude: f64,
+            sum_longitude: f64,
+            min_latitude: f64,
+            max_latitude: f64,
+            min_longitude: f64,
+            max_longitude: f64,
+            cover_id: String,
+            cover_time: DateTime<Utc>,
+        }
+        let mut buckets: HashMap<(i64, i64), GeoBucket> = HashMap::new();
+        for point in points {
+            let (latitude, longitude) = (point.latitude, point.longitude);
             if !latitude.is_finite()
                 || !longitude.is_finite()
                 || latitude.abs() > 90.0
@@ -151,59 +155,60 @@ impl DriveService {
             {
                 continue;
             }
-            if let Some((min_lon, min_lat, max_lon, max_lat)) = bbox
-                && (longitude < min_lon
-                    || longitude > max_lon
-                    || latitude < min_lat
-                    || latitude > max_lat)
-            {
-                continue;
-            }
             let key = (
                 ((latitude + 90.0) / cell).floor() as i64,
                 ((longitude + 180.0) / cell).floor() as i64,
             );
-            buckets
-                .entry(key)
-                .or_default()
-                .push((latitude, longitude, item));
+            match buckets.entry(key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(GeoBucket {
+                        count: 1,
+                        sum_latitude: latitude,
+                        sum_longitude: longitude,
+                        min_latitude: latitude,
+                        max_latitude: latitude,
+                        min_longitude: longitude,
+                        max_longitude: longitude,
+                        cover_id: point.asset_id,
+                        cover_time: point.captured_at,
+                    });
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let bucket = entry.get_mut();
+                    bucket.count += 1;
+                    bucket.sum_latitude += latitude;
+                    bucket.sum_longitude += longitude;
+                    bucket.min_latitude = bucket.min_latitude.min(latitude);
+                    bucket.max_latitude = bucket.max_latitude.max(latitude);
+                    bucket.min_longitude = bucket.min_longitude.min(longitude);
+                    bucket.max_longitude = bucket.max_longitude.max(longitude);
+                    if (point.captured_at, &point.asset_id) > (bucket.cover_time, &bucket.cover_id)
+                    {
+                        bucket.cover_id = point.asset_id;
+                        bucket.cover_time = point.captured_at;
+                    }
+                }
+            }
         }
+        let cover_ids: Vec<String> = buckets
+            .values()
+            .map(|bucket| bucket.cover_id.clone())
+            .collect();
+        let mut covers = self.store.media_by_ids(owner_id, &cover_ids).await?;
         let mut clusters = Vec::with_capacity(buckets.len());
-        for ((row, col), mut points) in buckets {
-            points.sort_by(|left, right| {
-                let left_time = left.2.capture_time.unwrap_or(left.2.created_at);
-                let right_time = right.2.capture_time.unwrap_or(right.2.created_at);
-                right_time.cmp(&left_time)
-            });
-            let count = points.len();
-            let latitude = points.iter().map(|point| point.0).sum::<f64>() / count as f64;
-            let longitude = points.iter().map(|point| point.1).sum::<f64>() / count as f64;
-            let min_latitude = points
-                .iter()
-                .map(|point| point.0)
-                .fold(f64::INFINITY, f64::min);
-            let max_latitude = points
-                .iter()
-                .map(|point| point.0)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let min_longitude = points
-                .iter()
-                .map(|point| point.1)
-                .fold(f64::INFINITY, f64::min);
-            let max_longitude = points
-                .iter()
-                .map(|point| point.1)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let cover = points.remove(0).2;
+        for ((row, col), bucket) in buckets {
+            let Some(cover) = covers.remove(&bucket.cover_id) else {
+                continue;
+            };
             clusters.push(MediaMapCluster {
                 id: format!("{row}:{col}"),
-                latitude,
-                longitude,
-                count,
-                min_latitude,
-                min_longitude,
-                max_latitude,
-                max_longitude,
+                latitude: bucket.sum_latitude / bucket.count as f64,
+                longitude: bucket.sum_longitude / bucket.count as f64,
+                count: bucket.count,
+                min_latitude: bucket.min_latitude,
+                min_longitude: bucket.min_longitude,
+                max_latitude: bucket.max_latitude,
+                max_longitude: bucket.max_longitude,
                 cover,
             });
         }

@@ -1,9 +1,46 @@
 use super::{SqliteStore, database_error, row_to_media};
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use rdrive_application::TimelineBucket;
 use rdrive_domain::{AppError, MediaAsset, MediaSearchFilter};
 use sha2::Digest;
 use sqlx::{QueryBuilder, Row, Sqlite};
+
+const MEDIA_SELECT_COLUMNS: &str = "COALESCE(m.capture_time,m.created_at) AS page_time,m.id, m.owner_id, n.id AS primary_file_id, m.asset_kind, m.capture_time,
+                    m.created_at, n.name, n.size_bytes, n.mime_type,
+                    m.subtype,
+                    CASE WHEN m.motion_file_id IS NOT NULL THEN (
+                        SELECT mn.id FROM ordinary_nodes mn
+                        WHERE mn.file_id = m.motion_file_id AND mn.owner_id = m.owner_id
+                          AND mn.in_trash = 0 AND mn.kind = 'file'
+                        ORDER BY mn.created_at, mn.id
+                        LIMIT 1
+                    ) END AS motion_node_id,
+                    m.width, m.height, m.motion_duration_ms,
+                    m.processing_status, m.processing_error,
+                    CASE
+                        WHEN m.processing_status IN ('pending', 'processing') THEN 'pending'
+                        ELSE COALESCE(md.status, CASE m.processing_status
+                            WHEN 'failed' THEN 'failed'
+                            ELSE 'unsupported'
+                        END)
+                    END AS metadata_status,
+                    md.metadata_json AS metadata_json,
+                    COALESCE((
+                        SELECT GROUP_CONCAT(d.profile)
+                        FROM media_derivatives d
+                        WHERE d.asset_id = m.id AND d.status = 'ready'
+                          AND (
+                              d.profile NOT IN ('motion_preview', 'motion_poster')
+                              OR m.motion_source = 'embedded'
+                              OR EXISTS (
+                                  SELECT 1 FROM ordinary_nodes mn
+                                  WHERE mn.file_id = m.motion_file_id AND mn.in_trash = 0
+                              )
+                          )
+                    ), '') AS available_profiles,
+                    m.favorite, m.archived, m.capture_time_manual";
 
 fn push_visible_media<'a>(
     query: &mut QueryBuilder<'a, Sqlite>,
@@ -49,42 +86,8 @@ impl SqliteStore {
         offset: i64,
         limit: i64,
     ) -> Result<(Vec<MediaAsset>, Option<String>), AppError> {
-        let mut query = QueryBuilder::<Sqlite>::new(
-            "SELECT COALESCE(m.capture_time,m.created_at) AS page_time,m.id, m.owner_id, n.id AS primary_file_id, m.asset_kind, m.capture_time,
-                    m.created_at, n.name, n.size_bytes, n.mime_type,
-                    m.subtype,
-                    CASE WHEN m.motion_file_id IS NOT NULL THEN (
-                        SELECT mn.id FROM ordinary_nodes mn
-                        WHERE mn.file_id = m.motion_file_id AND mn.owner_id = m.owner_id
-                          AND mn.in_trash = 0 AND mn.kind = 'file'
-                        ORDER BY mn.created_at, mn.id
-                        LIMIT 1
-                    ) END AS motion_node_id,
-                    m.width, m.height, m.motion_duration_ms,
-                    m.processing_status, m.processing_error,
-                    CASE
-                        WHEN m.processing_status IN ('pending', 'processing') THEN 'pending'
-                        ELSE COALESCE(md.status, CASE m.processing_status
-                            WHEN 'failed' THEN 'failed'
-                            ELSE 'unsupported'
-                        END)
-                    END AS metadata_status,
-                    md.metadata_json AS metadata_json,
-                    COALESCE((
-                        SELECT GROUP_CONCAT(d.profile)
-                        FROM media_derivatives d
-                        WHERE d.asset_id = m.id AND d.status = 'ready'
-                          AND (
-                              d.profile NOT IN ('motion_preview', 'motion_poster')
-                              OR m.motion_source = 'embedded'
-                              OR EXISTS (
-                                  SELECT 1 FROM ordinary_nodes mn
-                                  WHERE mn.file_id = m.motion_file_id AND mn.in_trash = 0
-                              )
-                          )
-                    ), '') AS available_profiles,
-                    m.favorite, m.archived, m.capture_time_manual",
-        );
+        let mut query = QueryBuilder::<Sqlite>::new("SELECT ");
+        query.push(MEDIA_SELECT_COLUMNS);
         push_visible_media(&mut query, owner_id, filter.archived_only);
         if filter.favorite_only {
             query.push(" AND m.favorite = 1");
@@ -228,6 +231,92 @@ impl SqliteStore {
             .collect::<Result<_, _>>()
             .map_err(database_error)?;
         Ok((items, cursor))
+    }
+
+    pub(super) async fn media_by_ids(
+        &self,
+        owner_id: &str,
+        ids: &[String],
+    ) -> Result<HashMap<String, MediaAsset>, AppError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut query = QueryBuilder::<Sqlite>::new("SELECT ");
+        query.push(MEDIA_SELECT_COLUMNS);
+        push_visible_media(&mut query, owner_id, false);
+        query.push(" AND m.id IN (");
+        let mut separated = query.separated(", ");
+        for id in ids {
+            separated.push_bind(id);
+        }
+        separated.push_unseparated(")");
+        let rows = query
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(database_error)?;
+        let mut assets = HashMap::with_capacity(rows.len());
+        for row in &rows {
+            let asset = row_to_media(row).map_err(database_error)?;
+            assets.insert(asset.id.clone(), asset);
+        }
+        Ok(assets)
+    }
+
+    pub(super) async fn media_map_points(
+        &self,
+        owner_id: &str,
+        bbox: Option<(f64, f64, f64, f64)>,
+    ) -> Result<Vec<rdrive_application::MediaMapPoint>, AppError> {
+        let mut query = QueryBuilder::<Sqlite>::new(
+            "SELECT m.id, m.capture_time, m.created_at,
+                    CAST(json_extract(md.metadata_json, '$.latitude') AS REAL) AS latitude,
+                    CAST(json_extract(md.metadata_json, '$.longitude') AS REAL) AS longitude",
+        );
+        push_visible_media(&mut query, owner_id, false);
+        query.push(
+            " AND md.status = 'ready' \
+              AND json_type(md.metadata_json, '$.latitude') IN ('integer', 'real') \
+              AND json_type(md.metadata_json, '$.longitude') IN ('integer', 'real') \
+              AND CAST(json_extract(md.metadata_json, '$.latitude') AS REAL) BETWEEN -90.0 AND 90.0 \
+              AND CAST(json_extract(md.metadata_json, '$.longitude') AS REAL) BETWEEN -180.0 AND 180.0 \
+              AND NOT (CAST(json_extract(md.metadata_json, '$.latitude') AS REAL) = 0 \
+                AND CAST(json_extract(md.metadata_json, '$.longitude') AS REAL) = 0)",
+        );
+        if let Some((min_lon, min_lat, max_lon, max_lat)) = bbox {
+            query
+                .push(" AND CAST(json_extract(md.metadata_json, '$.longitude') AS REAL) BETWEEN ")
+                .push_bind(min_lon)
+                .push(" AND ")
+                .push_bind(max_lon)
+                .push(" AND CAST(json_extract(md.metadata_json, '$.latitude') AS REAL) BETWEEN ")
+                .push_bind(min_lat)
+                .push(" AND ")
+                .push_bind(max_lat);
+        }
+        let rows = query
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(database_error)?;
+        let mut points = Vec::with_capacity(rows.len());
+        for row in rows {
+            let latitude: f64 = row.try_get("latitude").map_err(database_error)?;
+            let longitude: f64 = row.try_get("longitude").map_err(database_error)?;
+            if !latitude.is_finite() || !longitude.is_finite() {
+                continue;
+            }
+            let capture_time: Option<DateTime<Utc>> =
+                row.try_get("capture_time").map_err(database_error)?;
+            let created_at: DateTime<Utc> = row.try_get("created_at").map_err(database_error)?;
+            points.push(rdrive_application::MediaMapPoint {
+                asset_id: row.try_get("id").map_err(database_error)?,
+                latitude,
+                longitude,
+                captured_at: capture_time.unwrap_or(created_at),
+            });
+        }
+        Ok(points)
     }
 
     pub(super) async fn timeline_buckets(

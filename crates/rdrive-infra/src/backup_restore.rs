@@ -3,7 +3,7 @@ use std::{
     time::Duration,
 };
 
-use rdrive_application::{BackupManifest, StorageObjectKind};
+use rdrive_application::{BackupManifest, BackupStorageFactory, StorageObjectKind};
 use rdrive_domain::AppError;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -22,6 +22,113 @@ pub struct BundleReport {
 pub async fn verify_bundle(source: &Path) -> Result<BundleReport, AppError> {
     let manifest = load_and_verify_bundle(source).await?;
     Ok(report(&manifest))
+}
+
+pub async fn verify_remote_bundle(
+    database: &Path,
+    backup_id: &str,
+) -> Result<BundleReport, AppError> {
+    let temporary = tempfile::tempdir()
+        .map_err(|error| AppError::Internal(format!("创建远程备份校验目录失败: {error}")))?;
+    download_remote_bundle(database, backup_id, temporary.path()).await?;
+    verify_bundle(temporary.path()).await
+}
+
+pub async fn restore_remote_bundle(
+    database: &Path,
+    backup_id: &str,
+    destination: &Path,
+) -> Result<BundleReport, AppError> {
+    let temporary = tempfile::tempdir()
+        .map_err(|error| AppError::Internal(format!("创建远程备份下载目录失败: {error}")))?;
+    download_remote_bundle(database, backup_id, temporary.path()).await?;
+    restore_bundle(temporary.path(), destination).await
+}
+
+async fn download_remote_bundle(
+    database: &Path,
+    backup_id: &str,
+    destination: &Path,
+) -> Result<(), AppError> {
+    if backup_id.is_empty()
+        || backup_id.len() > 128
+        || !backup_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(AppError::BadRequest("备份标识格式无效".to_string()));
+    }
+    let options = SqliteConnectOptions::new()
+        .filename(database)
+        .create_if_missing(false)
+        .read_only(true)
+        .busy_timeout(Duration::from_secs(8));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .map_err(database_error)?;
+    let raw: Option<String> =
+        sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'backup_settings'")
+            .fetch_optional(&pool)
+            .await
+            .map_err(database_error)?;
+    pool.close().await;
+    let settings: rdrive_application::BackupSettings = serde_json::from_str(
+        &raw.ok_or_else(|| AppError::NotFound("数据库中没有远程备份设置".to_string()))?,
+    )
+    .map_err(|error| AppError::BadRequest(format!("解析备份设置失败: {error}")))?;
+    if settings.destination != rdrive_application::BackupDestination::S3 {
+        return Err(AppError::BadRequest(
+            "当前备份目标不是远程 S3 存储".to_string(),
+        ));
+    }
+    let remote = settings
+        .s3
+        .as_ref()
+        .ok_or_else(|| AppError::BadRequest("远程备份配置不完整".to_string()))?;
+    let storage = crate::backup_storage::S3BackupStorageFactory
+        .create(remote)
+        .await?;
+    tokio::fs::create_dir_all(destination)
+        .await
+        .map_err(|error| AppError::Internal(format!("创建远程备份目录失败: {error}")))?;
+    let manifest_path = safe_join(destination, "manifest.json")?;
+    storage
+        .copy_to_path(&format!("{backup_id}/manifest.json"), &manifest_path)
+        .await?;
+    let bytes = tokio::fs::read(&manifest_path)
+        .await
+        .map_err(|error| AppError::Internal(format!("读取远程清单失败: {error}")))?;
+    let manifest: BackupManifest = serde_json::from_slice(&bytes)
+        .map_err(|error| AppError::BadRequest(format!("远程备份清单格式无效: {error}")))?;
+    if manifest.id != backup_id || manifest.format_version != 1 {
+        return Err(AppError::BadRequest("远程备份清单与标识不匹配".to_string()));
+    }
+    let database_path = safe_join(destination, &manifest.database.path)?;
+    if let Some(parent) = database_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|error| AppError::Internal(format!("创建下载目录失败: {error}")))?;
+    }
+    storage
+        .copy_to_path(
+            &format!("{backup_id}/{}", manifest.database.path),
+            &database_path,
+        )
+        .await?;
+    for object in &manifest.objects {
+        let path = safe_join(destination, &object.backup_path)?;
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|error| AppError::Internal(format!("创建下载目录失败: {error}")))?;
+        }
+        storage
+            .copy_to_path(&format!("{backup_id}/{}", object.backup_path), &path)
+            .await?;
+    }
+    Ok(())
 }
 
 pub async fn restore_bundle(source: &Path, destination: &Path) -> Result<BundleReport, AppError> {
@@ -224,6 +331,19 @@ async fn rewrite_database(
             .execute(&mut *tx)
             .await
             .map_err(database_error)?;
+        sqlx::query("DELETE FROM backup_object_pins")
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+        sqlx::query(
+            "UPDATE storage_migration_jobs
+             SET state = 'cancelled', cancel_requested = 1, finished_at = updated_at,
+                 last_error = '实例已从备份恢复，原迁移任务已终止'
+             WHERE state IN ('queued', 'running')",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
         sqlx::query(
             "INSERT INTO app_settings(key, value, updated_at)
              VALUES ('storage', '{\"backend\":\"local\",\"s3\":null}', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))

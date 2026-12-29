@@ -151,7 +151,8 @@ pub async fn assemble(config: ServerConfig) -> anyhow::Result<AssembledApp> {
             Arc::new(LocalMediaProcessor::new()),
             config.app.clone(),
         )
-        .with_storage_settings(applied_storage, fallback_storage, config.storage_source),
+        .with_storage_settings(applied_storage, fallback_storage, config.storage_source)
+        .with_backup_storage_factory(Arc::new(rdrive_infra::S3BackupStorageFactory)),
     );
     let router = build_router(
         Arc::clone(&service),

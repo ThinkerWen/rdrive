@@ -64,11 +64,16 @@ pub(crate) async fn list_favorites(
     Query(query): Query<RecentQuery>,
 ) -> ApiResult<Json<Value>> {
     let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
-    let items = state
+    let page = state
         .service
-        .list_favorites(&owner_id, NodeSpace::Default, query.limit.unwrap_or(50))
+        .list_favorites_page(
+            &owner_id,
+            NodeSpace::Default,
+            query.limit.unwrap_or(50),
+            query.cursor.as_deref(),
+        )
         .await?;
-    Ok(Json(json!({ "items": items })))
+    Ok(Json(json!(page)))
 }
 
 pub(crate) async fn list_recent_nodes(
@@ -82,16 +87,17 @@ pub(crate) async fn list_recent_nodes(
         "uploaded" => true,
         _ => return Err(AppError::BadRequest("无效的最近项目视图".into()).into()),
     };
-    let items = state
+    let page = state
         .service
-        .list_recent_nodes(
+        .list_recent_nodes_page(
             &owner_id,
             NodeSpace::Default,
             uploaded,
             query.limit.unwrap_or(50),
+            query.cursor.as_deref(),
         )
         .await?;
-    Ok(Json(json!({ "items": items })))
+    Ok(Json(json!(page)))
 }
 
 pub(crate) async fn search_nodes(
@@ -100,16 +106,19 @@ pub(crate) async fn search_nodes(
     Query(query): Query<SearchQuery>,
 ) -> ApiResult<Json<Value>> {
     let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
-    let items = state
+    let page = state
         .service
-        .search_nodes(
+        .search_nodes_page(
             &owner_id,
             NodeSpace::Default,
             &query.q,
             query.limit.unwrap_or(50),
+            query.cursor.as_deref(),
         )
         .await?;
-    Ok(Json(json!({ "items": items, "query": query.q.trim() })))
+    Ok(Json(
+        json!({ "items": page.items, "next_cursor": page.next_cursor, "query": query.q.trim() }),
+    ))
 }
 
 pub(crate) async fn favorite_node(

@@ -42,8 +42,12 @@ const MIGRATIONS: &[(i64, &str)] = &[
         23,
         include_str!("../../../migrations/0011_storage_operations.sql"),
     ),
+    (
+        24,
+        include_str!("../../../migrations/0012_operations_hardening.sql"),
+    ),
 ];
-const CURRENT_VERSION: &str = "23";
+const CURRENT_VERSION: &str = "24";
 const VERSION: &str = "SELECT value FROM schema_meta WHERE key='schema_version'";
 
 fn failure(error: impl std::fmt::Display) -> AppError {
@@ -911,7 +915,7 @@ mod tests {
             .fetch_one(&mut db)
             .await
             .unwrap();
-        assert_eq!(version, "23");
+        assert_eq!(version, "24");
         let table: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master
              WHERE type = 'table' AND name = 'storage_gc_queue'",

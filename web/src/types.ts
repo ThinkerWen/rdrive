@@ -314,6 +314,7 @@ export interface CleanupReport {
   removed_versions: number
   removed_blobs: number
   removed_changes: number
+  removed_sync_mutations: number
 }
 
 export interface VaultStatus {

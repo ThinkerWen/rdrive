@@ -1,8 +1,40 @@
 use super::*;
+use std::collections::BTreeMap;
+
+const SYNC_MUTATION_RETENTION_DAYS: i64 = 30;
 
 impl SqliteStore {
-    pub(crate) async fn cleanup(&self, now: DateTime<Utc>) -> Result<CleanupReport, AppError> {
+    pub(crate) async fn cleanup(
+        &self,
+        now: DateTime<Utc>,
+        trash_retention_days: i64,
+    ) -> Result<CleanupReport, AppError> {
         let removed_versions = self.prune_file_history(now).await?;
+        let mut purged_trash_nodes = 0_u64;
+        let cutoff = now - chrono::Duration::days(trash_retention_days.clamp(1, 365));
+        let expired_roots: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT id, owner_id, space FROM nodes
+             WHERE in_trash = 1 AND trash_root_id = id
+               AND trashed_at IS NOT NULL AND trashed_at <= ?
+             ORDER BY trashed_at, id
+             LIMIT 500",
+        )
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(database_error)?;
+        let mut grouped: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+        for (id, owner_id, space) in expired_roots {
+            grouped.entry((owner_id, space)).or_default().push(id);
+        }
+        for ((owner_id, space), ids) in grouped {
+            let space = if space == "private" {
+                NodeSpace::Private
+            } else {
+                NodeSpace::Default
+            };
+            purged_trash_nodes += self.purge_nodes(&owner_id, space, &ids, now).await?.len() as u64;
+        }
         let mut tx = self.pool.begin().await.map_err(database_error)?;
         sqlx::query("DELETE FROM sync_snapshots WHERE expires_at<=?")
             .bind(now)
@@ -16,9 +48,11 @@ impl SqliteStore {
             expired_grants: 0,
             expired_migration_copies: 0,
             removed_versions,
+            purged_trash_nodes,
             removed_blobs: 0,
             removed_changes: 0,
             removed_events: 0,
+            removed_sync_mutations: 0,
             orphan_object_keys: Vec::new(),
             garbage_object_keys: Vec::new(),
         };
@@ -93,7 +127,22 @@ impl SqliteStore {
             .await
             .map_err(database_error)?
             .rows_affected();
+        report.removed_sync_mutations = sqlx::query(
+            "DELETE FROM sync_mutations
+             WHERE created_at < ?
+                OR device_id IN (SELECT id FROM devices WHERE status <> 'active')",
+        )
+        .bind(now - chrono::Duration::days(SYNC_MUTATION_RETENTION_DAYS))
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?
+        .rows_affected();
         sqlx::query("DELETE FROM device_pairings WHERE expires_at <= ? OR consumed_at IS NOT NULL")
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+        sqlx::query("DELETE FROM backup_object_pins WHERE expires_at <= ?")
             .bind(now)
             .execute(&mut *tx)
             .await
@@ -116,9 +165,16 @@ impl SqliteStore {
         let zero_refs = sqlx::query(
             "SELECT id, storage_id, storage_key FROM blobs
              WHERE ref_count = 0 AND created_at <= ? AND state IN ('active', 'deleting')
+               AND NOT EXISTS (
+                   SELECT 1 FROM backup_object_pins p
+                   WHERE p.storage_id = blobs.storage_id
+                     AND p.storage_key = blobs.storage_key
+                     AND p.expires_at > ?
+               )
              LIMIT 500",
         )
         .bind(grace)
+        .bind(now)
         .fetch_all(&mut *tx)
         .await
         .map_err(database_error)?;
@@ -152,9 +208,16 @@ impl SqliteStore {
                    SELECT 1 FROM user_avatars a
                    WHERE a.storage_id = q.storage_id AND a.storage_key = q.storage_key
                )
+               AND NOT EXISTS (
+                   SELECT 1 FROM backup_object_pins p
+                   WHERE p.storage_id = q.storage_id
+                     AND p.storage_key = q.storage_key
+                     AND p.expires_at > ?
+               )
              ORDER BY q.available_at, q.storage_id, q.storage_key
              LIMIT 500",
         )
+        .bind(now)
         .bind(now)
         .fetch_all(&mut *tx)
         .await

@@ -2,6 +2,7 @@ import { t } from '@/i18n'
 import {
   ArrowSquareOut,
   ArrowsClockwise,
+  ClockCounterClockwise,
   Copy,
   ImageSquare,
   LinkSimple,
@@ -12,6 +13,7 @@ import { useEffect, useRef, useState } from 'react'
 import { api, uploadImagebedImage } from '@/api'
 import { EmptyState } from '@/components/EmptyState'
 import { Modal } from '@/components/Modal'
+import { NodeVersionHistoryModal } from '@/components/NodeVersionHistoryModal'
 import { Surface, ToolbarActions, ToolbarCard, ToolbarRow, ViewShell } from '@/components/Workspace'
 import {
   AlertDialog,
@@ -58,6 +60,7 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
   const [uploading, setUploading] = useState<UploadStatus | null>(null)
   const [preview, setPreview] = useState<ImagebedImageView | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<ImagebedImageView | null>(null)
+  const [versionTarget, setVersionTarget] = useState<{ id: string; name: string } | null>(null)
   const [deleting, setDeleting] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
 
@@ -289,6 +292,11 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
                         <ContextMenuItem onSelect={() => setPreview(image)}>
                           <ImageSquare data-icon="inline-start" />
                           {[' ', t('imagebed.viewImage'), ' ']}</ContextMenuItem>
+                        <ContextMenuItem
+                          onSelect={() => setVersionTarget({ id: image.node_id, name: image.name })}
+                        >
+                          <ClockCounterClockwise data-icon="inline-start" />
+                          {[' ', t('files.versions'), ' ']}</ContextMenuItem>
                         <ContextMenuItem onSelect={() => void copyText(image.url, t('imagebed.shortLink'))}>
                           <LinkSimple data-icon="inline-start" />
                           {[' ', t('imagebed.copyShortLink'), ' ']}</ContextMenuItem>
@@ -324,8 +332,22 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
         onOpenAutoFocus={(event) => event.preventDefault()}
         onClose={() => setPreview(null)}
         footer={(
-          <Button autoFocus onClick={() => setPreview(null)}>
-            {[' ', t('imagebed.done'), ' ']}</Button>
+          <div className="flex items-center gap-2">
+            {preview && (
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setVersionTarget({ id: preview.node_id, name: preview.name })
+                  setPreview(null)
+                }}
+              >
+                <ClockCounterClockwise data-icon="inline-start" />
+                {[' ', t('files.versions'), ' ']}
+              </Button>
+            )}
+            <Button autoFocus onClick={() => setPreview(null)}>
+              {[' ', t('imagebed.done'), ' ']}</Button>
+          </div>
         )}
       >
         {preview && (
@@ -402,6 +424,13 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      <NodeVersionHistoryModal
+        target={versionTarget}
+        notify={notify}
+        onClose={() => setVersionTarget(null)}
+        onChanged={() => void loadImages(false)}
+      />
     </ViewShell>
   )
 }

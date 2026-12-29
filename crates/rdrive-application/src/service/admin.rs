@@ -3,7 +3,8 @@ use super::*;
 impl DriveService {
     pub async fn cleanup(&self) -> Result<CleanupReport, AppError> {
         self.reload_storage_settings().await?;
-        let mut report = self.store.cleanup(self.clock.now()).await?;
+        let retention_days = self.site_settings().await?.trash_retention_days;
+        let mut report = self.store.cleanup(self.clock.now(), retention_days).await?;
         let locators = report.orphan_object_keys.clone();
         let mut deleted = Vec::with_capacity(locators.len());
         for locator in &locators {

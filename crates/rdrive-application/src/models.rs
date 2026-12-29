@@ -15,6 +15,7 @@ pub struct SiteOverrides {
     pub max_part_size: Option<i64>,
     pub max_imagebed_bytes: Option<i64>,
     pub max_media_bytes: Option<i64>,
+    pub trash_retention_days: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -24,6 +25,7 @@ pub struct SiteSettingsUpdate {
     pub default_chunk_size: Option<i64>,
     pub max_part_size: Option<i64>,
     pub max_media_bytes: Option<i64>,
+    pub trash_retention_days: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +44,7 @@ pub struct SiteSettings {
     pub max_imagebed_bytes: i64,
     pub max_avatar_bytes: i64,
     pub max_media_bytes: i64,
+    pub trash_retention_days: i64,
 }
 
 impl SiteOverrides {
@@ -57,6 +60,7 @@ impl SiteOverrides {
             max_imagebed_bytes: self.max_imagebed_bytes.unwrap_or(config.max_imagebed_bytes),
             max_avatar_bytes: config.max_avatar_bytes,
             max_media_bytes: self.max_media_bytes.unwrap_or_default(),
+            trash_retention_days: self.trash_retention_days.unwrap_or(7),
         }
     }
 
@@ -66,6 +70,7 @@ impl SiteOverrides {
             default_chunk_size: self.default_chunk_size,
             max_part_size: self.max_part_size,
             max_media_bytes: self.max_media_bytes,
+            trash_retention_days: self.trash_retention_days,
         }
     }
 }
@@ -89,6 +94,14 @@ impl SiteSettingsUpdate {
         }
         if self.max_media_bytes.is_some_and(|limit| limit < 0) {
             return Err(AppError::BadRequest("媒体上传上限不能为负数".into()));
+        }
+        if self
+            .trash_retention_days
+            .is_some_and(|days| !(1..=365).contains(&days))
+        {
+            return Err(AppError::BadRequest(
+                "回收站保留天数必须在 1 到 365 天之间".into(),
+            ));
         }
         Ok(())
     }
@@ -769,9 +782,11 @@ pub struct CleanupReport {
     pub expired_grants: u64,
     pub expired_migration_copies: u64,
     pub removed_versions: u64,
+    pub purged_trash_nodes: u64,
     pub removed_blobs: u64,
     pub removed_changes: u64,
     pub removed_events: u64,
+    pub removed_sync_mutations: u64,
     pub orphan_object_keys: Vec<BlobLocator>,
     #[serde(skip)]
     pub garbage_object_keys: Vec<BlobLocator>,
@@ -878,9 +893,94 @@ pub struct StorageMigrationReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct StorageMigrationJob {
+    pub id: String,
+    pub target_storage_id: String,
+    pub state: String,
+    pub total_objects: i64,
+    pub processed_objects: i64,
+    pub migrated_objects: i64,
+    pub migrated_bytes: i64,
+    pub skipped_objects: i64,
+    pub failed_objects: i64,
+    pub cancel_requested: bool,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+    pub failures: Vec<StorageIssue>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StorageMigrationItem {
+    pub job_id: String,
+    pub object_kind: StorageObjectKind,
+    pub object_id: String,
+    pub storage_id: String,
+    pub storage_key: String,
+    pub size_bytes: i64,
+    pub checksum_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct MediaRebuildReport {
     pub queued_assets: i64,
     pub removed_derivatives: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupDestination {
+    #[default]
+    Local,
+    S3,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupRemoteSettings {
+    pub endpoint: String,
+    #[serde(default)]
+    pub region: String,
+    pub bucket: String,
+    #[serde(default)]
+    pub prefix: String,
+    pub access_key: String,
+    pub secret_key: String,
+}
+
+impl std::fmt::Debug for BackupRemoteSettings {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BackupRemoteSettings")
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("access_key", &"<redacted>")
+            .field("secret_key", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupRemoteSettingsView {
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub prefix: String,
+    pub access_key: String,
+    pub secret_key_configured: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupSettingsView {
+    pub enabled: bool,
+    pub interval_hours: u32,
+    pub retention_count: u32,
+    pub destination: BackupDestination,
+    pub local_directory: Option<String>,
+    pub s3: Option<BackupRemoteSettingsView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -888,6 +988,12 @@ pub struct BackupSettings {
     pub enabled: bool,
     pub interval_hours: u32,
     pub retention_count: u32,
+    #[serde(default)]
+    pub destination: BackupDestination,
+    #[serde(default)]
+    pub local_directory: Option<String>,
+    #[serde(default)]
+    pub s3: Option<BackupRemoteSettings>,
 }
 
 impl Default for BackupSettings {
@@ -896,6 +1002,29 @@ impl Default for BackupSettings {
             enabled: false,
             interval_hours: 24,
             retention_count: 7,
+            destination: BackupDestination::Local,
+            local_directory: None,
+            s3: None,
+        }
+    }
+}
+
+impl BackupSettings {
+    pub fn view(&self) -> BackupSettingsView {
+        BackupSettingsView {
+            enabled: self.enabled,
+            interval_hours: self.interval_hours,
+            retention_count: self.retention_count,
+            destination: self.destination,
+            local_directory: self.local_directory.clone(),
+            s3: self.s3.as_ref().map(|settings| BackupRemoteSettingsView {
+                endpoint: settings.endpoint.clone(),
+                region: settings.region.clone(),
+                bucket: settings.bucket.clone(),
+                prefix: settings.prefix.clone(),
+                access_key: settings.access_key.clone(),
+                secret_key_configured: !settings.secret_key.trim().is_empty(),
+            }),
         }
     }
 }
@@ -977,9 +1106,11 @@ impl From<&BackupManifest> for BackupSummary {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BackupStatusView {
-    pub settings: BackupSettings,
+    pub settings: BackupSettingsView,
     pub directory: String,
+    pub default_directory: String,
     pub runtime: BackupRuntimeState,
+    pub scan_error: Option<String>,
     pub backups: Vec<BackupSummary>,
 }
 
@@ -1218,6 +1349,14 @@ pub struct MediaMapCluster {
     pub cover: MediaAsset,
 }
 
+#[derive(Debug, Clone)]
+pub struct MediaMapPoint {
+    pub asset_id: String,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub captured_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MediaStackGroup {
     pub id: String,
@@ -1319,6 +1458,18 @@ pub struct LocatedNode {
     pub node: Node,
     pub path: String,
     pub favorited: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct NodeCursorPage {
+    pub items: Vec<Node>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LocatedNodePage {
+    pub items: Vec<LocatedNode>,
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
