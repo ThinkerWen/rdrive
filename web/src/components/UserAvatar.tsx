@@ -1,3 +1,4 @@
+import { t } from '@/i18n'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { cn } from '@/lib/utils'
 import type { User } from '@/types'
@@ -16,7 +17,7 @@ export function userAvatarUrl(user: Pick<User, 'avatar_updated_at'>): string | u
 export function UserAvatar({ user, size = 'default', className }: UserAvatarProps) {
   return (
     <Avatar size={size} className={cn(className)}>
-      <AvatarImage src={userAvatarUrl(user)} alt={`${user.username} 的头像`} />
+      <AvatarImage src={userAvatarUrl(user)} alt={t('common.avatar', [user.username])} />
       <AvatarFallback className="bg-accent text-xs font-semibold text-accent-foreground">
         {user.username.slice(0, 1).toUpperCase() || 'R'}
       </AvatarFallback>

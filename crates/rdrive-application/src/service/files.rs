@@ -1,0 +1,309 @@
+use super::*;
+
+impl DriveService {
+    pub async fn list_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        parent_id: Option<&str>,
+        kind: Option<NodeKind>,
+        query: Option<&str>,
+    ) -> Result<Vec<Node>, AppError> {
+        let mut nodes = self
+            .store
+            .list_nodes(owner_id, space, parent_id, kind, query, false, None)
+            .await?;
+        nodes.retain(|node| !node.name.starts_with('.'));
+        Ok(nodes)
+    }
+
+    pub async fn nodes_page(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        parent_id: Option<&str>,
+        kind: Option<NodeKind>,
+        query: Option<&str>,
+        mut page: crate::DirectoryPage,
+    ) -> Result<crate::DirectoryResult, AppError> {
+        page.limit = page.limit.clamp(1, 500);
+        let mut items = self
+            .store
+            .list_nodes(
+                owner_id,
+                space,
+                parent_id,
+                kind.clone(),
+                query,
+                false,
+                Some(&page),
+            )
+            .await?;
+        let has_more = items.len() > page.limit as usize;
+        items.truncate(page.limit as usize);
+        let next_cursor = if has_more {
+            let node = items.last().expect("positive page size");
+            let key = match page.sort.as_str() {
+                "created_at" => node
+                    .created_at
+                    .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+                "updated_at" => node
+                    .updated_at
+                    .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+                "size" => node.size_bytes.to_string(),
+                _ => rdrive_domain::name_key(&node.name),
+            };
+            let scope = format!(
+                "{:?}",
+                (
+                    owner_id,
+                    space,
+                    parent_id,
+                    kind,
+                    query,
+                    &page.sort,
+                    page.descending
+                )
+            );
+            let data = serde_json::json!([
+                hex::encode(Sha256::digest(scope)),
+                i64::from(node.kind == NodeKind::File),
+                key,
+                node.id
+            ]);
+            Some(format!("v1.{}", hex::encode(data.to_string())))
+        } else {
+            None
+        };
+        Ok(crate::DirectoryResult {
+            items,
+            has_more,
+            next_cursor,
+        })
+    }
+
+    pub async fn list_snippets(&self, owner_id: &str) -> Result<Vec<Node>, AppError> {
+        let mut nodes = self
+            .store
+            .list_nodes(
+                owner_id,
+                NodeSpace::Default,
+                None,
+                Some(NodeKind::File),
+                None,
+                true,
+                None,
+            )
+            .await?;
+        nodes.retain(|node| !node.name.starts_with('.'));
+        Ok(nodes)
+    }
+
+    pub async fn get_node(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+    ) -> Result<Node, AppError> {
+        let node = self
+            .store
+            .get_node(owner_id, node_id, false)
+            .await?
+            .ok_or_else(|| AppError::NotFound("节点不存在".to_string()))?;
+        if node.space != space {
+            return Err(AppError::NotFound("节点不存在".to_string()));
+        }
+        Ok(node)
+    }
+
+    pub async fn create_folder(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        parent_id: Option<&str>,
+        name: &str,
+    ) -> Result<Node, AppError> {
+        self.store
+            .create_folder(
+                owner_id,
+                space,
+                &new_id(),
+                parent_id,
+                &clean_name(name),
+                self.clock.now(),
+            )
+            .await
+    }
+
+    pub async fn update_node(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        name: Option<&str>,
+        parent_id: Option<Option<&str>>,
+    ) -> Result<Node, AppError> {
+        if name.is_none() && parent_id.is_none() {
+            return self.get_node(owner_id, space, node_id).await;
+        }
+        self.store
+            .update_node(owner_id, space, node_id, name, parent_id, self.clock.now())
+            .await
+    }
+
+    pub async fn rename_node(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        name: &str,
+    ) -> Result<Node, AppError> {
+        self.update_node(owner_id, space, node_id, Some(name), None)
+            .await
+    }
+
+    pub async fn move_node(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        parent_id: Option<&str>,
+    ) -> Result<Node, AppError> {
+        self.update_node(owner_id, space, node_id, None, Some(parent_id))
+            .await
+    }
+
+    pub async fn trash_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_ids: &[String],
+    ) -> Result<Vec<Node>, AppError> {
+        if node_ids.is_empty() {
+            return Err(AppError::BadRequest("至少选择一个节点".to_string()));
+        }
+        self.store
+            .trash_nodes(owner_id, space, node_ids, self.clock.now())
+            .await
+    }
+
+    pub async fn list_trash(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+    ) -> Result<Vec<Node>, AppError> {
+        self.store.list_trash(owner_id, space).await
+    }
+
+    pub async fn restore_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_ids: &[String],
+    ) -> Result<Vec<Node>, AppError> {
+        if node_ids.is_empty() {
+            return Err(AppError::BadRequest("至少选择一个节点".to_string()));
+        }
+        self.store
+            .restore_nodes(owner_id, space, node_ids, self.clock.now())
+            .await
+    }
+
+    pub async fn purge_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_ids: &[String],
+    ) -> Result<Vec<String>, AppError> {
+        if node_ids.is_empty() {
+            return Err(AppError::BadRequest("至少选择一个节点".to_string()));
+        }
+        self.store
+            .purge_nodes(owner_id, space, node_ids, self.clock.now())
+            .await
+    }
+
+    pub async fn open_file(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        range: Option<(u64, Option<u64>)>,
+    ) -> Result<OpenedFile, AppError> {
+        let file = self
+            .store
+            .get_file_info(owner_id, node_id, false)
+            .await?
+            .ok_or_else(|| AppError::NotFound("文件不存在".to_string()))?;
+        if file.node.space != space {
+            return Err(AppError::NotFound("文件不存在".to_string()));
+        }
+        self.open_blob_file(file, range).await
+    }
+
+    pub(crate) async fn open_blob_file(
+        &self,
+        file: rdrive_domain::FileInfo,
+        range: Option<(u64, Option<u64>)>,
+    ) -> Result<OpenedFile, AppError> {
+        let size = u64::try_from(file.blob.size_bytes)
+            .map_err(|_| AppError::Internal("对象大小无效".to_string()))?;
+        let (start, end) = resolve_range(range, size)?;
+        let len = end.saturating_sub(start);
+        let reader = self.blobs.open(&file.blob.locator(), start, len).await?;
+        Ok(OpenedFile {
+            content_type: file.node.mime_type.clone(),
+            node: file.node,
+            range_start: start,
+            range_len: len,
+            total_size: size,
+            reader,
+        })
+    }
+
+    pub async fn open_derivative(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        profile: &str,
+        range: Option<(u64, Option<u64>)>,
+    ) -> Result<OpenedFile, AppError> {
+        if !matches!(
+            profile,
+            "preview_web" | "thumb_sm" | "thumb_md" | "motion_preview" | "motion_poster"
+        ) {
+            return Err(AppError::BadRequest("未知的派生资源类型".to_string()));
+        }
+        let file = self
+            .store
+            .get_file_info(owner_id, node_id, false)
+            .await?
+            .ok_or_else(|| AppError::NotFound("文件不存在".to_string()))?;
+        if file.node.space != space {
+            return Err(AppError::NotFound("文件不存在".to_string()));
+        }
+        let derivative = self
+            .store
+            .get_derivative(owner_id, space, node_id, profile)
+            .await?
+            .ok_or_else(|| AppError::NotFound("派生资源尚未生成".to_string()))?;
+        let size = u64::try_from(derivative.size_bytes)
+            .map_err(|_| AppError::Internal("派生对象大小无效".to_string()))?;
+        let (start, end) = resolve_range(range, size)?;
+        let len = end.saturating_sub(start);
+        let locator = BlobLocator::new(
+            derivative.storage_id.clone(),
+            derivative.storage_key.clone(),
+        );
+        let reader = self.blobs.open(&locator, start, len).await?;
+        Ok(OpenedFile {
+            content_type: derivative.mime_type,
+            node: file.node,
+            range_start: start,
+            range_len: len,
+            total_size: size,
+            reader,
+        })
+    }
+}

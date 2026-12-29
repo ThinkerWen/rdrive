@@ -1,0 +1,14 @@
+pub(crate) mod admin;
+pub(crate) mod auth;
+pub(crate) mod collections;
+pub(crate) mod devices;
+pub(crate) mod documents;
+pub(crate) mod events;
+pub(crate) mod files;
+pub(crate) mod media;
+pub(crate) mod prelude;
+pub(crate) mod sharing;
+pub(crate) mod site;
+pub(crate) mod sync;
+pub(crate) mod uploads;
+pub(crate) mod vault;

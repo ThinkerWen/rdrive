@@ -21,24 +21,24 @@ export function formatDate(value: string | null | undefined): string {
 }
 
 export function relativeTime(value: string | null | undefined): string {
-  if (!value) return t('从未')
+  if (!value) return t('common.never')
   const seconds = Math.floor((Date.now() - new Date(value).getTime()) / 1000)
-  if (seconds < 60) return t('刚刚')
-  if (seconds < 3600) return t('{0} 分钟前', [Math.floor(seconds / 60)])
-  if (seconds < 86400) return t('{0} 小时前', [Math.floor(seconds / 3600)])
-  return t('{0} 天前', [Math.floor(seconds / 86400)])
+  if (seconds < 60) return t('common.justNow')
+  if (seconds < 3600) return t('common.minutesAgo', [Math.floor(seconds / 60)])
+  if (seconds < 86400) return t('common.hoursAgo', [Math.floor(seconds / 3600)])
+  return t('common.daysAgo', [Math.floor(seconds / 86400)])
 }
 
 export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : '操作失败，请稍后重试'
+  return error instanceof Error ? error.message : t('common.somethingWentWrongPleaseTryAgain')
 }
 
 export function uploadSuccessMessage(
   result: UploadFinalizeResult,
   completedMessage: string,
 ): string {
-  if (result.overwritten) return `${result.node.name} 已覆盖原文件`
-  if (result.renamed) return `${result.node.name} 已保存（同名已自动重命名）`
-  if (result.blob_reused) return `${result.node.name} 已保存，已引用云端已有文件`
+  if (result.overwritten) return t('common.replacedTheOriginalFile', [result.node.name])
+  if (result.renamed) return t('common.savedWithANewName', [result.node.name])
+  if (result.blob_reused) return t('common.savedByReferencingAnExistingCloudFile', [result.node.name])
   return completedMessage
 }

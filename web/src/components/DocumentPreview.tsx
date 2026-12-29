@@ -1,3 +1,4 @@
+import { t } from '@/i18n'
 import { Check, Copy, FileText } from '@phosphor-icons/react'
 import hljs from 'highlight.js/lib/core'
 import bash from 'highlight.js/lib/languages/bash'
@@ -153,21 +154,21 @@ function CodeBlock({ code, language }: { code: string; language?: string }) {
         <span className="rdrive-code-language">{label}</span>
         <div className="flex items-center gap-2">
           {highlighted.limited && (
-            <span className="text-[11px] text-muted-foreground">内容较长，已关闭着色</span>
+            <span className="text-[11px] text-muted-foreground">{t('files.syntaxHighlightingDisabledForLongContent')}</span>
           )}
           <Button
             type="button"
             size="xs"
             variant="ghost"
             onClick={() => void copy()}
-            aria-label="复制代码"
+            aria-label={t('files.copyCode')}
           >
             {copied ? (
               <Check data-icon="inline-start" />
             ) : (
               <Copy data-icon="inline-start" />
             )}
-            {copied ? '已复制' : '复制'}
+            {copied ? t('files.copied') : t('files.copy')}
           </Button>
         </div>
       </div>
@@ -363,9 +364,9 @@ function parseCsv(input: string): ParsedCsv {
 
 function delimiterLabel(delimiter: string): string {
   if (delimiter === '\t') return 'Tab'
-  if (delimiter === ';') return '分号'
-  if (delimiter === '|') return '竖线'
-  return '逗号'
+  if (delimiter === ';') return t('files.semicolon')
+  if (delimiter === '|') return t('files.pipe')
+  return t('files.comma')
 }
 
 function CsvPreview({ content }: { content: string }) {
@@ -378,8 +379,8 @@ function CsvPreview({ content }: { content: string }) {
           <EmptyMedia variant="icon">
             <FileText />
           </EmptyMedia>
-          <EmptyTitle>CSV 没有可显示的数据</EmptyTitle>
-          <EmptyDescription>添加表头和数据行后再预览。</EmptyDescription>
+          <EmptyTitle>{t('files.noDataToDisplayInThisCsv')}</EmptyTitle>
+          <EmptyDescription>{t('files.addAHeaderAndDataRowsToPreview')}</EmptyDescription>
         </EmptyHeader>
       </Empty>
     )
@@ -390,15 +391,15 @@ function CsvPreview({ content }: { content: string }) {
   )
   const columns = Array.from(
     { length: columnCount },
-    (_, index) => header[index] ?? `列 ${index + 1}`,
+    (_, index) => header[index] ?? t('files.column', [index + 1]),
   )
   const notices = [
-    `${parsed.totalRows} 行`,
-    `${parsed.totalColumns} 列`,
-    `${delimiterLabel(parsed.delimiter)}分隔`,
-    parsed.truncatedRows ? `仅显示前 ${MAX_CSV_ROWS} 行` : '',
-    parsed.truncatedColumns ? `仅显示前 ${MAX_CSV_COLUMNS} 列` : '',
-    parsed.truncatedCells ? '超长单元格已截断' : '',
+    t('files.rows', [parsed.totalRows]),
+    t('files.columns', [parsed.totalColumns]),
+    t('files.separated', [delimiterLabel(parsed.delimiter)]),
+    parsed.truncatedRows ? t('files.showingTheFirstRows', [MAX_CSV_ROWS]) : '',
+    parsed.truncatedColumns ? t('files.showingTheFirstColumns', [MAX_CSV_COLUMNS]) : '',
+    parsed.truncatedCells ? t('files.longCellsWereTruncated') : '',
   ].filter(Boolean)
 
   return (
@@ -409,7 +410,7 @@ function CsvPreview({ content }: { content: string }) {
         ))}
       </div>
       <div className="rdrive-csv-scroll scrollbar-subtle">
-        <table aria-label="CSV 表格预览">
+        <table aria-label={t('files.csvTablePreview')}>
           <thead>
             <tr>
               <th scope="col">#</th>
@@ -444,7 +445,7 @@ export function DocumentPreview({
   name,
   language,
   mimeType,
-  emptyLabel = '文件内容为空',
+  emptyLabel = t('files.theFileIsEmpty'),
   className,
 }: DocumentPreviewProps) {
   const format = useMemo(
@@ -459,7 +460,7 @@ export function DocumentPreview({
           <EmptyMedia variant="icon">
             <FileText />
           </EmptyMedia>
-          <EmptyTitle>暂无可预览内容</EmptyTitle>
+          <EmptyTitle>{t('files.nothingToPreview')}</EmptyTitle>
           <EmptyDescription>{emptyLabel}</EmptyDescription>
         </EmptyHeader>
       </Empty>

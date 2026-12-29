@@ -498,6 +498,23 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/UploadPart" }
+  /uploads/{id}/parts:
+    get:
+      tags: [uploads]
+      summary: 查询服务端已确认的分片，用于恢复上传
+      parameters: [{ $ref: "#/components/parameters/UploadId" }]
+      responses:
+        "200":
+          description: 已接收的分片元数据，按分片编号排序
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/UploadPart" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { description: 上传会话不存在 }
+        "409": { description: 会话状态不允许续传 }
+        "410": { description: 上传会话已过期 }
   /uploads/{id}/check:
     post:
       tags: [uploads]
@@ -1690,6 +1707,29 @@ paths:
               schema: { $ref: "#/components/schemas/UploadPart" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+  /vault/uploads/{id}/parts:
+    get:
+      tags: [vault]
+      summary: 查询私密上传服务端已确认的分片
+      security:
+        - cookieAuth: []
+          vaultCookie: []
+        - bearerAuth: []
+          vaultGrant: []
+      parameters: [{ $ref: "#/components/parameters/UploadId" }]
+      responses:
+        "200":
+          description: 已接收的分片元数据，按分片编号排序
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/UploadPart" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { description: 上传会话不存在 }
+        "409": { description: 会话状态不允许续传 }
+        "410": { description: 上传会话已过期 }
   /vault/uploads/{id}/check:
     post:
       tags: [vault]

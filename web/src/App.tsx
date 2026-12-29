@@ -43,7 +43,7 @@ import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 import { connectServerEvents } from '@/lib/server-events'
-import { t, useLocale } from '@/i18n'
+import { t, useLocale, type MessageKey } from '@/i18n'
 import type {
   ImagebedSettingsView,
   StorageBackend,
@@ -78,38 +78,38 @@ type ViewKey =
 
 interface NavItem {
   key: ViewKey
-  label: string
+  label: MessageKey
   icon: Icon
-  group: '空间' | '管理与同步'
+  group: MessageKey
   nested?: boolean
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { key: 'files', label: '我的空间', icon: Folders, group: '空间' },
-  { key: 'gallery', label: '相册', icon: Images, group: '空间', nested: true },
-  { key: 'videos', label: '视频', icon: FilmStrip, group: '空间', nested: true },
-  { key: 'music', label: '音乐', icon: MusicNotes, group: '空间', nested: true },
-  { key: 'snippets', label: '文档', icon: Notebook, group: '空间', nested: true },
-  { key: 'imagebed', label: '图床', icon: ImageSquare, group: '空间', nested: true },
-  { key: 'vault', label: '私密空间', icon: LockKey, group: '空间', nested: true },
-  { key: 'shares', label: '分享', icon: ShareNetwork, group: '管理与同步' },
-  { key: 'trash', label: '回收站', icon: Trash, group: '管理与同步' },
-  { key: 'devices', label: '设备与同步', icon: Devices, group: '管理与同步' },
-  { key: 'settings', label: '设置', icon: GearSix, group: '管理与同步' },
+  { key: 'files', label: 'app.mySpace', icon: Folders, group: 'app.workspace' },
+  { key: 'gallery', label: 'app.photos', icon: Images, group: 'app.workspace', nested: true },
+  { key: 'videos', label: 'app.videos', icon: FilmStrip, group: 'app.workspace', nested: true },
+  { key: 'music', label: 'app.music', icon: MusicNotes, group: 'app.workspace', nested: true },
+  { key: 'snippets', label: 'app.documents', icon: Notebook, group: 'app.workspace', nested: true },
+  { key: 'imagebed', label: 'app.imageBed', icon: ImageSquare, group: 'app.workspace', nested: true },
+  { key: 'vault', label: 'app.vault', icon: LockKey, group: 'app.workspace', nested: true },
+  { key: 'shares', label: 'app.shares', icon: ShareNetwork, group: 'app.manageSync' },
+  { key: 'trash', label: 'app.trash', icon: Trash, group: 'app.manageSync' },
+  { key: 'devices', label: 'app.devicesSync', icon: Devices, group: 'app.manageSync' },
+  { key: 'settings', label: 'app.settings', icon: GearSix, group: 'app.manageSync' },
 ]
 
-const VIEW_TITLES: Record<ViewKey, string> = {
-  files: '我的空间',
-  gallery: '相册',
-  videos: '视频',
-  music: '音乐',
-  snippets: '文档',
-  imagebed: '图床',
-  vault: '私密空间',
-  shares: '分享',
-  trash: '回收站',
-  devices: '设备与同步',
-  settings: '设置',
+const VIEW_TITLES: Record<ViewKey, MessageKey> = {
+  files: 'app.mySpace',
+  gallery: 'app.photos',
+  videos: 'app.videos',
+  music: 'app.music',
+  snippets: 'app.documents',
+  imagebed: 'app.imageBed',
+  vault: 'app.vault',
+  shares: 'app.shares',
+  trash: 'app.trash',
+  devices: 'app.devicesSync',
+  settings: 'app.settings',
 }
 
 function workspaceRoute(path: string): { view: ViewKey; folderId: string | null } {
@@ -192,7 +192,7 @@ function WorkbenchApp() {
 
   useEffect(() => {
     if (!user) return
-    return connectServerEvents()
+    return connectServerEvents(user.id)
   }, [user?.id])
 
   useEffect(() => {
@@ -224,8 +224,7 @@ function WorkbenchApp() {
           </span>
           <span className="flex items-center gap-2">
             <Spinner />
-            正在打开 RDrive…
-          </span>
+            {[' ', t('app.openingRdrive'), ' ']}</span>
         </div>
       </div>
     )
@@ -255,7 +254,7 @@ function WorkbenchApp() {
                 v0.2
               </Badge>
             </div>
-            <IconAction label="关闭导航" className="lg:hidden" onClick={() => setSidebarOpen(false)}>
+            <IconAction label={t('app.closeNavigation')} className="lg:hidden" onClick={() => setSidebarOpen(false)}>
               <X />
             </IconAction>
           </div>
@@ -307,8 +306,7 @@ function WorkbenchApp() {
               <div className="mb-2 flex items-center justify-between text-xs">
                 <span className="flex items-center gap-1.5 font-medium text-foreground/85">
                   <HardDrives weight="duotone" size={16} />
-                  存储空间
-                </span>
+                  {[' ', t('app.storage'), ' ']}</span>
                 <span className="text-muted-foreground">{percent}%</span>
               </div>
               <Progress value={percent} className="h-1.5" />
@@ -317,8 +315,7 @@ function WorkbenchApp() {
               </p>
               {user.reserved_bytes > 0 && (
                 <p className="mt-0.5 text-[11px] text-muted-foreground">
-                  其中 {formatBytes(user.reserved_bytes)} 为上传预留
-                </p>
+                  {[' ', t('app.ofWhich'), ' ']}{formatBytes(user.reserved_bytes)} {[' ', t('app.isReservedForUploads'), ' ']}</p>
               )}
             </div>
           </div>
@@ -328,7 +325,7 @@ function WorkbenchApp() {
           <button
             type="button"
             className="fixed inset-0 z-30 bg-black/20 backdrop-blur-[2px] lg:hidden"
-            aria-label="关闭导航遮罩"
+            aria-label={t('app.closeNavigationOverlay')}
             onClick={() => setSidebarOpen(false)}
           />
         )}
@@ -336,7 +333,7 @@ function WorkbenchApp() {
         <div className="flex min-w-0 flex-1 flex-col">
           <header className="flex h-[60px] shrink-0 items-center gap-2 px-3 md:px-4">
             <IconAction
-              label="打开导航"
+              label={t('app.openNavigation')}
               size="icon"
               className="lg:hidden"
               onClick={() => setSidebarOpen(true)}
@@ -344,16 +341,16 @@ function WorkbenchApp() {
               <SidebarSimple />
             </IconAction>
             <div className="hidden min-w-0 items-center gap-1.5 text-sm sm:flex">
-              <span className="font-medium text-foreground/90">个人工作台</span>
+              <span className="font-medium text-foreground/90">{t('app.workspace2')}</span>
               <CaretRight size={12} className="text-muted-foreground" />
               <span className="text-muted-foreground">{t(VIEW_TITLES[active])}</span>
             </div>
             <div className="flex-1" />
             <div className="hidden h-8 items-center gap-2 rounded-full border border-border bg-card px-3 text-xs text-muted-foreground md:flex">
               <span className="size-1.5 rounded-full bg-success" />
-              {storageBackend === 's3' ? 'S3 对象存储' : '本地存储'}
+              {storageBackend === 's3' ? t('app.s3ObjectStorage') : t('app.localStorage')}
             </div>
-            <IconAction label={theme === 'light' ? '切换到深色模式' : '切换到浅色模式'} onClick={toggleTheme}>
+            <IconAction label={theme === 'light' ? t('app.switchToDarkMode') : t('app.switchToLightMode')} onClick={toggleTheme}>
               {theme === 'light' ? <Moon /> : <Sun />}
             </IconAction>
             <LanguageSwitch />
@@ -369,7 +366,7 @@ function WorkbenchApp() {
                   <DropdownMenuLabel className="font-normal">
                     <div className="flex flex-col gap-0.5">
                       <span className="text-sm font-medium">{user.username}</span>
-                      <span className="text-xs text-muted-foreground">所有者 · 个人工作台</span>
+                      <span className="text-xs text-muted-foreground">{t('app.ownerWorkspace')}</span>
                     </div>
                   </DropdownMenuLabel>
                 </DropdownMenuGroup>
@@ -377,25 +374,23 @@ function WorkbenchApp() {
                 <DropdownMenuGroup>
                   <DropdownMenuItem onSelect={() => navigate('/settings')}>
                     <GearSix data-icon="inline-start" />
-                    设置
-                  </DropdownMenuItem>
+                    {[' ', t('app.settings'), ' ']}</DropdownMenuItem>
                   <DropdownMenuItem onSelect={() => void logout()}>
                     <SignOut data-icon="inline-start" />
-                    退出登录
-                  </DropdownMenuItem>
+                    {[' ', t('app.signOut'), ' ']}</DropdownMenuItem>
                 </DropdownMenuGroup>
               </DropdownMenuContent>
             </DropdownMenu>
           </header>
 
           <main className="flex min-h-0 flex-1 flex-col px-2 pb-2 md:px-3 md:pb-3">
-            {active === 'files' && <FilesView folderId={folderId} onNavigateFolder={navigateFolder} notify={notify} />}
-            {active === 'gallery' && <GalleryView notify={notify} kind="photo" />}
-            {active === 'videos' && <GalleryView notify={notify} kind="video" />}
-            {active === 'music' && <GalleryView notify={notify} kind="music" />}
+            {active === 'files' && <FilesView ownerId={user.id} folderId={folderId} onNavigateFolder={navigateFolder} notify={notify} />}
+            {active === 'gallery' && <GalleryView ownerId={user.id} notify={notify} kind="photo" />}
+            {active === 'videos' && <GalleryView ownerId={user.id} notify={notify} kind="video" />}
+            {active === 'music' && <GalleryView ownerId={user.id} notify={notify} kind="music" />}
             {active === 'snippets' && <SnippetsView notify={notify} />}
             {active === 'imagebed' && imagebedEnabled && <ImagebedView notify={notify} />}
-            {active === 'vault' && <VaultView notify={notify} />}
+            {active === 'vault' && <VaultView ownerId={user.id} notify={notify} />}
             {active === 'shares' && <SharesView notify={notify} />}
             {active === 'trash' && <TrashView notify={notify} />}
             {active === 'devices' && <DevicesView notify={notify} />}

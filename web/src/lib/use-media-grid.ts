@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState, type RefObject } from 'react'
 
 const overscan = 3
 
-export function useMediaGrid(viewport: RefObject<HTMLDivElement | null>, count: number, scope: string) {
+export function useMediaGrid(viewport: RefObject<HTMLDivElement | null>, count: number, scope: string, files = false) {
   const rows = useRef<HTMLDivElement>(null)
   const [window, setWindow] = useState({ start: 0, end: 40, top: 0, bottom: 0 })
 
@@ -13,11 +13,11 @@ export function useMediaGrid(viewport: RefObject<HTMLDivElement | null>, count: 
     let frame = 0
     function measure() {
       if (!panel || !grid) return
-      const card = grid.querySelector<HTMLElement>('[data-asset-id]')
+      const card = grid.querySelector<HTMLElement>(files ? ':scope > div' : '[data-asset-id]')
       if (!card) return
       const style = getComputedStyle(grid)
       const columns = Math.max(1, style.gridTemplateColumns.split(' ').length)
-      const stride = card.getBoundingClientRect().height + parseFloat(style.rowGap)
+      const stride = card.getBoundingClientRect().height + (parseFloat(style.rowGap) || 0)
       if (!stride || !panel.clientHeight) return
       const total = Math.ceil(count / columns)
       const first = Math.max(0, Math.min(total - 1, Math.floor(panel.scrollTop / stride)) - overscan)
@@ -43,7 +43,7 @@ export function useMediaGrid(viewport: RefObject<HTMLDivElement | null>, count: 
       observer.disconnect()
       panel.removeEventListener('scroll', schedule)
     }
-  }, [viewport, count, scope])
+  }, [viewport, count, scope, files])
 
   if (window.start >= count) return { rows, start: 0, end: 40, style: {} }
   return { rows, start: window.start, end: window.end, style: { paddingTop: window.top, paddingBottom: window.bottom } }

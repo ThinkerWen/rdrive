@@ -19,6 +19,7 @@ import { useEffect, useRef, useState } from 'react'
 import { api, uploadAvatar } from '@/api'
 import { UserAvatar } from '@/components/UserAvatar'
 import { useTranslation } from '@/i18n/react'
+import type { MessageKey } from '@/i18n'
 import { Surface, ToolbarActions, ToolbarCard, ToolbarRow, ViewShell } from '@/components/Workspace'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -75,10 +76,10 @@ const EMPTY_S3: S3Draft = {
   secret_key: '',
 }
 
-const SOURCE_LABEL: Record<StorageSettingsView['source'], string> = {
-  database: '后台设置',
-  environment: '环境变量',
-  default: '默认配置',
+const SOURCE_LABEL: Record<StorageSettingsView['source'], MessageKey> = {
+  database: 'settings.adminSettings',
+  environment: 'settings.environment',
+  default: 'settings.defaults',
 }
 
 export function SettingsView({
@@ -165,7 +166,7 @@ export function SettingsView({
     if (savingImagebed || togglingImagebed) return
     const bytes = Number(imagebedSize) * 1024 * 1024
     if (imagebedSize && (!Number.isSafeInteger(bytes) || bytes <= 0)) {
-      notify('单张图片上限必须换算为正整数个字节', 'error')
+      notify(t('settings.thePerImageLimitMustConvertToAPositiveWholeNumberOfBytes'), 'error')
       return
     }
     setSavingImagebed(true)
@@ -175,7 +176,7 @@ export function SettingsView({
         max_imagebed_bytes: imagebedSize ? bytes : null,
       })
       applyImagebed(result)
-      notify('图床设置已保存')
+      notify(t('settings.imageBedSettingsSaved'))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     } finally {
@@ -210,7 +211,7 @@ export function SettingsView({
       })
       applySettings(result)
       onStorageChanged?.(result)
-      notify(backend === 's3' ? '存储设置已保存，新对象将写入 S3' : '存储设置已保存，新对象将写入本地磁盘')
+      notify(backend === 's3' ? t('settings.storageSettingsSavedNewObjectsWillBeWrittenToS3') : t('settings.storageSettingsSavedNewObjectsWillBeWrittenToTheLocalDisk'))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     } finally {
@@ -232,7 +233,7 @@ export function SettingsView({
       )
       setImagebedPassword('')
       setResetImagebed(false)
-      notify('图床授权已更新，旧 Token 已立即失效')
+      notify(t('settings.imageBedAuthorizationUpdatedAndTheOldTokenRevoked'))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     } finally {
@@ -251,7 +252,7 @@ export function SettingsView({
         setResetImagebed(false)
         setImagebedPassword('')
       }
-      notify(result.enabled ? '图床功能已开启' : '图床功能已关闭')
+      notify(result.enabled ? t('settings.imageBedEnabled') : t('settings.imageBedDisabled'))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     } finally {
@@ -262,22 +263,22 @@ export function SettingsView({
   async function copyText(value: string, label: string) {
     try {
       await navigator.clipboard.writeText(value)
-      notify(`${label}已复制`)
+      notify(t('settings.copied', [label]))
     } catch {
-      notify('浏览器不允许访问剪贴板，请手动复制', 'error')
+      notify(t('settings.theBrowserBlockedClipboardAccessCopyItManually'), 'error')
     }
   }
 
   async function changeAvatar(file: File) {
     if (!['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(file.type)) {
-      notify('仅支持 PNG、JPEG、GIF 与 WebP 图片', 'error')
+      notify(t('settings.onlyPngJpegGifAndWebpImagesAreSupported'), 'error')
       return
     }
     setAvatarBusy(true)
     try {
       const result = await uploadAvatar(file)
       onUserUpdated(result.user)
-      notify('头像已更新')
+      notify(t('settings.avatarUpdated'))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     } finally {
@@ -291,7 +292,7 @@ export function SettingsView({
     try {
       const result = await api.delete<{ user: User }>('/auth/avatar')
       onUserUpdated(result.user)
-      notify('头像已移除')
+      notify(t('settings.avatarRemoved'))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     } finally {
@@ -318,8 +319,8 @@ export function SettingsView({
           <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-accent text-accent-foreground">
             <GearSix weight="fill" size={18} />
           </span>
-          <h1 className="shrink-0 text-sm font-semibold">设置</h1>
-          <span className="truncate text-xs text-muted-foreground">账户、站点与存储</span>
+          <h1 className="shrink-0 text-sm font-semibold">{t('settings.settings')}</h1>
+          <span className="truncate text-xs text-muted-foreground">{t('settings.accountSiteAndStorage')}</span>
         </ToolbarCard>
         <ToolbarActions>
           <Button
@@ -333,7 +334,7 @@ export function SettingsView({
             disabled={loading || saving || savingSite || savingImagebed || togglingImagebed}
           >
             <ArrowsClockwise data-icon="inline-start" />
-            <span className="hidden sm:inline">刷新</span>
+            <span className="hidden sm:inline">{t('settings.refresh')}</span>
           </Button>
         </ToolbarActions>
       </ToolbarRow>
@@ -364,9 +365,8 @@ export function SettingsView({
                   <CardHeader>
                     <CardTitle className="flex items-center gap-2">
                       <UserCircle weight="duotone" />
-                      个人资料
-                    </CardTitle>
-                    <CardDescription>头像仅用于账户展示，不会出现在云盘文件中。</CardDescription>
+                      {[' ', t('settings.profile'), ' ']}</CardTitle>
+                    <CardDescription>{t('settings.yourAvatarIsShownOnlyOnYourAccountAndNeverAppearsInCloudFiles')}</CardDescription>
                   </CardHeader>
                   <CardContent>
                     <div className="flex flex-wrap items-center gap-4">
@@ -374,8 +374,7 @@ export function SettingsView({
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-base font-semibold">{user.username}</div>
                         <div className="mt-1 text-xs text-muted-foreground">
-                          所有者 · 个人工作台
-                        </div>
+                          {[' ', t('settings.ownerWorkspace'), ' ']}</div>
                       </div>
                       <div className="flex items-center gap-2">
                         {user.avatar_updated_at && (
@@ -387,7 +386,7 @@ export function SettingsView({
                             onClick={() => void removeAvatar()}
                           >
                             <Trash data-icon="inline-start" />
-                            <span className="hidden sm:inline">移除</span>
+                            <span className="hidden sm:inline">{t('settings.remove')}</span>
                           </Button>
                         )}
                         <Button
@@ -402,8 +401,7 @@ export function SettingsView({
                           ) : (
                             <Camera data-icon="inline-start" />
                           )}
-                          更换头像
-                        </Button>
+                          {[' ', t('settings.changeAvatar'), ' ']}</Button>
                         <input
                           ref={avatarInputRef}
                           type="file"
@@ -435,14 +433,12 @@ export function SettingsView({
                       <div className="flex flex-col gap-1">
                         <CardTitle className="flex items-center gap-2">
                           <HardDrives weight="duotone" />
-                          存储后端
-                        </CardTitle>
+                          {[' ', t('settings.storageBackend'), ' ']}</CardTitle>
                         <CardDescription>
-                          决定新上传文件、文档和媒体派生对象的写入位置，已有对象继续按原位置读取。
-                        </CardDescription>
+                          {[' ', t('settings.chooseWhereNewFilesDocumentsAndDerivedMediaObjectsAreWritten'), ' ']}</CardDescription>
                       </div>
                       <Badge variant="secondary">
-                        {backend === 's3' ? 'S3 兼容存储' : '本地磁盘'}
+                        {backend === 's3' ? t('settings.s3CompatibleStorage') : t('settings.localDisk')}
                       </Badge>
                     </div>
                   </CardHeader>
@@ -455,26 +451,22 @@ export function SettingsView({
                         if (value === 'local' || value === 's3') setBackend(value)
                       }}
                       className="w-full sm:w-fit"
-                      aria-label="选择存储后端"
+                      aria-label={t('settings.chooseStorageBackend')}
                     >
                       <ToggleGroupItem value="local" className="flex-1 gap-2 px-4 sm:flex-none">
                         <HardDrives />
-                        本地磁盘
-                      </ToggleGroupItem>
+                        {[' ', t('settings.localDisk'), ' ']}</ToggleGroupItem>
                       <ToggleGroupItem value="s3" className="flex-1 gap-2 px-4 sm:flex-none">
                         <CloudArrowUp />
-                        S3 兼容存储
-                      </ToggleGroupItem>
+                        {[' ', t('settings.s3CompatibleStorage'), ' ']}</ToggleGroupItem>
                     </ToggleGroup>
 
                     {backend === 'local' ? (
                       <Alert>
                         <HardDrives />
-                        <AlertTitle>使用服务器本地磁盘</AlertTitle>
+                        <AlertTitle>{t('settings.useTheServerLocalDisk')}</AlertTitle>
                         <AlertDescription>
-                          新对象写入 RDRIVE_STORAGE_PATH 对应的数据目录。如果此前使用过 S3，已有 S3
-                          对象仍会按记录的后端继续读取，不会被自动搬迁。
-                        </AlertDescription>
+                          {[' ', t('settings.newObjectsAreWrittenToTheDataDirectoryConfiguredByRdriveStorage'), ' ']}</AlertDescription>
                       </Alert>
                     ) : (
                       <form
@@ -488,11 +480,9 @@ export function SettingsView({
                         {locationLocked && (
                           <Alert>
                             <LockKey />
-                            <AlertTitle>已有 S3 对象，存储位置已锁定</AlertTitle>
+                            <AlertTitle>{t('settings.s3ObjectsAlreadyExistStorageLocationIsLocked')}</AlertTitle>
                             <AlertDescription>
-                              可以修改 Region 或轮换 Access Key / Secret Key；Endpoint、Bucket 与
-                              Prefix 暂不支持直接更换，避免已有对象失去关联。
-                            </AlertDescription>
+                              {[' ', t('settings.youCanChangeTheRegionOrRotateTheAccessAndSecretKeysEndpoint'), ' ']}</AlertDescription>
                           </Alert>
                         )}
                         <FieldGroup className="grid gap-5 sm:grid-cols-2">
@@ -507,8 +497,7 @@ export function SettingsView({
                               onChange={(event) => updateS3('endpoint', event.target.value)}
                             />
                             <FieldDescription>
-                              支持 S3 兼容服务，例如 RustFS、MinIO、AWS S3 或兼容网关。
-                            </FieldDescription>
+                              {[' ', t('settings.supportsS3CompatibleServicesSuchAsRustfsMinioAwsS3AndCompatible'), ' ']}</FieldDescription>
                           </Field>
                           <Field>
                             <FieldLabel htmlFor="s3-region">Region</FieldLabel>
@@ -530,7 +519,7 @@ export function SettingsView({
                               autoComplete="off"
                               onChange={(event) => updateS3('bucket', event.target.value)}
                             />
-                            <FieldDescription>Bucket 需要预先创建。</FieldDescription>
+                            <FieldDescription>{t('settings.theBucketMustBeCreatedInAdvance')}</FieldDescription>
                           </Field>
                           <Field>
                             <FieldLabel htmlFor="s3-prefix">Prefix</FieldLabel>
@@ -561,32 +550,28 @@ export function SettingsView({
                               value={s3.secret_key}
                               placeholder={
                                 settings.s3?.secret_key_configured
-                                  ? '已保存，留空表示保持不变'
-                                  : '请输入 Secret Key'
+                                  ? t('settings.savedLeaveBlankToKeepUnchanged')
+                                  : t('settings.enterTheSecretKey')
                               }
                               autoComplete="new-password"
                               onChange={(event) => updateS3('secret_key', event.target.value)}
                             />
                             <FieldDescription>
-                              密钥不会回传到浏览器；保存后仅显示“已配置”状态。
-                            </FieldDescription>
+                              {[' ', t('settings.secretsAreNeverSentBackToTheBrowserOnlyAConfiguredStatusIsShown'), ' ']}</FieldDescription>
                           </Field>
                         </FieldGroup>
                         <Alert>
                           <WarningCircle />
-                          <AlertTitle>当前为服务端代理模式</AlertTitle>
+                          <AlertTitle>{t('settings.serverProxyMode')}</AlertTitle>
                           <AlertDescription>
-                            上传和读取经由 rdrive 服务端转发到 S3，暂不包含预签名直传与自动迁移；
-                            rdrive 与 rdrive-worker 会共同读取这里保存的配置。
-                          </AlertDescription>
+                            {[' ', t('settings.uploadsAndReadsAreProxiedThroughTheRdriveServerToS3Presigned'), ' ']}</AlertDescription>
                         </Alert>
                       </form>
                     )}
                   </CardContent>
                   <CardFooter className="flex-wrap justify-between gap-3">
                     <span className="text-xs text-muted-foreground">
-                      保存后立即对后续写入生效，无需重启服务。
-                    </span>
+                      {[' ', t('settings.changesApplyToSubsequentWritesImmediatelyWithoutRestartingThe'), ' ']}</span>
                     <div className="flex items-center gap-2">
                       <Button
                         type="button"
@@ -595,16 +580,14 @@ export function SettingsView({
                         onClick={() => void loadSettings(false)}
                         disabled={saving}
                       >
-                        还原
-                      </Button>
+                        {[' ', t('settings.restore'), ' ']}</Button>
                       <Button type="button" size="sm" onClick={() => void save()} disabled={!canSave}>
                         {saving ? (
                           <Spinner data-icon="inline-start" />
                         ) : (
                           <FloppyDisk data-icon="inline-start" />
                         )}
-                        保存设置
-                      </Button>
+                        {[' ', t('settings.saveSettings'), ' ']}</Button>
                     </div>
                   </CardFooter>
                 </Card>
@@ -615,12 +598,10 @@ export function SettingsView({
                       <div className="flex flex-wrap items-center justify-between gap-3">
                         <CardTitle className="flex items-center gap-2">
                           <ImageSquare weight="duotone" />
-                          图床
-                        </CardTitle>
+                          {[' ', t('settings.imageBed'), ' ']}</CardTitle>
                         <div className="flex items-center gap-2">
                           <span id="imagebed-switch-label" className="text-sm text-muted-foreground">
-                            启用图床功能
-                          </span>
+                            {[' ', t('settings.enableImageBed'), ' ']}</span>
                           {togglingImagebed && <Spinner />}
                           <Switch
                             checked={imagebed.enabled}
@@ -638,24 +619,23 @@ export function SettingsView({
                       }}>
                         <div className="grid gap-4 sm:grid-cols-2">
                           <Field>
-                            <FieldLabel htmlFor="imagebed-url">公网地址</FieldLabel>
+                            <FieldLabel htmlFor="imagebed-url">{t('settings.publicUrl')}</FieldLabel>
                             <Input id="imagebed-url" type="url" value={imagebedUrl}
                               placeholder={imagebed.defaults.public_base_url ?? window.location.origin}
                               onChange={(event) => setImagebedUrl(event.target.value)} disabled={savingImagebed} />
                           </Field>
                           <Field>
-                            <FieldLabel htmlFor="imagebed-max-size">单张图片上限（MiB）</FieldLabel>
+                            <FieldLabel htmlFor="imagebed-max-size">{t('settings.perImageLimitMib')}</FieldLabel>
                             <Input id="imagebed-max-size" type="number" step="any" min={1 / (1024 * 1024)}
                               value={imagebedSize} placeholder={String((imagebed.defaults.max_imagebed_bytes ?? imagebed.max_upload_bytes) / (1024 * 1024))}
                               onChange={(event) => setImagebedSize(event.target.value)} disabled={savingImagebed} />
                           </Field>
                         </div>
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <FieldDescription>留空使用部署默认值。</FieldDescription>
+                          <FieldDescription>{t('settings.leaveBlankToUseTheDeploymentDefault')}</FieldDescription>
                           <Button type="submit" size="sm" disabled={savingImagebed || togglingImagebed}>
                             {savingImagebed ? <Spinner /> : <FloppyDisk data-icon="inline-start" />}
-                            保存图床设置
-                          </Button>
+                            {[' ', t('settings.saveImageBedSettings'), ' ']}</Button>
                         </div>
                       </form>
                     </CardContent>
@@ -664,8 +644,7 @@ export function SettingsView({
                       <div className="grid gap-3 sm:grid-cols-2">
                         <div className="rounded-lg border bg-muted/20 p-3">
                           <div className="mb-1.5 text-xs font-medium text-muted-foreground">
-                            原生上传 API
-                          </div>
+                            {[' ', t('settings.nativeUploadApi'), ' ']}</div>
                           <div className="flex items-center gap-2">
                             <code className="min-w-0 flex-1 break-all text-xs">
                               {imagebedUploadUrl}
@@ -674,8 +653,8 @@ export function SettingsView({
                               type="button"
                               variant="ghost"
                               size="icon-sm"
-                              aria-label="复制原生上传地址"
-                              onClick={() => void copyText(imagebedUploadUrl, '上传地址')}
+                              aria-label={t('settings.copyNativeUploadUrl')}
+                              onClick={() => void copyText(imagebedUploadUrl, t('settings.uploadUrl'))}
                             >
                               <Copy />
                             </Button>
@@ -683,8 +662,7 @@ export function SettingsView({
                         </div>
                         <div className="rounded-lg border bg-muted/20 p-3">
                           <div className="mb-1.5 text-xs font-medium text-muted-foreground">
-                            远程 PicGo 客户端地址
-                          </div>
+                            {[' ', t('settings.remotePicgoEndpoint'), ' ']}</div>
                           <div className="flex items-center gap-2">
                             <code className="min-w-0 flex-1 break-all text-xs">
                               {imagebedCompatibilityUrl}
@@ -693,9 +671,9 @@ export function SettingsView({
                               type="button"
                               variant="ghost"
                               size="icon-sm"
-                              aria-label="复制远程 PicGo 客户端地址"
+                              aria-label={t('settings.copyRemotePicgoEndpoint')}
                               onClick={() =>
-                                void copyText(imagebedCompatibilityUrl, '远程 PicGo 客户端地址')
+                                void copyText(imagebedCompatibilityUrl, t('settings.remotePicgoEndpoint'))
                               }
                             >
                               <Copy />
@@ -711,37 +689,36 @@ export function SettingsView({
                               <Key weight="fill" />
                             </span>
                             <div>
-                              <div className="font-medium">图床 API Token</div>
+                              <div className="font-medium">{t('settings.imageBedApiToken')}</div>
                               <div className="mt-0.5 text-xs text-muted-foreground">
-                                仅允许上传图片，不能浏览、删除或分享网盘中的其他文件。
-                              </div>
+                                {[' ', t('settings.onlyImageUploadsAreAllowedOtherCloudFilesCannotBeBrowsedDeleted'), ' ']}</div>
                             </div>
                           </div>
                           <Badge variant="outline">{imagebed.upload_scope}</Badge>
                         </div>
                         <div className="mt-4 grid gap-3 text-sm sm:grid-cols-2">
                           <div className="flex items-center justify-between gap-3">
-                            <span className="text-muted-foreground">Token 指纹</span>
+                            <span className="text-muted-foreground">{t('settings.tokenFingerprint')}</span>
                             <code className="truncate text-xs">
                               {imagebed.authorization.configured
                                 ? `${imagebed.authorization.display_prefix}••••••••${imagebed.authorization.display_suffix}`
-                                : '未生成'}
+                                : t('settings.notGenerated')}
                             </code>
                           </div>
                           <div className="flex items-center justify-between gap-3">
-                            <span className="text-muted-foreground">最近使用</span>
+                            <span className="text-muted-foreground">{t('settings.lastUsed')}</span>
                             <span className="text-xs text-muted-foreground">
                               {formatDate(imagebed.authorization.last_used_at)}
                             </span>
                           </div>
                           <div className="flex items-center justify-between gap-3">
-                            <span className="text-muted-foreground">单张上限</span>
+                            <span className="text-muted-foreground">{t('settings.perImageLimit')}</span>
                             <span className="text-xs text-muted-foreground">
                               {formatBytes(imagebed.max_upload_bytes)}
                             </span>
                           </div>
                           <div className="flex items-center justify-between gap-3">
-                            <span className="text-muted-foreground">创建时间</span>
+                            <span className="text-muted-foreground">{t('settings.created')}</span>
                             <span className="text-xs text-muted-foreground">
                               {formatDate(imagebed.authorization.created_at)}
                             </span>
@@ -752,9 +729,9 @@ export function SettingsView({
                       {issuedAuthorization && (
                         <Alert>
                           <ShieldCheck />
-                          <AlertTitle>新 Token 只显示这一次</AlertTitle>
+                          <AlertTitle>{t('settings.thisNewTokenIsShownOnlyOnce')}</AlertTitle>
                           <AlertDescription>
-                            <p>复制并配置到 PicGo。刷新页面后只能查看指纹，丢失后需要再次重置。</p>
+                            <p>{t('settings.copyThisTokenIntoPicgoAfterRefreshingYouCanOnlySeeIts')}</p>
                             <div className="mt-2 flex items-start gap-2 rounded-lg bg-background/70 p-2">
                               <code className="min-w-0 flex-1 break-all text-xs">
                                 {issuedAuthorization.token}
@@ -764,12 +741,11 @@ export function SettingsView({
                                 variant="outline"
                                 size="sm"
                                 onClick={() =>
-                                  void copyText(issuedAuthorization.token, '图床 Token')
+                                  void copyText(issuedAuthorization.token, t('settings.imageBedToken'))
                                 }
                               >
                                 <Copy data-icon="inline-start" />
-                                复制
-                              </Button>
+                                {[' ', t('settings.copy'), ' ']}</Button>
                             </div>
                           </AlertDescription>
                         </Alert>
@@ -784,13 +760,12 @@ export function SettingsView({
                           }}
                         >
                           <div>
-                            <div className="text-sm font-medium">确认当前账号密码</div>
+                            <div className="text-sm font-medium">{t('settings.confirmCurrentAccountPassword')}</div>
                             <div className="mt-0.5 text-xs text-muted-foreground">
-                              重置会立即撤销旧 Token，正在使用它的 PicGo 和笔记工具需要更新配置。
-                            </div>
+                              {[' ', t('settings.resettingImmediatelyRevokesTheOldTokenPicgoAndNoteAppsUsingIt'), ' ']}</div>
                           </div>
                           <Field>
-                            <FieldLabel htmlFor="imagebed-current-password">当前密码</FieldLabel>
+                            <FieldLabel htmlFor="imagebed-current-password">{t('settings.currentPassword')}</FieldLabel>
                             <Input
                               id="imagebed-current-password"
                               type="password"
@@ -810,8 +785,7 @@ export function SettingsView({
                                 setImagebedPassword('')
                               }}
                             >
-                              取消
-                            </Button>
+                              {[' ', t('settings.cancel'), ' ']}</Button>
                             <Button
                               type="submit"
                               size="sm"
@@ -822,15 +796,13 @@ export function SettingsView({
                               ) : (
                                 <Key data-icon="inline-start" />
                               )}
-                              确认重置
-                            </Button>
+                              {[' ', t('settings.confirmReset'), ' ']}</Button>
                           </div>
                         </form>
                       ) : (
                         <div className="flex flex-wrap items-center justify-between gap-3">
                           <span className="text-xs text-muted-foreground">
-                            Token 明文不保存在数据库中；忘记后只能重置。
-                          </span>
+                            {[' ', t('settings.plaintextTokensAreNeverStoredInTheDatabaseIfYouLoseOneResetIt'), ' ']}</span>
                           <Button
                             type="button"
                             variant="outline"
@@ -841,7 +813,7 @@ export function SettingsView({
                             }}
                           >
                             <Key data-icon="inline-start" />
-                            {imagebed.authorization.configured ? '重置 Token' : '生成 Token'}
+                            {imagebed.authorization.configured ? t('settings.resetToken') : t('settings.generateToken')}
                           </Button>
                         </div>
                       )}
@@ -856,25 +828,24 @@ export function SettingsView({
                     <CardHeader>
                       <CardTitle className="flex items-center gap-2">
                         <CheckCircle weight="fill" />
-                        当前状态
-                      </CardTitle>
-                      <CardDescription>当前生效的存储配置来源与状态。</CardDescription>
+                        {[' ', t('settings.currentStatus'), ' ']}</CardTitle>
+                      <CardDescription>{t('settings.theCurrentlyActiveStorageConfigurationAndItsSource')}</CardDescription>
                     </CardHeader>
                     <CardContent className="flex flex-col gap-3 text-sm">
                       <div className="flex items-center justify-between gap-3">
-                        <span className="text-muted-foreground">生效后端</span>
+                        <span className="text-muted-foreground">{t('settings.activeBackend')}</span>
                         <Badge variant="secondary">
-                          {settings.backend === 's3' ? 'S3 兼容存储' : '本地磁盘'}
+                          {settings.backend === 's3' ? t('settings.s3CompatibleStorage') : t('settings.localDisk')}
                         </Badge>
                       </div>
                       <Separator />
                       <div className="flex items-center justify-between gap-3">
-                        <span className="text-muted-foreground">配置来源</span>
+                        <span className="text-muted-foreground">{t('settings.configurationSource')}</span>
                         <Badge variant="outline">{t(SOURCE_LABEL[settings.source])}</Badge>
                       </div>
                       <Separator />
                       <div className="flex items-center justify-between gap-3">
-                        <span className="text-muted-foreground">最近保存</span>
+                        <span className="text-muted-foreground">{t('settings.lastSaved')}</span>
                         <span className="text-xs text-muted-foreground">
                           {formatDate(settings.updated_at)}
                         </span>
@@ -892,7 +863,7 @@ export function SettingsView({
                                   : 'text-muted-foreground',
                               )}
                             >
-                              {settings.s3.secret_key_configured ? '已配置' : '未配置'}
+                              {settings.s3.secret_key_configured ? t('settings.configured') : t('settings.notConfigured')}
                             </Badge>
                           </div>
                         </>
@@ -904,16 +875,15 @@ export function SettingsView({
                     <CardHeader>
                       <CardTitle className="flex items-center gap-2">
                         <CloudArrowUp weight="duotone" />
-                        切换说明
-                      </CardTitle>
-                      <CardDescription>存储后端切换的边界与兼容行为。</CardDescription>
+                        {[' ', t('settings.switchingNotes'), ' ']}</CardTitle>
+                      <CardDescription>{t('settings.compatibilityAndBoundariesWhenSwitchingStorageBackends')}</CardDescription>
                     </CardHeader>
                     <CardContent>
                       <ul className="flex flex-col gap-2.5 text-sm text-muted-foreground">
-                        <li>· 新上传、文档与媒体派生对象写入当前选择的存储后端。</li>
-                        <li>· 每个对象保留 storage_id，切换后旧对象仍可正常预览与下载。</li>
-                        <li>· 暂不支持自动搬迁已有对象，也不会跨后端合并重复内容。</li>
-                        <li>· 环境变量仅作为未保存后台设置时的启动默认值。</li>
+                        <li>{t('settings.newUploadsDocumentsAndDerivedMediaObjectsAreWrittenToThe')}</li>
+                        <li>{t('settings.eachObjectRetainsItsStorageIdSoExistingObjectsRemainAvailable')}</li>
+                        <li>{t('settings.existingObjectsAreNotMigratedAutomaticallyAndDuplicatesAreNot')}</li>
+                        <li>{t('settings.environmentVariablesAreUsedOnlyAsStartupDefaultsUntilAdmin')}</li>
                       </ul>
                     </CardContent>
                   </Card>

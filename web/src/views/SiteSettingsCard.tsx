@@ -11,9 +11,9 @@ import { t } from '@/i18n'
 
 const MiB = 1024 * 1024
 const limits = [
-  ['default_chunk_size', '默认分片大小'],
-  ['max_part_size', '单个分片上限'],
-  ['max_media_bytes', '媒体上传上限'],
+  ['default_chunk_size', 'settings.defaultChunkSize'],
+  ['max_part_size', 'settings.maximumChunkSize'],
+  ['max_media_bytes', 'settings.mediaUploadLimit'],
 ] as const
 
 type Limit = typeof limits[number][0]
@@ -63,7 +63,10 @@ export function SiteSettingsCard({ settings, saving, onSaving, onSaved, notify }
       const bytes = Number(draft[key]) * MiB
       const minimum = key === 'max_media_bytes' ? 0 : 65536
       if (draft[key] && (!Number.isSafeInteger(bytes) || bytes < minimum)) {
-        notify(`${label}${minimum ? '至少为 64 KiB' : '不能为负数'}，且须换算为整数个字节`, 'error')
+        notify(t('settings.andMustConvertToAWholeNumberOfBytes', [
+          t(label),
+          minimum ? t('settings.mustBeAtLeast64Kib') : t('settings.cannotBeNegative'),
+        ]), 'error')
         return
       }
       input[key] = draft[key] ? bytes : null
@@ -74,7 +77,7 @@ export function SiteSettingsCard({ settings, saving, onSaving, onSaved, notify }
       document.title = result.overrides.title ?? result.defaults.title ?? 'RDrive'
       setDraft(toDraft(result.overrides))
       onSaved(result)
-      notify('站点设置已保存')
+      notify(t('settings.siteSettingsSaved'))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     } finally {
@@ -88,13 +91,12 @@ export function SiteSettingsCard({ settings, saving, onSaving, onSaved, notify }
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
             <Globe weight="duotone" />
-            站点与上传
-          </CardTitle>
-          <CardDescription>媒体上限按单个图片、视频或音频文件计算，0 表示不限。</CardDescription>
+            {[' ', t('settings.siteUploads'), ' ']}</CardTitle>
+          <CardDescription>{t('settings.theMediaLimitAppliesToEachImageVideoOrAudioFileUse0ForUnlimited')}</CardDescription>
         </CardHeader>
         <CardContent className="grid gap-4 sm:grid-cols-2">
           <Field>
-            <FieldLabel htmlFor="site-title">网站标题</FieldLabel>
+            <FieldLabel htmlFor="site-title">{t('settings.siteTitle')}</FieldLabel>
             <Input id="site-title" maxLength={80} placeholder={defaults.title}
               disabled={saving} value={draft.title}
               onChange={(event) => setDraft({ ...draft, title: event.target.value })} />
@@ -114,12 +116,10 @@ export function SiteSettingsCard({ settings, saving, onSaving, onSaved, notify }
         <CardFooter className="justify-end gap-2">
           <Button type="button" variant="outline" size="sm" disabled={saving}
             onClick={() => setDraft(toDraft(inherited))}>
-            恢复默认
-          </Button>
+            {[' ', t('settings.restoreDefaults'), ' ']}</Button>
           <Button type="submit" size="sm" disabled={saving || !dirty}>
             {saving ? <Spinner /> : <FloppyDisk data-icon="inline-start" />}
-            保存设置
-          </Button>
+            {[' ', t('settings.saveSettings'), ' ']}</Button>
         </CardFooter>
       </form>
     </Card>

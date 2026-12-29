@@ -1,3 +1,4 @@
+import { t } from '@/i18n'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import { useEffect, useRef } from 'react'
@@ -65,7 +66,7 @@ export function OsmMap({ latitude, longitude, label }: OsmMapProps) {
       ref={containerRef}
       className="rdrive-map size-full"
       role="img"
-      aria-label={label ? `${label} 的地理位置地图` : '地理位置地图'}
+      aria-label={label ? t('common.locationMap', [label]) : t('common.locationMap2')}
     />
   )
 }

@@ -1,3 +1,4 @@
+import { t } from '@/i18n'
 import {
   ArrowsClockwise,
   CheckCircle,
@@ -66,7 +67,7 @@ export function DevicesView({ notify }: DevicesViewProps) {
     try {
       await api.delete(`/devices/${device.id}`)
       setReload((value) => value + 1)
-      notify('设备凭据已撤销')
+      notify(t('devices.deviceCredentialRevoked'))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     }
@@ -76,7 +77,7 @@ export function DevicesView({ notify }: DevicesViewProps) {
     setBusy(true)
     try {
       const report = await api.post<CleanupReport>('/admin/maintenance/cleanup')
-      notify(`维护完成：清理 ${report.expired_uploads} 个上传会话、${report.removed_blobs} 个对象`)
+      notify(t('devices.maintenanceCompleteCleanedUpUploadSessionsAndObjects', [report.expired_uploads, report.removed_blobs]))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     } finally {
@@ -96,19 +97,18 @@ export function DevicesView({ notify }: DevicesViewProps) {
           <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-accent text-accent-foreground">
             <Devices weight="fill" size={18} />
           </span>
-          <h1 className="shrink-0 text-sm font-semibold">设备与同步</h1>
+          <h1 className="shrink-0 text-sm font-semibold">{t('devices.devicesSync')}</h1>
           <span className="truncate text-xs text-muted-foreground">
-            独立凭据 · 增量同步协议
-          </span>
+            {[' ', t('devices.independentCredentialsIncrementalSyncProtocol'), ' ']}</span>
         </ToolbarCard>
         <ToolbarActions>
           <Button variant="ghost" size="sm" onClick={() => void cleanup()} disabled={busy}>
             {busy ? <Spinner data-icon="inline-start" /> : <Wrench data-icon="inline-start" />}
-            <span className="hidden md:inline">运行维护</span>
+            <span className="hidden md:inline">{t('devices.runMaintenance')}</span>
           </Button>
           <Button size="sm" onClick={() => void generateCode()}>
             <DeviceMobile data-icon="inline-start" />
-            <span className="hidden sm:inline">配对移动设备</span>
+            <span className="hidden sm:inline">{t('devices.pairMobileDevice')}</span>
           </Button>
         </ToolbarActions>
       </ToolbarRow>
@@ -123,20 +123,17 @@ export function DevicesView({ notify }: DevicesViewProps) {
                 </span>
                 <div className="min-w-0 flex-1">
                   <span className="text-[11px] font-medium text-accent-foreground/85">
-                    在 Flutter App 中输入配对码
-                  </span>
+                    {[' ', t('devices.enterThePairingCodeInTheFlutterApp'), ' ']}</span>
                   <div className="mt-1 flex flex-wrap items-baseline gap-x-3 gap-y-1">
                     <code className="font-mono text-2xl font-semibold tracking-[0.14em] text-foreground">
                       {pairing.code}
                     </code>
                     <span className="text-[11px] text-muted-foreground">
-                      有效期至 {formatDate(pairing.expires_at)} · 仅可使用一次
-                    </span>
+                      {[' ', t('devices.expires'), ' ']}{formatDate(pairing.expires_at)} {[' ', t('devices.singleUseOnly'), ' ']}</span>
                   </div>
                 </div>
                 <Button variant="ghost" size="sm" onClick={() => setPairing(null)}>
-                  关闭
-                </Button>
+                  {[' ', t('devices.close'), ' ']}</Button>
               </div>
             )}
 
@@ -147,7 +144,7 @@ export function DevicesView({ notify }: DevicesViewProps) {
                 </span>
                 <div>
                   <div className="text-xl font-semibold leading-none tracking-tight">{mobileCount}</div>
-                  <div className="mt-1.5 text-xs text-muted-foreground">移动设备</div>
+                  <div className="mt-1.5 text-xs text-muted-foreground">{t('devices.mobileDevices')}</div>
                 </div>
               </Card>
               <Card size="sm" className="flex-row items-center gap-3 p-4">
@@ -156,7 +153,7 @@ export function DevicesView({ notify }: DevicesViewProps) {
                 </span>
                 <div>
                   <div className="text-xl font-semibold leading-none tracking-tight">{devices.length}</div>
-                  <div className="mt-1.5 text-xs text-muted-foreground">全部已配对设备</div>
+                  <div className="mt-1.5 text-xs text-muted-foreground">{t('devices.allPairedDevices')}</div>
                 </div>
               </Card>
               <Card size="sm" className="flex-row items-center gap-3 p-4">
@@ -165,17 +162,16 @@ export function DevicesView({ notify }: DevicesViewProps) {
                 </span>
                 <div>
                   <div className="text-xl font-semibold leading-none tracking-tight">Delta</div>
-                  <div className="mt-1.5 text-xs text-muted-foreground">增量同步协议</div>
+                  <div className="mt-1.5 text-xs text-muted-foreground">{t('devices.incrementalSyncProtocol')}</div>
                 </div>
               </Card>
             </div>
 
             <section className="flex flex-col gap-3">
               <div className="flex items-center justify-between gap-3 px-1">
-                <h2 className="text-sm font-medium">已授权设备</h2>
+                <h2 className="text-sm font-medium">{t('devices.authorizedDevices')}</h2>
                 <span className="truncate text-[11px] text-muted-foreground">
-                  浏览器会话与设备凭据相互隔离
-                </span>
+                  {[' ', t('devices.browserSessionsAndDeviceCredentialsAreIsolated'), ' ']}</span>
               </div>
 
               {loading ? (
@@ -194,8 +190,8 @@ export function DevicesView({ notify }: DevicesViewProps) {
                 <div className="rounded-xl border border-dashed border-border">
                   <EmptyState
                     icon={DeviceMobile}
-                    title="等待第一台同步设备"
-                    description="点击“配对移动设备”生成一次性配对码，再在 Flutter App 中完成授权。"
+                    title={t('devices.waitingForTheFirstSyncDevice')}
+                    description={t('devices.clickPairMobileDeviceToGenerateAOneTimeCodeThenAuthorizeItInThe')}
                     className="min-h-60"
                   />
                 </div>
@@ -224,14 +220,14 @@ export function DevicesView({ notify }: DevicesViewProps) {
                                   ) : (
                                     <ShieldWarning weight="fill" />
                                   )}
-                                  {active ? '已授权' : '已撤销'}
+                                  {active ? t('devices.authorized') : t('devices.revoked')}
                                 </Badge>
                               </div>
                               <p className="mt-1 text-xs text-muted-foreground">
                                 {device.platform} · v{device.app_version}
                               </p>
                               <p className="mt-2 text-[11px] text-muted-foreground">
-                                最近活跃：{relativeTime(device.last_seen_at)} · 配对于 {formatDate(device.created_at)}
+                                {[' ', t('devices.lastActive')]}{relativeTime(device.last_seen_at)} {[' ', t('devices.paired'), ' ']}{formatDate(device.created_at)}
                               </p>
                             </div>
                             {active && (
@@ -241,8 +237,7 @@ export function DevicesView({ notify }: DevicesViewProps) {
                                 className="shrink-0 text-destructive hover:bg-destructive/10 hover:text-destructive"
                                 onClick={() => void revoke(device)}
                               >
-                                撤销
-                              </Button>
+                                {[' ', t('devices.revoke'), ' ']}</Button>
                             )}
                           </article>
                         </ContextMenuTrigger>
@@ -253,12 +248,11 @@ export function DevicesView({ notify }: DevicesViewProps) {
                             <ContextMenuItem
                               onSelect={() => {
                                 void navigator.clipboard.writeText(device.name)
-                                notify('设备名称已复制')
+                                notify(t('devices.deviceNameCopied'))
                               }}
                             >
                               <Copy data-icon="inline-start" />
-                              复制设备名称
-                            </ContextMenuItem>
+                              {[' ', t('devices.copyDeviceName'), ' ']}</ContextMenuItem>
                           </ContextMenuGroup>
                           <ContextMenuSeparator />
                           <ContextMenuItem
@@ -267,8 +261,7 @@ export function DevicesView({ notify }: DevicesViewProps) {
                             onSelect={() => void revoke(device)}
                           >
                             <ShieldWarning data-icon="inline-start" />
-                            撤销授权
-                          </ContextMenuItem>
+                            {[' ', t('devices.revokeAuthorization'), ' ']}</ContextMenuItem>
                         </ContextMenuContent>
                       </ContextMenu>
                     )

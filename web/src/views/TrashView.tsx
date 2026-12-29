@@ -1,3 +1,4 @@
+import { t } from '@/i18n'
 import { ArrowCounterClockwise, Trash } from '@phosphor-icons/react'
 import { useEffect, useState } from 'react'
 import { api } from '@/api'
@@ -41,10 +42,9 @@ export function TrashView({ notify }: TrashViewProps) {
   const [busy, setBusy] = useState(false)
   const [purgeTarget, setPurgeTarget] = useState<Node[] | null>(null)
 
-  useServerEvents(['node'], (event) => {
-    if (event.payload.space === 'private') return
+  useServerEvents(['node'], () => {
     setReload((value) => value + 1)
-  })
+  }, 180, (event) => event.payload.space !== 'private')
 
   useEffect(() => {
     let active = true
@@ -61,7 +61,7 @@ export function TrashView({ notify }: TrashViewProps) {
     try {
       await api.post('/trash/restore', { ids: [id] })
       setReload((value) => value + 1)
-      notify('已恢复到原位置')
+      notify(t('trash.restoredToOriginalLocation'))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     }
@@ -75,7 +75,7 @@ export function TrashView({ notify }: TrashViewProps) {
       await api.post('/trash/purge', { ids })
       setPurgeTarget(null)
       setReload((value) => value + 1)
-      notify(`已永久删除 ${ids.length} 个项目`)
+      notify(t('trash.permanentlyDeletedItems', [ids.length]))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     } finally {
@@ -90,10 +90,9 @@ export function TrashView({ notify }: TrashViewProps) {
           <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-destructive/10 text-destructive">
             <Trash weight="fill" size={18} />
           </span>
-          <h1 className="shrink-0 text-sm font-semibold">回收站</h1>
+          <h1 className="shrink-0 text-sm font-semibold">{t('trash.trash')}</h1>
           <span className="truncate text-xs text-muted-foreground">
-            永久删除前都可以恢复
-          </span>
+            {[' ', t('trash.recoverableUntilPermanentlyDeleted'), ' ']}</span>
         </ToolbarCard>
         {items.length > 0 && (
           <ToolbarActions>
@@ -104,7 +103,7 @@ export function TrashView({ notify }: TrashViewProps) {
               onClick={() => setPurgeTarget(items)}
             >
               <Trash data-icon="inline-start" />
-              <span className="hidden sm:inline">清空回收站</span>
+              <span className="hidden sm:inline">{t('trash.emptyTrash')}</span>
             </Button>
           </ToolbarActions>
         )}
@@ -112,10 +111,10 @@ export function TrashView({ notify }: TrashViewProps) {
 
       <Surface>
         <div className="flex h-9 shrink-0 items-center gap-3 border-b border-border bg-muted/35 px-4 text-[11px] font-medium text-muted-foreground">
-          <div className="flex-1">名称</div>
-          <div className="hidden w-20 text-right sm:block">大小</div>
-          <div className="hidden w-36 md:block">删除时间</div>
-          <div className="w-28 text-right">操作</div>
+          <div className="flex-1">{t('trash.name')}</div>
+          <div className="hidden w-20 text-right sm:block">{t('trash.size')}</div>
+          <div className="hidden w-36 md:block">{t('trash.deleted')}</div>
+          <div className="w-28 text-right">{t('trash.actions')}</div>
         </div>
 
         <div className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto">
@@ -135,8 +134,8 @@ export function TrashView({ notify }: TrashViewProps) {
           ) : items.length === 0 ? (
             <EmptyState
               icon={ArrowCounterClockwise}
-              title="回收站是空的"
-              description="删除的文件会先来到这里，在永久删除前都可以恢复。"
+              title={t('trash.trashIsEmpty')}
+              description={t('trash.deletedFilesArriveHereFirstAndCanBeRestoredUntilPermanently')}
             />
           ) : (
             <div className="flex flex-col">
@@ -153,7 +152,7 @@ export function TrashView({ notify }: TrashViewProps) {
                             {node.name}
                           </span>
                           <span className="block truncate text-[11px] text-muted-foreground">
-                            {node.kind === 'folder' ? '文件夹' : node.mime_type}
+                            {node.kind === 'folder' ? t('trash.folder') : node.mime_type}
                           </span>
                         </div>
                       </div>
@@ -166,10 +165,10 @@ export function TrashView({ notify }: TrashViewProps) {
                       <div className="flex w-28 shrink-0 items-center justify-end gap-1">
                         <Button variant="outline" size="sm" onClick={() => void restore(node.id)}>
                           <ArrowCounterClockwise data-icon="inline-start" />
-                          <span className="hidden sm:inline">恢复</span>
+                          <span className="hidden sm:inline">{t('trash.restore')}</span>
                         </Button>
                         <IconAction
-                          label="永久删除"
+                          label={t('trash.deletePermanently')}
                           className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                           onClick={() => setPurgeTarget([node])}
                         >
@@ -184,12 +183,10 @@ export function TrashView({ notify }: TrashViewProps) {
                     <ContextMenuGroup>
                       <ContextMenuItem onSelect={() => void restore(node.id)}>
                         <ArrowCounterClockwise data-icon="inline-start" />
-                        恢复
-                      </ContextMenuItem>
+                        {[' ', t('trash.restore'), ' ']}</ContextMenuItem>
                       <ContextMenuItem variant="destructive" onSelect={() => setPurgeTarget([node])}>
                         <Trash data-icon="inline-start" />
-                        永久删除
-                      </ContextMenuItem>
+                        {[' ', t('trash.deletePermanently'), ' ']}</ContextMenuItem>
                     </ContextMenuGroup>
                   </ContextMenuContent>
                 </ContextMenu>
@@ -199,8 +196,8 @@ export function TrashView({ notify }: TrashViewProps) {
         </div>
 
         <footer className="flex h-9 shrink-0 items-center justify-between border-t border-border px-4 text-[11px] text-muted-foreground">
-          <span>{items.length} 个项目</span>
-          <span className="hidden sm:inline">永久删除后，无引用对象仍会经过宽限期再回收</span>
+          <span>{items.length} {[' ', t('trash.items')]}</span>
+          <span className="hidden sm:inline">{t('trash.unreferencedObjectsAreReclaimedAfterAGracePeriod')}</span>
         </footer>
       </Surface>
 
@@ -210,23 +207,21 @@ export function TrashView({ notify }: TrashViewProps) {
       >
         <AlertDialogContent className="sm:max-w-md">
           <AlertDialogHeader>
-            <AlertDialogTitle>确认永久删除？</AlertDialogTitle>
+            <AlertDialogTitle>{t('trash.deletePermanently2')}</AlertDialogTitle>
             <AlertDialogDescription>
               {purgeTarget?.length === 1
-                ? `“${purgeTarget[0].name}”将被永久删除，无法恢复。`
-                : `回收站中的 ${purgeTarget?.length ?? 0} 个项目将被永久删除，无法恢复。`}
-              无引用的不可变对象会在宽限期后回收配额。
-            </AlertDialogDescription>
+                ? t('trash.willBePermanentlyDeletedThisCannotBeUndone', [purgeTarget[0].name])
+                : t('trash.itemsInTrashWillBePermanentlyDeletedThisCannotBeUndone', [purgeTarget?.length ?? 0])}
+              {[' ', t('trash.unreferencedImmutableObjectsReleaseQuotaAfterAGracePeriod'), ' ']}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={busy}>取消</AlertDialogCancel>
+            <AlertDialogCancel disabled={busy}>{t('trash.cancel')}</AlertDialogCancel>
             <AlertDialogAction
               variant="destructive"
               disabled={busy}
               onClick={() => void confirmPurge()}
             >
-              永久删除
-            </AlertDialogAction>
+              {[' ', t('trash.deletePermanently'), ' ']}</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

@@ -1,3 +1,4 @@
+import { t } from '@/i18n'
 import {
   ArrowRight,
   Cloud,
@@ -62,7 +63,7 @@ export function PublicShare({ token }: { token: string }) {
         if (!response.ok) {
           const payload = await response.json().catch(() => null)
           throw new ApiError(
-            payload?.error?.message ?? '无法加载预览',
+            payload?.error?.message ?? t('share.unableToLoadPreview'),
             payload?.error?.code,
             response.status,
           )
@@ -106,7 +107,7 @@ export function PublicShare({ token }: { token: string }) {
       if (!response.ok) {
         const payload = await response.json().catch(() => null)
         throw new ApiError(
-          payload?.error?.message ?? '下载失败',
+          payload?.error?.message ?? t('share.downloadFailed'),
           payload?.error?.code,
           response.status,
         )
@@ -141,8 +142,7 @@ export function PublicShare({ token }: { token: string }) {
           <div className="flex items-center gap-2">
             <span className="hidden items-center gap-1.5 text-xs text-muted-foreground sm:flex">
               <ShieldCheck size={15} />
-              安全分享
-            </span>
+              {[' ', t('share.secureShare'), ' ']}</span>
             <LanguageSwitch />
           </div>
         </div>
@@ -155,14 +155,13 @@ export function PublicShare({ token }: { token: string }) {
               <span className="grid size-14 place-items-center rounded-2xl bg-destructive/10 text-destructive">
                 <WarningCircle weight="duotone" size={28} />
               </span>
-              <h1 className="text-lg font-semibold">链接无法访问</h1>
+              <h1 className="text-lg font-semibold">{t('share.thisLinkIsUnavailable')}</h1>
               <p className="max-w-md text-sm text-muted-foreground">{error}</p>
             </div>
           ) : !info ? (
             <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
               <Spinner />
-              正在读取分享信息…
-            </div>
+              {[' ', t('share.loadingShareDetails'), ' ']}</div>
           ) : (
             <>
               <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
@@ -179,8 +178,7 @@ export function PublicShare({ token }: { token: string }) {
                 </span>
                 <div className="min-w-0 flex-1">
                   <span className="text-[11px] font-medium tracking-wide text-muted-foreground">
-                    共享文件
-                  </span>
+                    {[' ', t('share.sharedFile'), ' ']}</span>
                   <h1 className="mt-1 break-words text-xl font-semibold tracking-[-0.02em]">
                     {info.file_name}
                   </h1>
@@ -195,7 +193,7 @@ export function PublicShare({ token }: { token: string }) {
                     : 'shrink-0 self-start bg-success/15 text-success sm:self-center'}
                 >
                   {info.locked ? <LockSimple weight="fill" /> : <ShieldCheck weight="fill" />}
-                  {info.locked ? '密码保护' : '可直接访问'}
+                  {info.locked ? t('share.passwordProtected') : t('share.directAccess')}
                 </Badge>
               </div>
 
@@ -207,21 +205,20 @@ export function PublicShare({ token }: { token: string }) {
                     <span className="grid size-11 place-items-center rounded-xl bg-accent text-accent-foreground">
                       <LockSimple weight="fill" size={22} />
                     </span>
-                    <h2 className="text-base font-semibold">此分享受密码保护</h2>
+                    <h2 className="text-base font-semibold">{t('share.thisShareIsPasswordProtected')}</h2>
                     <p className="text-sm text-muted-foreground">
-                      输入分享者提供的密码后即可预览或下载。
-                    </p>
+                      {[' ', t('share.enterThePasswordFromTheSenderToPreviewOrDownload'), ' ']}</p>
                   </div>
                   <FieldGroup>
                     <Field>
-                      <FieldLabel htmlFor="share-unlock-password">访问密码</FieldLabel>
+                      <FieldLabel htmlFor="share-unlock-password">{t('share.accessPassword')}</FieldLabel>
                       <Input
                         id="share-unlock-password"
                         className="h-10"
                         type="password"
                         value={password}
                         onChange={(event) => setPassword(event.target.value)}
-                        placeholder="输入密码"
+                        placeholder={t('share.enterYourPassword')}
                         required
                         autoFocus
                       />
@@ -229,7 +226,7 @@ export function PublicShare({ token }: { token: string }) {
                     {error && (
                       <Alert variant="destructive">
                         <WarningCircle />
-                        <AlertTitle>无法解锁</AlertTitle>
+                        <AlertTitle>{t('share.unableToUnlock')}</AlertTitle>
                         <AlertDescription>{error}</AlertDescription>
                       </Alert>
                     )}
@@ -237,12 +234,10 @@ export function PublicShare({ token }: { token: string }) {
                       {busy ? (
                         <>
                           <Spinner data-icon="inline-start" />
-                          正在验证…
-                        </>
+                          {[' ', t('share.verifying'), ' ']}</>
                       ) : (
                         <>
-                          解锁分享
-                          <ArrowRight data-icon="inline-end" />
+                          {[' ', t('share.unlockShare'), ' ']}<ArrowRight data-icon="inline-end" />
                         </>
                       )}
                     </Button>
@@ -283,15 +278,15 @@ export function PublicShare({ token }: { token: string }) {
                       <span className="grid size-11 place-items-center rounded-xl bg-success/15 text-success">
                         <ShieldCheck weight="fill" size={22} />
                       </span>
-                      <strong className="text-sm">文件已准备好</strong>
-                      <p className="text-xs text-muted-foreground">点击下方按钮获取文件内容。</p>
+                      <strong className="text-sm">{t('share.yourFileIsReady')}</strong>
+                      <p className="text-xs text-muted-foreground">{t('share.useTheButtonBelowToGetTheFile')}</p>
                     </div>
                   )}
 
                   {error && (
                     <Alert variant="destructive">
                       <WarningCircle />
-                      <AlertTitle>操作失败</AlertTitle>
+                      <AlertTitle>{t('share.somethingWentWrong')}</AlertTitle>
                       <AlertDescription>{error}</AlertDescription>
                     </Alert>
                   )}
@@ -299,14 +294,13 @@ export function PublicShare({ token }: { token: string }) {
                   <div className="flex flex-col-reverse items-stretch gap-3 border-t border-border pt-4 sm:flex-row sm:items-center sm:justify-between">
                     <span className="text-xs text-muted-foreground">
                       {info.expires_at
-                        ? `有效期至 ${formatDate(info.expires_at)}`
-                        : '链接长期有效'}
+                        ? t('share.expires', [formatDate(info.expires_at)])
+                        : t('share.linkDoesNotExpire')}
                     </span>
                     {info.permissions.includes('download') && (
                       <Button size="lg" className="h-10" onClick={() => void download()}>
                         <DownloadSimple data-icon="inline-start" />
-                        下载文件
-                      </Button>
+                        {[' ', t('share.downloadFile'), ' ']}</Button>
                     )}
                   </div>
                 </div>
@@ -317,8 +311,7 @@ export function PublicShare({ token }: { token: string }) {
       </div>
 
       <footer className="shrink-0 pb-5 text-center text-[11px] text-muted-foreground">
-        由 RDrive 提供文件分享服务 · 密码不会出现在链接中
-      </footer>
+        {[' ', t('share.fileSharingByRdrivePasswordsNeverAppearInTheLink'), ' ']}</footer>
     </main>
   )
 }

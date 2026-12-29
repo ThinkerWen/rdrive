@@ -466,10 +466,11 @@ async fn sync_snapshot_is_frozen_paginated_and_expires() {
     let ctx = context().await;
     let owner_id = owner(&ctx.service).await;
     let mut folder_ids = Vec::new();
-    for name in ["alpha", "beta", "gamma"] {
+    for index in 0..203 {
+        let name = format!("snapshot-{index}");
         folder_ids.push(
             ctx.service
-                .create_folder(&owner_id, NodeSpace::Default, None, name)
+                .create_folder(&owner_id, NodeSpace::Default, None, &name)
                 .await
                 .unwrap()
                 .id,
@@ -521,7 +522,7 @@ async fn sync_snapshot_is_frozen_paginated_and_expires() {
         .unwrap();
     let first = ctx
         .service
-        .sync_bootstrap_page(&device, None, None, 2)
+        .sync_bootstrap_page(&device, None, None, 37)
         .await
         .unwrap();
     assert!(first.has_more);
@@ -564,14 +565,15 @@ async fn sync_snapshot_is_frozen_paginated_and_expires() {
         if let Some(cursor) = page.next_cursor.clone() {
             page = ctx
                 .service
-                .sync_bootstrap_page(&device, Some(&snapshot_id), Some(&cursor), 2)
+                .sync_bootstrap_page(&device, Some(&snapshot_id), Some(&cursor), 37)
                 .await
                 .unwrap();
         } else {
             break;
         }
     }
-    assert_eq!(node_ids.len(), 4, "three folders plus one image file");
+    assert_eq!(node_ids.len(), folder_ids.len() + 1);
+    assert!(folder_ids.iter().all(|id| node_ids.contains(id)));
     assert!(node_ids.contains(&image.id));
     assert_eq!(collection_count, 1);
     assert_eq!(member_count, 1);
@@ -596,16 +598,45 @@ async fn sync_snapshot_is_frozen_paginated_and_expires() {
         .await;
     assert!(matches!(wrong_cursor, Err(AppError::BadRequest(_))));
 
+    let references = ctx
+        .service
+        .asset_references(&owner_id, &asset_id)
+        .await
+        .unwrap();
+    ctx.service
+        .trash_asset(
+            &owner_id,
+            &AssetTrash {
+                asset_id,
+                revision: references.revision,
+                node_ids: vec![image.id],
+            },
+        )
+        .await
+        .unwrap();
+    let refreshed = ctx
+        .service
+        .sync_bootstrap_page(&device, None, None, 500)
+        .await
+        .unwrap();
+    assert_eq!(refreshed.collections[0].item_count, 0);
+    assert!(refreshed.members.is_empty());
+
     let other_store = SqliteStore::connect(&ctx.path).await.unwrap();
     sqlx::query("UPDATE sync_snapshots SET expires_at = ? WHERE id = ?")
         .bind(chrono::Utc::now() - chrono::Duration::hours(1))
-        .bind(&snapshot_id)
+        .bind(&refreshed.snapshot_id)
         .execute(other_store.pool())
         .await
         .unwrap();
     let expired = ctx
         .service
-        .sync_bootstrap_page(&device, Some(&snapshot_id), Some("v2.missing.0"), 2)
+        .sync_bootstrap_page(
+            &device,
+            Some(&refreshed.snapshot_id),
+            Some("v2.missing.0"),
+            2,
+        )
         .await;
     assert!(matches!(expired, Err(AppError::ResyncRequired(_))));
 }

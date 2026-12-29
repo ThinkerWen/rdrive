@@ -1,10 +1,11 @@
+import { t } from '@/i18n'
 import {
   Copy,
   File as FileIcon,
   Folder,
   WarningCircle,
 } from '@phosphor-icons/react'
-import { useCallback, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { Modal } from '@/components/Modal'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -19,20 +20,22 @@ export interface UploadConflictRequest {
 
 export function useUploadConflictResolver() {
   const [pending, setPending] = useState<UploadConflictRequest | null>(null)
+  const pendingRef = useRef<UploadConflictRequest | null>(null)
   const resolveConflict = useCallback((file: File, check: UploadCheck) => {
     return new Promise<UploadConflictPolicy>((resolve) => {
-      setPending({ file, check, resolve })
+      const request = { file, check, resolve }
+      pendingRef.current = request
+      setPending(request)
     })
   }, [])
-  const choose = useCallback(
-    (policy: UploadConflictPolicy) => {
-      if (!pending) return
-      pending.resolve(policy)
-      setPending(null)
-    },
-    [pending],
-  )
-  return { pending, resolveConflict, choose }
+  const choose = useCallback((policy: UploadConflictPolicy) => {
+    if (!pendingRef.current) return
+    pendingRef.current.resolve(policy)
+    pendingRef.current = null
+    setPending(null)
+  }, [])
+  const discard = useCallback(() => choose('skip'), [choose])
+  return { pending, resolveConflict, choose, discard }
 }
 
 interface UploadConflictDialogProps {
@@ -56,7 +59,7 @@ function ConflictItem({
       <div className="min-w-0 flex-1">
         <p className="truncate text-sm font-medium">{node.name}</p>
         <p className="text-[11px] text-muted-foreground">
-          {node.kind === 'folder' ? '文件夹' : formatBytes(node.size_bytes)} · {label}
+          {node.kind === 'folder' ? t('upload.folder') : formatBytes(node.size_bytes)} · {label}
         </p>
       </div>
     </div>
@@ -71,20 +74,20 @@ export function UploadConflictDialog({ pending, onChoose }: UploadConflictDialog
   const isFolderConflict = nameConflict?.kind === 'folder'
   const title =
     nameConflict && duplicate
-      ? '检测到同名与重复内容'
+      ? t('upload.nameConflictsAndDuplicateContentDetected')
       : nameConflict
         ? isFolderConflict
-          ? '已存在同名文件夹'
-          : '已存在同名文件'
-        : '发现内容重复的文件'
+          ? t('upload.aFolderWithThisNameAlreadyExists')
+          : t('upload.aFileWithThisNameAlreadyExists')
+        : t('upload.filesWithDuplicateContentFound')
   const description =
     nameConflict && duplicate
-      ? '目标位置已有同名项目，并且云端已有内容完全一致的文件。'
+      ? t('upload.anItemWithThisNameExistsAtTheDestinationAndAnIdenticalFile')
       : isFolderConflict
-        ? '同名文件夹不能被文件覆盖，可以跳过或使用自动重命名保留。'
+        ? t('upload.aFolderCannotBeOverwrittenByAFileSkipItOrKeepBothWithAutomatic')
         : nameConflict
-          ? '目标位置已有同名文件，请选择跳过、保留两项或覆盖原文件。'
-          : '云端已存在内容完全相同的文件。引用只会在当前目录增加入口，不会重复上传或占用额外空间。'
+          ? t('upload.aFileWithThisNameAlreadyExistsAtTheDestinationSkipItKeepBothOr')
+          : t('upload.anIdenticalFileAlreadyExistsInTheCloudReferencingItAddsAnEntry')
 
   return (
     <Modal
@@ -96,19 +99,17 @@ export function UploadConflictDialog({ pending, onChoose }: UploadConflictDialog
       footer={(
         <>
           <Button variant="ghost" onClick={() => onChoose('skip')}>
-            跳过
-          </Button>
+            {[' ', t('upload.skip'), ' ']}</Button>
           <Button variant="outline" onClick={() => onChoose('keep_both')}>
             {duplicate
               ? nameConflict
-                ? '引用并保留'
-                : '引用到当前目录'
-              : '仍然保留'}
+                ? t('upload.referenceAndKeepBoth')
+                : t('upload.referenceInThisFolder')
+              : t('upload.keepBoth')}
           </Button>
           {check.overwrite_target && (
             <Button variant="destructive" onClick={() => onChoose('overwrite')}>
-              覆盖原文件
-            </Button>
+              {[' ', t('upload.replaceOriginal'), ' ']}</Button>
           )}
         </>
       )}
@@ -133,13 +134,11 @@ export function UploadConflictDialog({ pending, onChoose }: UploadConflictDialog
           <div className="rounded-xl border border-border p-3.5">
             <div className="mb-2.5 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
               <WarningCircle size={15} />
-              同名冲突
-            </div>
-            <ConflictItem node={nameConflict} label="目标位置已存在" />
+              {[' ', t('upload.nameConflicts'), ' ']}</div>
+            <ConflictItem node={nameConflict} label={t('upload.destinationAlreadyExists')} />
             {check.suggested_name && (
               <p className="mt-3 text-xs leading-5 text-muted-foreground">
-                选择“仍然保留”时，将自动保存为
-                <span className="mx-1 font-medium text-foreground">{check.suggested_name}</span>
+                {[' ', t('upload.choosingKeepBothSavesTheFileAs'), ' ']}<span className="mx-1 font-medium text-foreground">{check.suggested_name}</span>
               </p>
             )}
           </div>
@@ -149,12 +148,10 @@ export function UploadConflictDialog({ pending, onChoose }: UploadConflictDialog
           <div className="rounded-xl border border-border p-3.5">
             <div className="mb-2.5 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
               <Copy size={15} />
-              内容重复 · SHA-256 与大小一致
-            </div>
-            <ConflictItem node={duplicate} label="已有相同内容" />
+              {[' ', t('upload.duplicateContentSha256AndSizeMatch'), ' ']}</div>
+            <ConflictItem node={duplicate} label={t('upload.identicalContentAlreadyExists')} />
             <p className="mt-3 text-xs leading-5 text-muted-foreground">
-              引用已有文件不会重新上传数据，多个目录共享同一份文件内容。
-            </p>
+              {[' ', t('upload.referencingAnExistingFileDoesNotUploadDataAgainMultipleFolders'), ' ']}</p>
           </div>
         )}
       </div>

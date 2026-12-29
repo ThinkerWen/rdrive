@@ -14,9 +14,9 @@ export interface Node {
   parent_id: string | null
   space: 'default' | 'private'
   name: string
+  mime_type: string
   kind: 'folder' | 'file'
   size_bytes: number
-  mime_type: string
   current_version_id: string | null
   version: number
   change_seq: number
@@ -30,12 +30,22 @@ export interface UploadSession {
   parent_id: string | null
   space: 'default' | 'private'
   name: string
+  mime_type: string
   size_bytes: number
   chunk_size: number
   part_count: number
   state: string
+  result_node_id?: string | null
   checksum_sha256?: string | null
   expires_at: string
+}
+
+export interface UploadPart {
+  session_id: string
+  part_no: number
+  size_bytes: number
+  checksum_sha256: string
+  received_at: string
 }
 
 export type UploadConflictPolicy = 'strict' | 'keep_both' | 'overwrite' | 'reuse' | 'skip'

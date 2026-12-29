@@ -1,3 +1,4 @@
+import { t } from '@/i18n'
 import {
   ArrowSquareOut,
   ArrowsClockwise,
@@ -90,7 +91,7 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
         await uploadImagebedImage(file)
         uploaded += 1
       }
-      notify(uploaded === 1 ? '图片已上传' : `已上传 ${uploaded} 张图片`)
+      notify(uploaded === 1 ? t('imagebed.imageUploaded') : t('imagebed.uploadedImages', [uploaded]))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     } finally {
@@ -108,7 +109,7 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
       if (preview?.id === deleteTarget.id) setPreview(null)
       setDeleteTarget(null)
       await loadImages(false)
-      notify('图片已移入回收站，短链已失效')
+      notify(t('imagebed.imageMovedToTrashAndItsShortLinkIsNowInactive'))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     } finally {
@@ -119,9 +120,9 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
   async function copyText(value: string, label: string) {
     try {
       await navigator.clipboard.writeText(value)
-      notify(`${label}已复制`)
+      notify(t('imagebed.copied', [label]))
     } catch {
-      notify('浏览器不允许访问剪贴板，请手动复制', 'error')
+      notify(t('imagebed.theBrowserBlockedClipboardAccessCopyItManually'), 'error')
     }
   }
 
@@ -138,10 +139,10 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
           <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-accent text-accent-foreground">
             <ImageSquare weight="fill" size={18} />
           </span>
-          <h1 className="shrink-0 text-sm font-semibold">图床</h1>
+          <h1 className="shrink-0 text-sm font-semibold">{t('imagebed.imageBed')}</h1>
           {!loading && (
             <span className="truncate text-xs text-muted-foreground">
-              {images.length} 张图片 · {formatBytes(totalSize)}
+              {images.length} {[' ', t('imagebed.images'), ' ']}{formatBytes(totalSize)}
             </span>
           )}
         </ToolbarCard>
@@ -153,7 +154,7 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
             onClick={() => void loadImages(false)}
           >
             <ArrowsClockwise data-icon="inline-start" />
-            <span className="hidden sm:inline">刷新</span>
+            <span className="hidden sm:inline">{t('imagebed.refresh')}</span>
           </Button>
           <Button
             size="sm"
@@ -166,7 +167,7 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
             ) : (
               <UploadSimple data-icon="inline-start" />
             )}
-            <span className="hidden sm:inline">{uploading ? '正在上传' : '上传图片'}</span>
+            <span className="hidden sm:inline">{uploading ? t('imagebed.uploading') : t('imagebed.uploadImages')}</span>
           </Button>
           <input
             ref={fileInput}
@@ -184,7 +185,7 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
           <div className="flex shrink-0 items-center gap-3 border-b border-border bg-accent/50 px-4 py-2.5">
             <Spinner className="text-primary" />
             <span className="min-w-0 flex-1 truncate text-xs">
-              正在上传 {uploading.current}/{uploading.total} · {uploading.name}
+              {[' ', t('imagebed.uploading'), ' ']}{uploading.current}/{uploading.total} · {uploading.name}
             </span>
             <span className="text-xs tabular-nums text-muted-foreground">
               {Math.round(((uploading.current - 1) / uploading.total) * 100)}%
@@ -204,20 +205,19 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
         ) : images.length === 0 ? (
           <EmptyState
             icon={ImageSquare}
-            title="还没有图片"
-            description="上传图片后会自动生成公开短链。"
+            title={t('imagebed.noImagesYet')}
+            description={t('imagebed.uploadedImagesAutomaticallyReceiveAPublicShortLink')}
             action={(
               <Button size="sm" onClick={() => fileInput.current?.click()} {...uploadDrop}>
                 <UploadSimple data-icon="inline-start" />
-                上传图片
-              </Button>
+                {[' ', t('imagebed.uploadImages'), ' ']}</Button>
             )}
           />
         ) : (
           <>
             <div className="flex h-11 shrink-0 items-center justify-between border-b border-border px-4">
-              <h2 className="truncate text-sm font-medium">全部图片</h2>
-              <span className="shrink-0 text-xs text-muted-foreground">{images.length} 张</span>
+              <h2 className="truncate text-sm font-medium">{t('imagebed.allImages')}</h2>
+              <span className="shrink-0 text-xs text-muted-foreground">{images.length} {[' ', t('imagebed.images2')]}</span>
             </div>
             <div className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto">
               <div className="grid grid-cols-2 gap-x-4 gap-y-6 p-4 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
@@ -258,15 +258,15 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
                           <Button
                             variant="secondary"
                             size="icon-xs"
-                            aria-label="复制短链"
-                            onClick={() => void copyText(image.url, '短链')}
+                            aria-label={t('imagebed.copyShortLink')}
+                            onClick={() => void copyText(image.url, t('imagebed.shortLink'))}
                           >
                             <LinkSimple />
                           </Button>
                           <Button
                             variant="secondary"
                             size="icon-xs"
-                            aria-label="复制 Markdown"
+                            aria-label={t('imagebed.copyMarkdown')}
                             onClick={() => void copyText(image.markdown, 'Markdown')}
                           >
                             <Copy />
@@ -274,7 +274,7 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
                           <Button
                             variant="secondary"
                             size="icon-xs"
-                            aria-label="删除图片"
+                            aria-label={t('imagebed.deleteImage')}
                             onClick={() => setDeleteTarget(image)}
                           >
                             <Trash />
@@ -288,21 +288,17 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
                       <ContextMenuGroup>
                         <ContextMenuItem onSelect={() => setPreview(image)}>
                           <ImageSquare data-icon="inline-start" />
-                          查看图片
-                        </ContextMenuItem>
-                        <ContextMenuItem onSelect={() => void copyText(image.url, '短链')}>
+                          {[' ', t('imagebed.viewImage'), ' ']}</ContextMenuItem>
+                        <ContextMenuItem onSelect={() => void copyText(image.url, t('imagebed.shortLink'))}>
                           <LinkSimple data-icon="inline-start" />
-                          复制短链
-                        </ContextMenuItem>
+                          {[' ', t('imagebed.copyShortLink'), ' ']}</ContextMenuItem>
                         <ContextMenuItem onSelect={() => void copyText(image.markdown, 'Markdown')}>
                           <Copy data-icon="inline-start" />
-                          复制 Markdown
-                        </ContextMenuItem>
+                          {[' ', t('imagebed.copyMarkdown'), ' ']}</ContextMenuItem>
                         <ContextMenuItem asChild>
                           <a href={image.url} target="_blank" rel="noreferrer">
                             <ArrowSquareOut data-icon="inline-start" />
-                            打开原图
-                          </a>
+                            {[' ', t('imagebed.openOriginal'), ' ']}</a>
                         </ContextMenuItem>
                       </ContextMenuGroup>
                       <ContextMenuSeparator />
@@ -311,8 +307,7 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
                         onSelect={() => setDeleteTarget(image)}
                       >
                         <Trash data-icon="inline-start" />
-                        移入回收站
-                      </ContextMenuItem>
+                        {[' ', t('imagebed.moveToTrash'), ' ']}</ContextMenuItem>
                     </ContextMenuContent>
                   </ContextMenu>
                 ))}
@@ -324,14 +319,13 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
 
       <Modal
         open={Boolean(preview)}
-        title={preview?.name ?? '图片预览'}
+        title={preview?.name ?? t('imagebed.imagePreview')}
         contentClassName="sm:max-w-2xl"
         onOpenAutoFocus={(event) => event.preventDefault()}
         onClose={() => setPreview(null)}
         footer={(
           <Button autoFocus onClick={() => setPreview(null)}>
-            完成
-          </Button>
+            {[' ', t('imagebed.done'), ' ']}</Button>
         )}
       >
         {preview && (
@@ -345,7 +339,7 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
             </div>
             <FieldGroup>
               <Field>
-                <FieldLabel htmlFor="imagebed-preview-url">短链</FieldLabel>
+                <FieldLabel htmlFor="imagebed-preview-url">{t('imagebed.shortLink')}</FieldLabel>
                 <div className="flex items-center gap-2">
                   <Input
                     id="imagebed-preview-url"
@@ -355,11 +349,10 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
                   />
                   <Button
                     variant="outline"
-                    onClick={() => void copyText(preview.url, '短链')}
+                    onClick={() => void copyText(preview.url, t('imagebed.shortLink'))}
                   >
                     <Copy data-icon="inline-start" />
-                    复制
-                  </Button>
+                    {[' ', t('imagebed.copy'), ' ']}</Button>
                 </div>
               </Field>
               <Field>
@@ -376,8 +369,7 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
                     onClick={() => void copyText(preview.markdown, 'Markdown')}
                   >
                     <Copy data-icon="inline-start" />
-                    复制
-                  </Button>
+                    {[' ', t('imagebed.copy'), ' ']}</Button>
                 </div>
               </Field>
             </FieldGroup>
@@ -391,13 +383,12 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
       >
         <AlertDialogContent className="sm:max-w-md">
           <AlertDialogHeader>
-            <AlertDialogTitle>删除这张图片？</AlertDialogTitle>
+            <AlertDialogTitle>{t('imagebed.deleteThisImage')}</AlertDialogTitle>
             <AlertDialogDescription>
-              图片会移入回收站，并且公开短链将立即无法访问。
-            </AlertDialogDescription>
+              {[' ', t('imagebed.theImageMovesToTrashAndItsPublicShortLinkStopsWorkingImmediately'), ' ']}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleting}>取消</AlertDialogCancel>
+            <AlertDialogCancel disabled={deleting}>{t('imagebed.cancel')}</AlertDialogCancel>
             <AlertDialogAction
               variant="destructive"
               disabled={deleting}
@@ -407,8 +398,7 @@ export function ImagebedView({ notify }: ImagebedViewProps) {
               }}
             >
               {deleting && <Spinner />}
-              移入回收站
-            </AlertDialogAction>
+              {[' ', t('imagebed.moveToTrash'), ' ']}</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

@@ -1,4 +1,4 @@
-import { t } from '@/i18n'
+import { isMessageKey, t } from '@/i18n'
 
 export type DocumentPreviewKind = 'markdown' | 'csv' | 'code' | 'text'
 
@@ -115,7 +115,7 @@ const FORMAT_LABELS: Record<string, string> = {
   makefile: 'Makefile',
   markdown: 'Markdown',
   php: 'PHP',
-  plaintext: '纯文本',
+  plaintext: 'files.plainText',
   python: 'Python',
   ruby: 'Ruby',
   rust: 'Rust',
@@ -288,8 +288,9 @@ export function normalizeCodeLanguage(language?: string): string {
 
 export function documentLanguageLabel(language?: string): string {
   const canonical = canonicalLanguage(language)
-  if (!canonical) return language?.trim() || t('纯文本')
-  return t(FORMAT_LABELS[canonical] ?? canonical.toUpperCase())
+  if (!canonical) return language?.trim() || t('files.plainText')
+  const label = FORMAT_LABELS[canonical] ?? canonical.toUpperCase()
+  return isMessageKey(label) ? t(label) : label
 }
 
 export function inferDocumentFormat(input: {
@@ -318,7 +319,7 @@ export function inferDocumentFormat(input: {
   if (language === 'xml' && ['html', 'htm', 'xhtml'].includes(extension)) {
     label = 'HTML'
   }
-  return { kind, language, label: t(label) }
+  return { kind, language, label: isMessageKey(label) ? t(label) : label }
 }
 
 export function isTextPreviewable(name?: string, mimeType?: string): boolean {

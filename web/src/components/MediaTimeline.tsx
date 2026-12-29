@@ -61,30 +61,30 @@ export function MediaTimeline({ kind, value, onChange, revision }: TimelineProps
     <div className="flex shrink-0 items-center gap-0.5">
       <Button variant="ghost" size="sm" onClick={() => { setMonth(null); setOpen(true) }}>
         <CalendarBlank />
-        {value ? periodLabel(value.period, locale) : t('时间轴')}
+        {value ? periodLabel(value.period, locale) : t('common.timeline')}
       </Button>
       {value && (
-        <Button variant="ghost" size="icon" aria-label={t('全部日期')} onClick={() => choose(null)}>
+        <Button variant="ghost" size="icon" aria-label={t('common.allDates')} onClick={() => choose(null)}>
           <X />
         </Button>
       )}
-      <Modal open={open} title={t('时间轴')} onClose={() => setOpen(false)}>
+      <Modal open={open} title={t('common.timeline')} onClose={() => setOpen(false)}>
         <div className="flex items-center justify-between gap-2">
           {month ? (
             <Button variant="ghost" size="sm" onClick={() => setMonth(null)}>
               <CaretLeft />{periodLabel(month.period, locale)}
             </Button>
           ) : (
-            <Button variant="ghost" size="sm" onClick={() => choose(null)}>{t('全部日期')}</Button>
+            <Button variant="ghost" size="sm" onClick={() => choose(null)}>{t('common.allDates')}</Button>
           )}
           {month && (
-            <Button variant="outline" size="sm" onClick={() => choose(month)}>{t('查看整月')}</Button>
+            <Button variant="outline" size="sm" onClick={() => choose(month)}>{t('common.viewMonth')}</Button>
           )}
         </div>
         <div key={month?.period ?? 'months'} className="max-h-[52dvh] overflow-y-auto py-1">
           {error ? <p role="alert" className="p-3 text-sm text-destructive">{error}</p> :
-            !items ? <p className="p-3 text-sm text-muted-foreground">{t('加载中…')}</p> :
-            !items.length ? <p className="p-3 text-sm text-muted-foreground">{t('暂无媒体')}</p> :
+            !items ? <p className="p-3 text-sm text-muted-foreground">{t('common.loading')}</p> :
+            !items.length ? <p className="p-3 text-sm text-muted-foreground">{t('common.noMedia')}</p> :
             items.map((bucket) => (
               <Button
                 key={bucket.period}

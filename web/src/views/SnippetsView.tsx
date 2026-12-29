@@ -1,3 +1,4 @@
+import { t } from '@/i18n'
 import {
   CheckCircle,
   Clock,
@@ -113,7 +114,7 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
       setDocuments((items) =>
         items.map((item) => item.id === document.node.id ? document.node : item),
       )
-      notify('文档已保存为新版本')
+      notify(t('snippets.documentSavedAsANewVersion'))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     } finally {
@@ -137,7 +138,7 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
       setSavedContent('')
       setMode('edit')
       setReload((value) => value + 1)
-      notify('文档已创建')
+      notify(t('snippets.documentCreated'))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     }
@@ -145,7 +146,7 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
 
   async function moveToTrash(node: Node) {
     if (active?.node.id === node.id && content !== savedContent) {
-      notify('当前文档有未保存更改，请先保存后再移入回收站', 'error')
+      notify(t('snippets.saveYourChangesBeforeMovingThisDocumentToTrash'), 'error')
       return
     }
     try {
@@ -156,7 +157,7 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
         setSavedContent('')
       }
       setReload((value) => value + 1)
-      notify('已移入回收站')
+      notify(t('snippets.movedToTrash'))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     }
@@ -188,15 +189,14 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
           <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-accent text-accent-foreground">
             <Notebook weight="fill" size={18} />
           </span>
-          <h1 className="shrink-0 text-sm font-semibold">文档与片段</h1>
+          <h1 className="shrink-0 text-sm font-semibold">{t('snippets.documentsSnippets')}</h1>
           <span className="truncate text-xs text-muted-foreground">
-            带版本与 ETag 的文本文件
-          </span>
+            {[' ', t('snippets.versionedTextFilesWithEtags'), ' ']}</span>
         </ToolbarCard>
         <ToolbarActions>
           <Button size="sm" onClick={() => setCreating(true)}>
             <Plus data-icon="inline-start" />
-            <span className="hidden sm:inline">新建文档</span>
+            <span className="hidden sm:inline">{t('snippets.newDocument')}</span>
           </Button>
         </ToolbarActions>
       </ToolbarRow>
@@ -213,8 +213,8 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
                 <Input
                   value={search}
                   onChange={(event) => setSearch(event.target.value)}
-                  placeholder="搜索文档"
-                  aria-label="搜索文档"
+                  placeholder={t('snippets.searchDocuments')}
+                  aria-label={t('snippets.searchDocuments')}
                   className="h-8 border-0 bg-secondary pl-8 shadow-none focus-visible:ring-1"
                 />
               </div>
@@ -232,7 +232,7 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
                 ))
               ) : filtered.length === 0 ? (
                 <div className="px-3 py-8 text-center text-xs text-muted-foreground">
-                  {documents.length === 0 ? '还没有文档' : '没有匹配的文档'}
+                  {documents.length === 0 ? t('snippets.noDocumentsYet') : t('snippets.noMatchingDocuments')}
                 </div>
               ) : (
                 <div className="flex flex-col gap-0.5">
@@ -273,23 +273,20 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
                           <ContextMenuGroup>
                             <ContextMenuItem onSelect={() => void openDocument(node.id)}>
                               <FileText data-icon="inline-start" />
-                              打开文档
-                            </ContextMenuItem>
+                              {[' ', t('snippets.openDocument'), ' ']}</ContextMenuItem>
                             <ContextMenuItem
                               onSelect={() => {
                                 void navigator.clipboard.writeText(node.name)
-                                notify('名称已复制')
+                                notify(t('snippets.nameCopied'))
                               }}
                             >
                               <Copy data-icon="inline-start" />
-                              复制名称
-                            </ContextMenuItem>
+                              {[' ', t('snippets.copyName'), ' ']}</ContextMenuItem>
                           </ContextMenuGroup>
                           <ContextMenuSeparator />
                           <ContextMenuItem variant="destructive" onSelect={() => void moveToTrash(node)}>
                             <Trash data-icon="inline-start" />
-                            移入回收站
-                          </ContextMenuItem>
+                            {[' ', t('snippets.moveToTrash'), ' ']}</ContextMenuItem>
                         </ContextMenuContent>
                       </ContextMenu>
                     )
@@ -298,8 +295,7 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
               )}
             </div>
             <div className="hidden shrink-0 border-t border-border px-3 py-2 text-[11px] text-muted-foreground md:block">
-              文本文件共享版本、回收站与同步
-            </div>
+              {[' ', t('snippets.textFilesShareVersioningTrashAndSync'), ' ']}</div>
           </aside>
 
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -319,16 +315,14 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
                       {dirty ? (
                         <>
                           <Clock className="text-warning" />
-                          有未保存更改
-                        </>
+                          {[' ', t('snippets.unsavedChanges'), ' ']}</>
                       ) : (
                         <>
                           <CheckCircle weight="fill" className="text-success" />
-                          已保存
-                        </>
+                          {[' ', t('snippets.saved'), ' ']}</>
                       )}
                       <span>·</span>
-                      <span>版本 {active.node.version}</span>
+                      <span>{[t('snippets.version'), ' ']}{active.node.version}</span>
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
@@ -336,18 +330,18 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
                       <TabsTrigger
                         value="edit"
                         className="h-6 px-2 text-xs"
-                        aria-label="编辑文档"
+                        aria-label={t('snippets.editDocument')}
                       >
                         <PencilSimple />
-                        <span className="hidden sm:inline">编辑</span>
+                        <span className="hidden sm:inline">{t('snippets.edit')}</span>
                       </TabsTrigger>
                       <TabsTrigger
                         value="preview"
                         className="h-6 px-2 text-xs"
-                        aria-label="预览文档"
+                        aria-label={t('snippets.previewDocument')}
                       >
                         <Eye />
-                        <span className="hidden sm:inline">预览</span>
+                        <span className="hidden sm:inline">{t('snippets.preview')}</span>
                       </TabsTrigger>
                     </TabsList>
                     <Button size="sm" onClick={() => void save()} disabled={!dirty || saving}>
@@ -356,7 +350,7 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
                       ) : (
                         <FloppyDisk data-icon="inline-start" />
                       )}
-                      {saving ? '保存中…' : '保存'}
+                      {saving ? t('snippets.saving') : t('snippets.save')}
                     </Button>
                   </div>
                 </header>
@@ -367,8 +361,8 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
                     onChange={(event) => setContent(event.target.value)}
                     onKeyDown={handleEditorKey}
                     spellCheck={false}
-                    placeholder="开始书写…"
-                    aria-label="文档内容"
+                    placeholder={t('snippets.startWriting')}
+                    aria-label={t('snippets.documentContent')}
                   />
                 </TabsContent>
                 <TabsContent
@@ -380,14 +374,14 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
                     name={active.node.name}
                     language={active.language}
                     mimeType={active.node.mime_type}
-                    emptyLabel="切换到编辑模式开始书写。"
+                    emptyLabel={t('snippets.switchToEditModeToStartWriting')}
                     className="h-full flex-1"
                   />
                 </TabsContent>
                 <footer className="flex h-8 shrink-0 items-center gap-4 border-t border-border px-4 text-[11px] text-muted-foreground">
-                  <span>{content.length} 字符</span>
-                  <span>{content.split('\n').length} 行</span>
-                  <span className="hidden sm:inline">⌘/Ctrl + S 保存</span>
+                  <span>{content.length} {[' ', t('snippets.characters')]}</span>
+                  <span>{content.split('\n').length} {[' ', t('snippets.rows')]}</span>
+                  <span className="hidden sm:inline">{t('snippets.ctrlSToSave')}</span>
                   <span className="ml-auto truncate font-mono">
                     ETag {active.etag.slice(0, 10)}
                   </span>
@@ -396,13 +390,12 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
             ) : (
               <EmptyState
                 icon={FileText}
-                title="选择或创建一篇文档"
-                description="每次保存都会生成不可变 Blob 版本；ETag 帮你避免覆盖其他设备上的修改。"
+                title={t('snippets.selectOrCreateADocument')}
+                description={t('snippets.eachSaveCreatesAnImmutableBlobVersionEtagsPreventAccidentally')}
                 action={
                   <Button size="sm" onClick={() => setCreating(true)}>
                     <Plus data-icon="inline-start" />
-                    新建文档
-                  </Button>
+                    {[' ', t('snippets.newDocument'), ' ']}</Button>
                 }
               />
             )}
@@ -412,33 +405,31 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
 
       <Modal
         open={creating}
-        title="新建文档"
-        description="名称可不带扩展名，系统会根据语言补全并决定 MIME。"
+        title={t('snippets.newDocument')}
+        description={t('snippets.theExtensionIsOptionalRdriveAddsItFromTheSelectedLanguageAnd')}
         onClose={() => setCreating(false)}
         footer={(
           <>
             <Button variant="ghost" onClick={() => setCreating(false)}>
-              取消
-            </Button>
+              {[' ', t('snippets.cancel'), ' ']}</Button>
             <Button onClick={() => void create()} disabled={!name.trim()}>
-              创建
-            </Button>
+              {[' ', t('snippets.create'), ' ']}</Button>
           </>
         )}
       >
         <FieldGroup>
           <Field>
-            <FieldLabel htmlFor="document-name">文档名称</FieldLabel>
+            <FieldLabel htmlFor="document-name">{t('snippets.documentName')}</FieldLabel>
             <Input
               id="document-name"
               value={name}
               onChange={(event) => setName(event.target.value)}
-              placeholder="例如 架构决策"
+              placeholder={t('snippets.forExampleArchitectureDecisions')}
               autoFocus
             />
           </Field>
           <Field>
-            <FieldLabel htmlFor="document-language">语言</FieldLabel>
+            <FieldLabel htmlFor="document-language">{t('snippets.language')}</FieldLabel>
             <Select value={language} onValueChange={setLanguage}>
               <SelectTrigger id="document-language" className="w-full">
                 <SelectValue />
@@ -447,7 +438,7 @@ export function SnippetsView({ notify }: SnippetsViewProps) {
                 <SelectGroup>
                   <SelectItem value="markdown">Markdown</SelectItem>
                   <SelectItem value="csv">CSV</SelectItem>
-                  <SelectItem value="text">纯文本</SelectItem>
+                  <SelectItem value="text">{t('snippets.plainText')}</SelectItem>
                   <SelectItem value="rust">Rust</SelectItem>
                   <SelectItem value="typescript">TypeScript</SelectItem>
                   <SelectItem value="javascript">JavaScript</SelectItem>

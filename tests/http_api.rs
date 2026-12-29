@@ -168,6 +168,23 @@ async fn http_transport_supports_stream_range_share_and_etag() {
         .clone()
         .oneshot(
             Request::builder()
+                .uri(format!("/api/v1/uploads/{upload_id}/parts"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let parts = json(response).await;
+    assert_eq!(parts.as_array().unwrap().len(), 1);
+    assert_eq!(parts[0]["part_no"], 1);
+    assert_eq!(parts[0]["size_bytes"], 11);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
                 .method(Method::POST)
                 .uri(format!("/api/v1/uploads/{upload_id}/check"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
@@ -666,4 +683,196 @@ async fn storage_settings_api_switches_backend_without_exposing_secret() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(json(response).await["state"], "initialized");
+}
+
+#[tokio::test]
+async fn upload_parts_requires_auth_and_isolates_spaces() {
+    let app = app().await;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/initialize")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username": "partsowner", "password": "correct-horse"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let auth = json(response).await;
+    let token = auth["token"].as_str().unwrap().to_string();
+    let bearer = format!("Bearer {token}");
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/uploads")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "parent_id": null,
+                        "name": "parts.txt",
+                        "size_bytes": 5,
+                        "mime_type": "text/plain"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let upload_id = json(response).await["id"].as_str().unwrap().to_string();
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/uploads/{upload_id}/parts"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/uploads/missing-session/parts")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/vault/uploads/{upload_id}/parts"))
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/vault/setup")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"password": "vault-secret-123"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let vault_token = json(response).await["token"].as_str().unwrap().to_string();
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/vault/uploads/{upload_id}/parts"))
+                .header(header::AUTHORIZATION, &bearer)
+                .header("x-vault-token", &vault_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/vault/uploads")
+                .header(header::AUTHORIZATION, &bearer)
+                .header("x-vault-token", &vault_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "parent_id": null,
+                        "name": "secret.txt",
+                        "size_bytes": 5,
+                        "mime_type": "text/plain"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let vault_upload_id = json(response).await["id"].as_str().unwrap().to_string();
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/uploads/{vault_upload_id}/parts"))
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/v1/uploads/{upload_id}/parts/1"))
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::from("hello"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/uploads/{upload_id}/parts"))
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let parts = json(response).await;
+    assert_eq!(parts.as_array().unwrap().len(), 1);
+    assert_eq!(parts[0]["part_no"], 1);
+    assert_eq!(parts[0]["size_bytes"], 5);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/uploads/{upload_id}/complete"))
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = app
+        .oneshot(
+            Request::get(format!("/api/v1/uploads/{upload_id}/parts"))
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
 }

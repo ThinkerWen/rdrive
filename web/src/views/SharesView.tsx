@@ -1,3 +1,4 @@
+import { t } from '@/i18n'
 import {
   ArrowSquareOut,
   Clock,
@@ -67,7 +68,7 @@ export function SharesView({ notify }: SharesViewProps) {
     try {
       await api.delete(`/shares/${link.id}`)
       setReload((value) => value + 1)
-      notify('访问链接已撤销')
+      notify(t('shares.shareLinkRevoked'))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     }
@@ -75,7 +76,7 @@ export function SharesView({ notify }: SharesViewProps) {
 
   function copyLink(link: AccessLink) {
     void navigator.clipboard.writeText(`${window.location.origin}/s/${link.token}`)
-    notify('链接已复制')
+    notify(t('shares.linkCopied'))
   }
 
   function beginPasswordUpdate(link: AccessLink) {
@@ -100,7 +101,7 @@ export function SharesView({ notify }: SharesViewProps) {
       setLinks((items) =>
         items.map((item) => (item.id === updated.id ? updated : item)),
       )
-      notify(updated.locked ? '访问密码已更新' : '已取消密码保护')
+      notify(updated.locked ? t('shares.accessPasswordUpdated') : t('shares.passwordProtectionRemoved'))
       closePasswordDialog()
     } catch (cause) {
       notify(errorMessage(cause), 'error')
@@ -116,8 +117,8 @@ export function SharesView({ notify }: SharesViewProps) {
           <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-accent text-accent-foreground">
             <ShareNetwork weight="fill" size={18} />
           </span>
-          <h1 className="shrink-0 text-sm font-semibold">分享</h1>
-          <span className="truncate text-xs text-muted-foreground">统一访问链接</span>
+          <h1 className="shrink-0 text-sm font-semibold">{t('shares.shares')}</h1>
+          <span className="truncate text-xs text-muted-foreground">{t('shares.unifiedAccessLink')}</span>
           <Badge variant="secondary" className="ml-auto h-5 shrink-0 text-[11px] text-muted-foreground">
             {links.length}
           </Badge>
@@ -129,10 +130,9 @@ export function SharesView({ notify }: SharesViewProps) {
           <div className="p-3 pb-0 sm:p-4 sm:pb-0">
             <Alert className="border-primary/15 bg-accent/45">
               <ShieldCheck className="text-primary" />
-              <AlertTitle>统一的访问控制</AlertTitle>
+              <AlertTitle>{t('shares.unifiedAccessControl')}</AlertTitle>
               <AlertDescription>
-                在“我的空间”中为任意文件创建分享；密码经 Argon2id 保存，解锁后签发短期授权，不会进入 URL。
-              </AlertDescription>
+                {[' ', t('shares.createShareLinksFromAnyFileInMySpacePasswordsAreStoredWithArgon2'), ' ']}</AlertDescription>
             </Alert>
           </div>
 
@@ -151,8 +151,8 @@ export function SharesView({ notify }: SharesViewProps) {
           ) : links.length === 0 ? (
             <EmptyState
               icon={LinkSimple}
-              title="还没有分享链接"
-              description="从“我的空间”文件列表选择一个文件并点击分享按钮，即可生成受控的访问链接。"
+              title={t('shares.noShareLinksYet')}
+              description={t('shares.chooseAFileInMySpaceAndClickShareToCreateAControlledAccessLink')}
               className="min-h-64"
             />
           ) : (
@@ -175,8 +175,7 @@ export function SharesView({ notify }: SharesViewProps) {
                               className="shrink-0 gap-1 bg-warning/15 text-warning"
                             >
                               <LockSimple size={11} weight="fill" />
-                              密码保护
-                            </Badge>
+                              {[' ', t('shares.passwordProtected'), ' ']}</Badge>
                           )}
                           <Badge
                             variant="secondary"
@@ -202,24 +201,23 @@ export function SharesView({ notify }: SharesViewProps) {
                           )}
                           <span className="flex items-center gap-1">
                             <Key size={12} />
-                            {link.view_count} 次访问
-                          </span>
-                          <span>{link.download_count} 次下载</span>
+                            {link.view_count} {[' ', t('shares.views'), ' ']}</span>
+                          <span>{link.download_count} {[' ', t('shares.downloads')]}</span>
                         </div>
                       </div>
                       <div className="flex shrink-0 items-center gap-1 self-end sm:self-center">
                         <IconAction
-                          label={link.locked ? '重置密码' : '设置密码'}
+                          label={link.locked ? t('shares.resetPassword') : t('shares.setPassword')}
                           onClick={() => beginPasswordUpdate(link)}
                           disabled={link.status !== 'active'}
                         >
                           <LockSimple />
                         </IconAction>
-                        <IconAction label="复制链接" onClick={() => copyLink(link)}>
+                        <IconAction label={t('shares.copyLink')} onClick={() => copyLink(link)}>
                           <Copy />
                         </IconAction>
                         <IconAction
-                          label="撤销分享"
+                          label={t('shares.revokeShare')}
                           variant="ghost"
                           className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                           onClick={() => void revoke(link)}
@@ -236,21 +234,19 @@ export function SharesView({ notify }: SharesViewProps) {
                     <ContextMenuGroup>
                       <ContextMenuItem onSelect={() => copyLink(link)}>
                         <Copy data-icon="inline-start" />
-                        复制链接
-                      </ContextMenuItem>
+                        {[' ', t('shares.copyLink'), ' ']}</ContextMenuItem>
                       <ContextMenuItem
                         disabled={link.status !== 'active'}
                         onSelect={() => window.open(`${window.location.origin}/s/${link.token}`, '_blank', 'noopener,noreferrer')}
                       >
                         <ArrowSquareOut data-icon="inline-start" />
-                        打开分享页
-                      </ContextMenuItem>
+                        {[' ', t('shares.openSharePage'), ' ']}</ContextMenuItem>
                       <ContextMenuItem
                         disabled={link.status !== 'active'}
                         onSelect={() => beginPasswordUpdate(link)}
                       >
                         <LockSimple data-icon="inline-start" />
-                        {link.locked ? '重置密码' : '设置密码'}
+                        {link.locked ? t('shares.resetPassword') : t('shares.setPassword')}
                       </ContextMenuItem>
                     </ContextMenuGroup>
                     <ContextMenuSeparator />
@@ -260,8 +256,7 @@ export function SharesView({ notify }: SharesViewProps) {
                       onSelect={() => void revoke(link)}
                     >
                       <Trash data-icon="inline-start" />
-                      撤销分享
-                    </ContextMenuItem>
+                      {[' ', t('shares.revokeShare'), ' ']}</ContextMenuItem>
                   </ContextMenuContent>
                 </ContextMenu>
               ))}
@@ -272,44 +267,43 @@ export function SharesView({ notify }: SharesViewProps) {
 
       <Modal
         open={Boolean(passwordTarget)}
-        title={passwordTarget?.locked ? '重置访问密码' : '设置访问密码'}
+        title={passwordTarget?.locked ? t('shares.resetAccessPassword') : t('shares.setAccessPassword')}
         description={
           passwordTarget
             ? passwordTarget.locked
-              ? `${passwordTarget.target_name} · 新密码保存后，旧的解锁授权会立即失效。`
-              : `${passwordTarget.target_name} · 设置后访问者需输入密码解锁才能预览或下载。`
+              ? t('shares.savingANewPasswordImmediatelyInvalidatesExistingUnlocks', [passwordTarget.target_name])
+              : t('shares.visitorsMustEnterThePasswordToPreviewOrDownload', [passwordTarget.target_name])
             : undefined
         }
         onClose={closePasswordDialog}
         footer={
           <>
             <Button variant="ghost" onClick={closePasswordDialog} disabled={passwordBusy}>
-              取消
-            </Button>
+              {[' ', t('shares.cancel'), ' ']}</Button>
             <Button onClick={() => void updatePassword()} disabled={passwordBusy}>
               {passwordBusy && <Spinner data-icon="inline-start" />}
               {passwordTarget?.locked && passwordValue.trim().length === 0
-                ? '取消密码保护'
-                : '保存密码'}
+                ? t('shares.removePasswordProtection')
+                : t('shares.savePassword')}
             </Button>
           </>
         }
       >
         <FieldGroup>
           <Field>
-            <FieldLabel htmlFor="share-reset-password">新密码</FieldLabel>
+            <FieldLabel htmlFor="share-reset-password">{t('shares.newPassword')}</FieldLabel>
             <Input
               id="share-reset-password"
               type="password"
               value={passwordValue}
               onChange={(event) => setPasswordValue(event.target.value)}
-              placeholder={passwordTarget?.locked ? '留空则取消密码保护' : '输入访问密码'}
+              placeholder={passwordTarget?.locked ? t('shares.leaveBlankToRemovePasswordProtection') : t('shares.enterAccessPassword')}
               autoFocus
             />
             <p className="text-[11px] text-muted-foreground">
               {passwordTarget?.locked
-                ? '留空保存将取消密码保护；修改后已解锁的访问授权会立即失效。'
-                : '设置密码后，访问者需要输入密码解锁才能预览或下载。'}
+                ? t('shares.leaveBlankToRemovePasswordProtectionChangingItImmediately')
+                : t('shares.afterSettingAPasswordVisitorsMustUnlockItBeforePreviewingOr')}
             </p>
           </Field>
         </FieldGroup>
@@ -319,8 +313,8 @@ export function SharesView({ notify }: SharesViewProps) {
 }
 
 function statusLabel(status: string) {
-  if (status === 'active') return '有效'
-  if (status === 'revoked') return '已撤销'
-  if (status === 'expired') return '已过期'
+  if (status === 'active') return t('shares.active')
+  if (status === 'revoked') return t('shares.revoked')
+  if (status === 'expired') return t('shares.expired')
   return status
 }

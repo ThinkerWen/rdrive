@@ -1,3 +1,4 @@
+import { t } from '@/i18n'
 import { Check, Translate } from '@phosphor-icons/react'
 import { useTranslation } from '@/i18n/react'
 import { Button } from '@/components/ui/button'
@@ -18,15 +19,15 @@ export function LanguageSwitch() {
           variant="ghost"
           size="icon"
           className="rounded-full"
-          aria-label={t('语言')}
-          title={t('语言')}
+          aria-label={t('common.language')}
+          title={t('common.language')}
         >
           <Translate />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="min-w-36">
         <DropdownMenuItem onSelect={() => setLocale('zh-CN')}>
-          <span className="flex-1">简体中文</span>
+          <span className="flex-1">{t('common.simplifiedChinese')}</span>
           {locale === 'zh-CN' && <Check weight="bold" />}
         </DropdownMenuItem>
         <DropdownMenuItem onSelect={() => setLocale('en')}>
