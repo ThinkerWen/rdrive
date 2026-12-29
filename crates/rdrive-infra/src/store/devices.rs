@@ -244,14 +244,15 @@ impl SqliteStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(database_error)?;
-        let collection_rows = sqlx::query(
-            "SELECT c.*, (SELECT COUNT(*) FROM visible_collection_assets ci WHERE ci.collection_id = c.id) AS item_count
-             FROM collections c WHERE c.owner_id = ? ORDER BY c.updated_at DESC, c.id",
-        )
-        .bind(owner_id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(database_error)?;
+        let sql = format!(
+            "SELECT {COLLECTION_COLUMNS} FROM collections c
+             WHERE c.owner_id = ? ORDER BY c.updated_at DESC, c.id"
+        );
+        let collection_rows = sqlx::query(&sql)
+            .bind(owner_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(database_error)?;
         let nodes = node_rows
             .iter()
             .map(row_to_node)
@@ -300,16 +301,16 @@ impl SqliteStore {
             .fetch_all(&mut *tx)
             .await
             .map_err(database_error)?;
-            let collection_rows = sqlx::query(
-                "SELECT c.*, 0 AS item_count
-                 FROM collections c
+            let sql = format!(
+                "SELECT {COLLECTION_COLUMNS} FROM collections c
                  WHERE c.owner_id = ?
-                 ORDER BY c.updated_at DESC, c.id",
-            )
-            .bind(owner_id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(database_error)?;
+                 ORDER BY c.updated_at DESC, c.id"
+            );
+            let collection_rows = sqlx::query(&sql)
+                .bind(owner_id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(database_error)?;
             let member_rows = sqlx::query(
                 "SELECT ca.collection_id, ca.asset_id, ca.added_at, m.file_id
                  FROM collections c

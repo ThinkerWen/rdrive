@@ -480,6 +480,7 @@ impl DriveService {
         space: NodeSpace,
         node_id: &str,
     ) -> Result<Vec<crate::NodeVersionView>, AppError> {
+        let _ = self.store.prune_file_history(self.clock.now()).await?;
         let node = self.get_node(owner_id, space, node_id).await?;
         if node.kind != NodeKind::File {
             return Err(AppError::NotFound("文件不存在".to_string()));

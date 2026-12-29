@@ -7,6 +7,7 @@ use std::{
 
 use bytes::Bytes;
 use chrono::{DateTime, Datelike, Duration, Utc};
+use futures_util::{StreamExt, stream};
 use rand::{
     RngCore,
     distributions::{Alphanumeric, Distribution},
@@ -23,19 +24,21 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::models::{
-    ApiTokenRecord, AppConfig, AuthResult, CleanupReport, CollectionInput, CompletedDerivative,
-    CompletedMediaProcessing, CreateLink, DeviceSession, DocumentInput, ImagebedAuthorizationView,
-    ImagebedImageView, ImagebedSettingsUpdate, ImagebedSettingsView, ImagebedUploadInput,
-    ImagebedUploadView, InitializeOwner, IssuedImagebedAuthorization, LoginRequest,
-    MediaDuplicateGroup, MediaMapCluster, MediaMemoryGroup, MediaPage, MediaProcessInput,
-    MediaStackGroup, MotionSourceInput, NewBlob, NewImagePublication, NewUpload, OpenedAvatar,
-    OpenedFile, OpenedPublicImage, PairDeviceInput, PublicLinkView, ResetImagebedAuthorization,
-    S3StorageSettings, S3StorageSettingsUpdate, StorageBackend, StorageSettings,
-    StorageSettingsSource, StorageSettingsUpdate, StorageSettingsView, StoredUserAvatar,
-    SyncApplyResult, SyncBootstrap, SyncDelta, SyncMutation, SyncProfileInput, UnlockGrant,
-    UploadCheck, UploadFinalizeResult, UploadLookupInput, VaultGrant, VaultStatus,
+    ApiTokenRecord, AppConfig, AuthResult, CleanupReport, CollectionInput, CollectionUpdateInput,
+    CompletedDerivative, CompletedMediaProcessing, CreateLink, DeviceSession, DocumentInput,
+    ImagebedAuthorizationView, ImagebedImageView, ImagebedSettingsUpdate, ImagebedSettingsView,
+    ImagebedUploadInput, ImagebedUploadView, InitializeOwner, IssuedImagebedAuthorization,
+    LoginRequest, MediaDuplicateGroup, MediaMapCluster, MediaMemoryGroup, MediaPage,
+    MediaProcessInput, MediaStackGroup, MediaUpdateInput, MotionSourceInput, NewBlob,
+    NewImagePublication, NewUpload, OpenedAvatar, OpenedFile, OpenedPublicImage, PairDeviceInput,
+    PublicLinkView, PublicShareItem, PublicUploadPolicyView, PublicUploadResult,
+    ResetImagebedAuthorization, S3StorageSettings, S3StorageSettingsUpdate, SecurityEventView,
+    SessionView, StorageBackend, StorageSettings, StorageSettingsSource, StorageSettingsUpdate,
+    StorageSettingsView, StoredUserAvatar, SyncApplyResult, SyncBootstrap, SyncDelta, SyncMutation,
+    SyncProfileInput, UnlockGrant, UploadCheck, UploadFinalizeResult, UploadLookupInput,
+    UploadPolicyInput, VaultGrant, VaultStatus,
 };
-use crate::ports::{BlobStore, Clock, DriveStore, MediaProcessor, PasswordHasher};
+use crate::ports::{BlobStore, ChunkStream, Clock, DriveStore, MediaProcessor, PasswordHasher};
 
 const IMAGEBED_PURPOSE: &str = "imagebed";
 const IMAGEBED_UPLOAD_SCOPE: &str = "imagebed:upload";
@@ -112,6 +115,7 @@ mod documents;
 mod files;
 mod imagebed;
 mod media;
+mod operations;
 mod settings;
 mod sharing;
 mod sync;
@@ -128,6 +132,8 @@ pub struct DriveService {
     applied_storage: RwLock<StorageSettings>,
     fallback_storage: StorageSettings,
     fallback_storage_source: StorageSettingsSource,
+    backup_directory: std::path::PathBuf,
+    backup_lock: tokio::sync::Mutex<()>,
 }
 
 impl DriveService {
@@ -139,6 +145,7 @@ impl DriveService {
         media: Arc<dyn MediaProcessor>,
         config: AppConfig,
     ) -> Self {
+        let backup_directory = config.backup_directory.clone();
         Self {
             store,
             blobs,
@@ -149,6 +156,8 @@ impl DriveService {
             applied_storage: RwLock::new(StorageSettings::default()),
             fallback_storage: StorageSettings::default(),
             fallback_storage_source: StorageSettingsSource::Default,
+            backup_directory,
+            backup_lock: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -311,6 +320,7 @@ fn link_view(link: AccessLink, locked: bool) -> PublicLinkView {
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
         .collect();
+    let kind = link.kind.clone();
     PublicLinkView {
         token: link.token,
         file_name: link.target_name,
@@ -319,6 +329,9 @@ fn link_view(link: AccessLink, locked: bool) -> PublicLinkView {
         locked,
         expires_at: link.expires_at,
         permissions,
+        kind,
+        items: Vec::new(),
+        upload: None,
     }
 }
 

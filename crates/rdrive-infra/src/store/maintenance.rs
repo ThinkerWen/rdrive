@@ -2,6 +2,7 @@ use super::*;
 
 impl SqliteStore {
     pub(crate) async fn cleanup(&self, now: DateTime<Utc>) -> Result<CleanupReport, AppError> {
+        let removed_versions = self.prune_file_history(now).await?;
         let mut tx = self.pool.begin().await.map_err(database_error)?;
         sqlx::query("DELETE FROM sync_snapshots WHERE expires_at<=?")
             .bind(now)
@@ -13,10 +14,13 @@ impl SqliteStore {
             expired_upload_ids: Vec::new(),
             expired_links: 0,
             expired_grants: 0,
+            expired_migration_copies: 0,
+            removed_versions,
             removed_blobs: 0,
             removed_changes: 0,
             removed_events: 0,
             orphan_object_keys: Vec::new(),
+            garbage_object_keys: Vec::new(),
         };
 
         let expired_uploads = sqlx::query(
@@ -52,21 +56,20 @@ impl SqliteStore {
             report.expired_upload_ids.push(id);
         }
 
-        report.expired_grants = sqlx::query(
-            "DELETE FROM access_grants WHERE expires_at <= ? OR revoked_at IS NOT NULL",
-        )
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(database_error)?
-        .rows_affected();
+        report.expired_grants =
+            sqlx::query("DELETE FROM share_grants WHERE expires_at <= ? OR revoked_at IS NOT NULL")
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(database_error)?
+                .rows_affected();
         sqlx::query("DELETE FROM vault_grants WHERE expires_at <= ? OR revoked_at IS NOT NULL")
             .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(database_error)?;
         report.expired_links = sqlx::query(
-            "UPDATE access_links SET status = 'expired'
+            "UPDATE share_links SET status = 'expired'
              WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?",
         )
         .bind(now)
@@ -131,6 +134,36 @@ impl SqliteStore {
             report
                 .orphan_object_keys
                 .push(BlobLocator::new(storage_id, key));
+        }
+
+        let garbage = sqlx::query(
+            "SELECT q.storage_id, q.storage_key
+             FROM storage_gc_queue q
+             WHERE q.available_at <= ?
+               AND NOT EXISTS (
+                   SELECT 1 FROM blobs b
+                   WHERE b.storage_id = q.storage_id AND b.storage_key = q.storage_key
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM media_derivatives d
+                   WHERE d.storage_id = q.storage_id AND d.storage_key = q.storage_key
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM user_avatars a
+                   WHERE a.storage_id = q.storage_id AND a.storage_key = q.storage_key
+               )
+             ORDER BY q.available_at, q.storage_id, q.storage_key
+             LIMIT 500",
+        )
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        for row in garbage {
+            report.garbage_object_keys.push(BlobLocator::new(
+                row.get::<String, _>("storage_id"),
+                row.get::<String, _>("storage_key"),
+            ));
         }
 
         let owners: Vec<String> = sqlx::query_scalar("SELECT owner_id FROM sync_sequences")

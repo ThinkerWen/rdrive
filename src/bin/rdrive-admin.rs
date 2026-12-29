@@ -1,4 +1,4 @@
-use rdrive_infra::schema;
+use rdrive_infra::{restore_bundle, schema, verify_bundle};
 use std::{env, path::PathBuf};
 
 #[tokio::main]
@@ -13,8 +13,16 @@ async fn main() -> anyhow::Result<()> {
         [cmd, source, out] if cmd == "restore" => {
             schema::restore(&PathBuf::from(source), &PathBuf::from(out)).await?
         }
+        [cmd, bundle] if cmd == "verify-bundle" => {
+            let report = verify_bundle(&PathBuf::from(bundle)).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        [cmd, bundle, out] if cmd == "restore-bundle" => {
+            let report = restore_bundle(&PathBuf::from(bundle), &PathBuf::from(out)).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         _ => anyhow::bail!(
-            "rdrive-admin verify DB | upgrade DB | backup DB NEW_BACKUP | restore BACKUP NEW_DB"
+            "rdrive-admin verify DB | upgrade DB | backup DB NEW_BACKUP | restore BACKUP NEW_DB | verify-bundle BUNDLE | restore-bundle BUNDLE NEW_DATA_DIR"
         ),
     }
     println!("操作完成");

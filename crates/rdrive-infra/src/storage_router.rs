@@ -195,6 +195,10 @@ impl BlobStore for StorageRouter {
         self.backend(source)?.open(source, offset, length).await
     }
 
+    async fn object_size(&self, source: &BlobLocator) -> Result<u64, AppError> {
+        self.backend(source)?.object_size(source).await
+    }
+
     async fn delete(&self, target: &BlobLocator) -> Result<(), AppError> {
         self.backend(target)?.delete(target).await
     }

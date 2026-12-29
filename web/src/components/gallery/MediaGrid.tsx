@@ -1,12 +1,16 @@
 import { t } from '@/i18n'
 import type { CSSProperties, RefObject } from 'react'
 import {
+  Archive,
   CheckSquare,
   DownloadSimple,
   Eye,
   FilmStrip,
+  ImageSquare,
+  PencilSimple,
   Play,
   Square,
+  Star,
   Trash,
   X,
 } from '@phosphor-icons/react'
@@ -49,6 +53,10 @@ interface MediaGridProps {
   onPreview: (asset: MediaAsset) => void
   onOpenTrash: (asset: MediaAsset) => void
   onRemoveItem: (assetId: string) => void
+  onToggleFavorite: (asset: MediaAsset) => void
+  onToggleArchive: (asset: MediaAsset) => void
+  onEditCaptureTime: (asset: MediaAsset) => void
+  onSetCover: (asset: MediaAsset) => void
   onLoadMore: () => void
 }
 
@@ -66,6 +74,10 @@ export function MediaGrid({
   onPreview,
   onOpenTrash,
   onRemoveItem,
+  onToggleFavorite,
+  onToggleArchive,
+  onEditCaptureTime,
+  onSetCover,
   onLoadMore,
 }: MediaGridProps) {
   return (
@@ -145,6 +157,11 @@ export function MediaGrid({
                       <Trash />
                     </IconAction>
                   )}
+                  {asset.favorite && (
+                    <span className="pointer-events-none absolute bottom-2 right-2 grid size-6 place-items-center rounded-full bg-background/85 text-amber-500 shadow-sm backdrop-blur">
+                      <Star weight="fill" size={12} />
+                    </span>
+                  )}
                 </div>
                 <div className="flex items-center gap-2 p-2.5">
                   <div className="min-w-0 flex-1">
@@ -193,6 +210,24 @@ export function MediaGrid({
                     <DownloadSimple data-icon="inline-start" />
                     {[' ', t('gallery.download'), ' ']}</a>
                 </ContextMenuItem>
+                <ContextMenuItem onSelect={() => onToggleFavorite(asset)}>
+                  <Star data-icon="inline-start" weight={asset.favorite ? 'fill' : 'regular'} />
+                  {asset.favorite ? t('gallery.unfavorite') : t('gallery.favorite')}
+                </ContextMenuItem>
+                <ContextMenuItem onSelect={() => onToggleArchive(asset)}>
+                  <Archive data-icon="inline-start" />
+                  {asset.archived ? t('gallery.unarchive') : t('gallery.archive')}
+                </ContextMenuItem>
+                <ContextMenuItem onSelect={() => onEditCaptureTime(asset)}>
+                  <PencilSimple data-icon="inline-start" />
+                  {t('gallery.editCaptureTime')}
+                </ContextMenuItem>
+                {showAside && activeCollection && (
+                  <ContextMenuItem onSelect={() => onSetCover(asset)}>
+                    <ImageSquare data-icon="inline-start" />
+                    {t('gallery.setAsCover')}
+                  </ContextMenuItem>
+                )}
                 {showAside && activeCollection && (
                   <ContextMenuItem onSelect={() => void onRemoveItem(asset.id)}>
                     <X data-icon="inline-start" />

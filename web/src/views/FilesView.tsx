@@ -16,6 +16,7 @@ import {
   FolderPlus,
   ListBullets,
   MagnifyingGlass,
+  ShareNetwork,
   SquaresFour,
   Trash,
   UploadSimple,
@@ -41,6 +42,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Spinner } from '@/components/ui/spinner'
+import { Switch } from '@/components/ui/switch'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { inferDocumentFormat, isTextPreviewable } from '@/lib/document-preview'
 import { uploadDropHandlers } from '@/lib/upload-drop'
@@ -86,7 +88,7 @@ export function FilesView({ ownerId, folderId, onNavigateFolder, notify }: Files
   const [newFolderName, setNewFolderName] = useState('')
   const [renameTarget, setRenameTarget] = useState<Node | null>(null)
   const [renameValue, setRenameValue] = useState('')
-  const [shareTarget, setShareTarget] = useState<Node | null>(null)
+  const [shareTargets, setShareTargets] = useState<Node[]>([])
   const [versionTarget, setVersionTarget] = useState<Node | null>(null)
   const [versions, setVersions] = useState<NodeVersion[]>([])
   const [versionsLoading, setVersionsLoading] = useState(false)
@@ -95,6 +97,11 @@ export function FilesView({ ownerId, folderId, onNavigateFolder, notify }: Files
   const [sharePassword, setSharePassword] = useState('')
   const [shareHours, setShareHours] = useState('24')
   const [shareLimit, setShareLimit] = useState('')
+  const [shareUploadEnabled, setShareUploadEnabled] = useState(false)
+  const [shareUploadExtensions, setShareUploadExtensions] = useState('')
+  const [shareUploadMaxFiles, setShareUploadMaxFiles] = useState('')
+  const [shareUploadMaxFileMb, setShareUploadMaxFileMb] = useState('')
+  const [shareUploadMaxTotalMb, setShareUploadMaxTotalMb] = useState('')
   const [createdLink, setCreatedLink] = useState<AccessLink | null>(null)
   const [previewTarget, setPreviewTarget] = useState<Node | null>(null)
   const [previewContent, setPreviewContent] = useState('')
@@ -242,7 +249,14 @@ export function FilesView({ ownerId, folderId, onNavigateFolder, notify }: Files
   }
 
   function beginShare(node: Node) {
-    setShareTarget(node)
+    setShareTargets([node])
+    setCreatedLink(null)
+  }
+
+  function beginShareSelected() {
+    const nodes = items.filter((node) => selection.selected.has(node.id))
+    if (!nodes.length) return
+    setShareTargets(nodes)
     setCreatedLink(null)
   }
 
@@ -523,19 +537,37 @@ export function FilesView({ ownerId, folderId, onNavigateFolder, notify }: Files
   }
 
   async function createShare() {
-    if (!shareTarget) return
+    if (!shareTargets.length) return
     setBusy(true)
     try {
       const expires_at = shareHours === 'never'
         ? null
         : new Date(Date.now() + Number(shareHours) * 3600_000).toISOString()
+      const singleTarget = shareTargets.length === 1 ? shareTargets[0] : null
+      const upload = shareUploadEnabled && singleTarget?.kind === 'folder'
+        ? {
+            allowed_extensions: shareUploadExtensions
+              .split(/[\s,]+/)
+              .map((value) => value.trim().replace(/^\./, '').toLowerCase())
+              .filter(Boolean),
+            max_files: shareUploadMaxFiles ? Number(shareUploadMaxFiles) : null,
+            max_file_size: shareUploadMaxFileMb
+              ? Math.round(Number(shareUploadMaxFileMb) * 1024 * 1024)
+              : null,
+            max_total_size: shareUploadMaxTotalMb
+              ? Math.round(Number(shareUploadMaxTotalMb) * 1024 * 1024)
+              : null,
+          }
+        : undefined
       const link = await api.post<AccessLink>('/shares', {
-        node_id: shareTarget.id,
+        node_id: singleTarget?.id ?? null,
+        node_ids: shareTargets.length > 1 ? shareTargets.map((node) => node.id) : null,
         password: sharePassword || null,
         expires_at,
         max_views: null,
         max_downloads: shareLimit ? Number(shareLimit) : null,
         permissions: ['preview', 'download'],
+        upload,
       })
       setCreatedLink(link)
       notify(t('files.shareLinkCreated'))
@@ -547,11 +579,16 @@ export function FilesView({ ownerId, folderId, onNavigateFolder, notify }: Files
   }
 
   function closeShare() {
-    setShareTarget(null)
+    setShareTargets([])
     setCreatedLink(null)
     setSharePassword('')
     setShareLimit('')
     setShareHours('24')
+    setShareUploadEnabled(false)
+    setShareUploadExtensions('')
+    setShareUploadMaxFiles('')
+    setShareUploadMaxFileMb('')
+    setShareUploadMaxTotalMb('')
   }
 
   const uploadDrop = uploadDropHandlers((files) => void uploader.uploadFiles(files))
@@ -581,6 +618,15 @@ export function FilesView({ ownerId, folderId, onNavigateFolder, notify }: Files
         <ToolbarActions>
           {selection.selected.size > 0 && (
             <>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={beginShareSelected}
+                disabled={busy}
+              >
+                <ShareNetwork data-icon="inline-start" />
+                <span className="hidden sm:inline">{t('files.shareSelected')}</span>
+              </Button>
               <Button
                 variant="outline"
                 size="sm"
@@ -849,8 +895,12 @@ export function FilesView({ ownerId, folderId, onNavigateFolder, notify }: Files
       </Modal>
 
       <Modal
-        open={Boolean(shareTarget)}
-        title={createdLink ? t('files.shareLinkReady') : t('files.share', [shareTarget?.name ?? ''])}
+        open={shareTargets.length > 0}
+        title={createdLink
+          ? t('files.shareLinkReady')
+          : shareTargets.length === 1
+            ? t('files.share', [shareTargets[0].name])
+            : t('files.shareItems', [String(shareTargets.length)])}
         description={
           createdLink
             ? t('files.theLinkPasswordIsNeverIncludedInTheUrlVisitorsReceiveShortLived')
@@ -928,6 +978,77 @@ export function FilesView({ ownerId, folderId, onNavigateFolder, notify }: Files
                 />
               </Field>
             </div>
+            {shareTargets.length === 1 && shareTargets[0].kind === 'folder' && (
+              <div className="rounded-xl border border-border/70 bg-muted/25 p-3.5">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium">{t('files.collectUploads')}</div>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      {t('files.allowVisitorsToUploadIntoThisFolderWithoutSeeingExistingFiles')}
+                    </p>
+                  </div>
+                  <Switch
+                    checked={shareUploadEnabled}
+                    onCheckedChange={setShareUploadEnabled}
+                    aria-label={t('files.collectUploads')}
+                  />
+                </div>
+                {shareUploadEnabled && (
+                  <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                    <Field className="sm:col-span-2">
+                      <FieldLabel htmlFor="share-upload-extensions">
+                        {t('files.allowedExtensionsOptional')}
+                      </FieldLabel>
+                      <Input
+                        id="share-upload-extensions"
+                        value={shareUploadExtensions}
+                        onChange={(event) => setShareUploadExtensions(event.target.value)}
+                        placeholder="jpg, png, pdf"
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="share-upload-files">
+                        {t('files.maximumFiles')}
+                      </FieldLabel>
+                      <Input
+                        id="share-upload-files"
+                        type="number"
+                        min="1"
+                        value={shareUploadMaxFiles}
+                        onChange={(event) => setShareUploadMaxFiles(event.target.value)}
+                        placeholder={t('files.unlimited')}
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="share-upload-file-size">
+                        {t('files.maxFileSizeMb')}
+                      </FieldLabel>
+                      <Input
+                        id="share-upload-file-size"
+                        type="number"
+                        min="1"
+                        value={shareUploadMaxFileMb}
+                        onChange={(event) => setShareUploadMaxFileMb(event.target.value)}
+                        placeholder={t('files.unlimited')}
+                      />
+                    </Field>
+                    <Field>
+                      <FieldLabel htmlFor="share-upload-total-size">
+                        {t('files.totalCapacityMb')}
+                      </FieldLabel>
+                      <Input
+                        id="share-upload-total-size"
+                        type="number"
+                        min="1"
+                        value={shareUploadMaxTotalMb}
+                        onChange={(event) => setShareUploadMaxTotalMb(event.target.value)}
+                        placeholder={t('files.unlimited')}
+                      />
+                    </Field>
+                  </div>
+                )}
+              </div>
+            )}
           </FieldGroup>
         )}
       </Modal>
@@ -935,7 +1056,7 @@ export function FilesView({ ownerId, folderId, onNavigateFolder, notify }: Files
       <Modal
         open={Boolean(versionTarget)}
         title={t('files.versions')}
-        description={versionTarget?.name}
+        description={t('files.versionRetentionNotice', [versionTarget?.name ?? ''])}
         onClose={() => {
           if (!versionBusy) {
             setVersionTarget(null)

@@ -169,6 +169,9 @@ export function SharesView({ notify }: SharesViewProps) {
                           <strong className="truncate text-sm font-medium" title={link.target_name}>
                             {link.target_name}
                           </strong>
+                          <Badge variant="outline" className="shrink-0">
+                            {kindLabel(link)}
+                          </Badge>
                           {link.locked && (
                             <Badge
                               variant="secondary"
@@ -317,4 +320,12 @@ function statusLabel(status: string) {
   if (status === 'revoked') return t('shares.revoked')
   if (status === 'expired') return t('shares.expired')
   return status
+}
+
+function kindLabel(link: AccessLink) {
+  if (link.kind === 'folder') return t('shares.kindFolder')
+  if (link.kind === 'multi') return t('shares.kindMulti', [String(link.target_count)])
+  if (link.kind === 'collection') return t('shares.kindCollection')
+  if (link.kind === 'upload') return t('shares.kindUpload')
+  return t('shares.kindFile')
 }

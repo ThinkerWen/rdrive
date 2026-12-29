@@ -1,4 +1,8 @@
+use tokio::io::AsyncWriteExt;
+
 use crate::*;
+
+const PUBLIC_UPLOAD_HARD_LIMIT: i64 = 16 * 1024 * 1024 * 1024;
 
 pub(crate) async fn create_link(
     State(state): State<HttpState>,
@@ -6,9 +10,8 @@ pub(crate) async fn create_link(
     Json(input): Json<CreateLink>,
 ) -> ApiResult<Json<AccessLinkView>> {
     let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
-    Ok(Json(
-        state.service.create_link(&owner_id, input).await?.into(),
-    ))
+    let link = state.service.create_link(&owner_id, input).await?;
+    Ok(Json(link_view(&state, link).await?))
 }
 
 pub(crate) async fn list_links(
@@ -16,13 +19,10 @@ pub(crate) async fn list_links(
     headers: HeaderMap,
 ) -> ApiResult<Json<Items<AccessLinkView>>> {
     let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
-    let items = state
-        .service
-        .list_links(&owner_id)
-        .await?
-        .into_iter()
-        .map(AccessLinkView::from)
-        .collect();
+    let mut items = Vec::new();
+    for link in state.service.list_links(&owner_id).await? {
+        items.push(link_view(&state, link).await?);
+    }
     Ok(Json(Items { items }))
 }
 
@@ -52,14 +52,31 @@ pub(crate) async fn update_link_password(
         .service
         .update_link_password(&owner_id, &id, input.password)
         .await?;
-    Ok(Json(link.into()))
+    Ok(Json(link_view(&state, link).await?))
+}
+
+async fn link_view(
+    state: &HttpState,
+    link: rdrive_domain::AccessLink,
+) -> ApiResult<AccessLinkView> {
+    let target_count = state.service.share_target_count(&link).await?;
+    let mut view = AccessLinkView::from(link);
+    view.target_count = target_count;
+    Ok(view)
 }
 
 pub(crate) async fn public_link_info(
     State(state): State<HttpState>,
+    headers: HeaderMap,
     Path(token): Path<String>,
 ) -> ApiResult<Json<rdrive_application::PublicLinkView>> {
-    Ok(Json(state.service.public_link_info(&token).await?))
+    let grant = public_grant(&headers, &token);
+    Ok(Json(
+        state
+            .service
+            .public_link_info_for(&token, grant.as_deref())
+            .await?,
+    ))
 }
 
 pub(crate) async fn public_unlock(
@@ -90,20 +107,207 @@ pub(crate) async fn public_unlock(
     Ok(response)
 }
 
+#[derive(Deserialize)]
+pub(crate) struct PublicItemsQuery {
+    node_id: Option<String>,
+}
+
+pub(crate) async fn public_items(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+    Query(query): Query<PublicItemsQuery>,
+) -> ApiResult<Json<Items<rdrive_application::PublicShareItem>>> {
+    let grant = public_grant(&headers, &token);
+    let items = state
+        .service
+        .public_link_items(&token, grant.as_deref(), query.node_id.as_deref())
+        .await?;
+    Ok(Json(Items { items }))
+}
+
 pub(crate) async fn public_content(
     State(state): State<HttpState>,
     headers: HeaderMap,
     Path(token): Path<String>,
 ) -> ApiResult<Response> {
-    let grant = headers
-        .get("x-rdrive-grant")
-        .and_then(|value| value.to_str().ok())
-        .map(ToOwned::to_owned)
-        .or_else(|| cookie_value(&headers, &grant_cookie_name(&token)));
+    let grant = public_grant(&headers, &token);
     let range = parse_range(headers.get(RANGE))?;
     let opened = state
         .service
         .open_public_file(&token, grant.as_deref(), range)
         .await?;
     Ok(file_response(opened, true))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PublicContentQuery {
+    download: Option<bool>,
+}
+
+pub(crate) async fn public_item_content(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path((token, node_id)): Path<(String, String)>,
+    Query(query): Query<PublicContentQuery>,
+) -> ApiResult<Response> {
+    let grant = public_grant(&headers, &token);
+    let range = parse_range(headers.get(RANGE))?;
+    let download = query.download.unwrap_or(false);
+    let opened = if download {
+        state
+            .service
+            .open_public_node(&token, grant.as_deref(), &node_id, range)
+            .await?
+    } else {
+        state
+            .service
+            .open_public_node_preview(&token, grant.as_deref(), &node_id, range)
+            .await?
+    };
+    Ok(file_response(opened, download))
+}
+
+struct StagedPublicUpload {
+    _temp: tempfile::TempDir,
+    file: tokio::fs::File,
+    name: String,
+    mime_type: String,
+    size_bytes: i64,
+}
+
+pub(crate) async fn public_upload(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(token): Path<String>,
+    mut multipart: Multipart,
+) -> ApiResult<Json<rdrive_application::PublicUploadResult>> {
+    let grant = public_grant(&headers, &token);
+    let policy = state
+        .service
+        .public_upload_policy(&token, grant.as_deref())
+        .await?;
+    if policy
+        .max_files
+        .is_some_and(|limit| policy.uploaded_files >= limit)
+    {
+        return Err(AppError::QuotaExceeded("收集链接上传数量已用尽".to_string()).into());
+    }
+    let mut max_bytes = policy.max_file_size.unwrap_or(PUBLIC_UPLOAD_HARD_LIMIT);
+    if let Some(total_limit) = policy.max_total_size {
+        let remaining = total_limit.saturating_sub(policy.uploaded_bytes);
+        if remaining <= 0 {
+            return Err(AppError::QuotaExceeded("收集链接上传容量已用尽".to_string()).into());
+        }
+        max_bytes = max_bytes.min(remaining);
+    }
+    if max_bytes <= 0 {
+        return Err(AppError::QuotaExceeded("收集链接上传容量已用尽".to_string()).into());
+    }
+
+    let staged = parse_public_upload(&mut multipart, max_bytes).await?;
+    let size_bytes = staged.size_bytes;
+    let name = staged.name;
+    let mime_type = staged.mime_type;
+    let stream: ChunkStream = Box::pin(ReaderStream::new(staged.file));
+    let result = state
+        .service
+        .public_upload_file(
+            &token,
+            grant.as_deref(),
+            &name,
+            &mime_type,
+            size_bytes,
+            stream,
+        )
+        .await?;
+    drop(staged._temp);
+    Ok(Json(result))
+}
+
+async fn parse_public_upload(
+    multipart: &mut Multipart,
+    max_bytes: i64,
+) -> ApiResult<StagedPublicUpload> {
+    let temp = tempfile::tempdir()
+        .map_err(|error| AppError::Internal(format!("创建上传暂存目录失败: {error}")))?;
+    let path = temp.path().join("upload.part");
+    let mut output = None;
+    let mut name = None;
+    let mut mime_type = None;
+    let mut size_bytes = 0_i64;
+
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|error| AppError::BadRequest(format!("解析上传表单失败: {error}")))?
+    {
+        if field.name() != Some("file") {
+            while field
+                .chunk()
+                .await
+                .map_err(|error| AppError::BadRequest(format!("读取上传表单失败: {error}")))?
+                .is_some()
+            {}
+            continue;
+        }
+        if output.is_some() {
+            return Err(AppError::BadRequest("一次只能上传一个文件".to_string()).into());
+        }
+        let original_name = field
+            .file_name()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| AppError::BadRequest("上传文件缺少文件名".to_string()))?;
+        let field_mime = field.content_type().unwrap_or_default().to_string();
+        let mut file = tokio::fs::File::create(&path)
+            .await
+            .map_err(|error| AppError::Internal(format!("创建上传暂存文件失败: {error}")))?;
+        while let Some(chunk) = field
+            .chunk()
+            .await
+            .map_err(|error| AppError::BadRequest(format!("读取上传文件失败: {error}")))?
+        {
+            size_bytes = size_bytes.saturating_add(chunk.len() as i64);
+            if size_bytes > max_bytes {
+                return Err(
+                    AppError::PayloadTooLarge("文件超过收集链接上传大小限制".to_string()).into(),
+                );
+            }
+            file.write_all(&chunk)
+                .await
+                .map_err(|error| AppError::Internal(format!("写入上传暂存文件失败: {error}")))?;
+        }
+        file.flush()
+            .await
+            .map_err(|error| AppError::Internal(format!("刷新上传暂存文件失败: {error}")))?;
+        drop(file);
+        name = Some(original_name);
+        mime_type = Some(field_mime);
+        output = Some(());
+    }
+
+    if output.is_none() {
+        return Err(AppError::BadRequest("表单缺少 file 文件字段".to_string()).into());
+    }
+    if size_bytes <= 0 {
+        return Err(AppError::BadRequest("上传文件不能为空".to_string()).into());
+    }
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|error| AppError::Internal(format!("打开上传暂存文件失败: {error}")))?;
+    Ok(StagedPublicUpload {
+        _temp: temp,
+        file,
+        name: name.unwrap_or_else(|| "upload".to_string()),
+        mime_type: mime_type.unwrap_or_default(),
+        size_bytes,
+    })
+}
+
+fn public_grant(headers: &HeaderMap, token: &str) -> Option<String> {
+    headers
+        .get("x-rdrive-grant")
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned)
+        .or_else(|| cookie_value(headers, &grant_cookie_name(token)))
 }

@@ -457,7 +457,8 @@ impl SqliteStore {
                  ),
                  motion_source = ?,
                  width = ?, height = ?, motion_duration_ms = ?,
-                 processing_status = ?, processing_error = ?, capture_time = ?,
+                 processing_status = ?, processing_error = ?,
+                 capture_time = CASE WHEN capture_time_manual = 1 THEN capture_time ELSE ? END,
                  updated_at = ?
              WHERE id = ?",
         )
@@ -654,5 +655,100 @@ impl SqliteStore {
             })
             .transpose()
             .map_err(database_error)
+    }
+
+    async fn update_media_flag(
+        &self,
+        owner_id: &str,
+        asset_id: &str,
+        column: &str,
+        value: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let statement = format!(
+            "UPDATE media_assets SET {column} = ?, updated_at = ? WHERE id = ? AND owner_id = ?"
+        );
+        let result = sqlx::query(&statement)
+            .bind(value)
+            .bind(now)
+            .bind(asset_id)
+            .bind(owner_id)
+            .execute(&self.pool)
+            .await
+            .map_err(database_error)?;
+        if result.rows_affected() == 0 {
+            return Err(AppError::NotFound("媒体不存在".to_string()));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn set_media_favorite(
+        &self,
+        owner_id: &str,
+        asset_id: &str,
+        favorite: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        self.update_media_flag(owner_id, asset_id, "favorite", favorite, now)
+            .await
+    }
+
+    pub(crate) async fn set_media_archived(
+        &self,
+        owner_id: &str,
+        asset_id: &str,
+        archived: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        self.update_media_flag(owner_id, asset_id, "archived", archived, now)
+            .await
+    }
+
+    pub(crate) async fn set_media_capture_time(
+        &self,
+        owner_id: &str,
+        asset_id: &str,
+        capture_time: Option<DateTime<Utc>>,
+        manual: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let exists: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM media_assets WHERE id = ? AND owner_id = ?")
+                .bind(asset_id)
+                .bind(owner_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(database_error)?;
+        if exists.is_none() {
+            return Err(AppError::NotFound("媒体不存在".to_string()));
+        }
+        let resolved = if manual {
+            capture_time
+        } else {
+            let metadata_json: Option<String> = sqlx::query_scalar(
+                "SELECT metadata_json FROM media_metadata WHERE asset_id = ? AND status = 'ready'",
+            )
+            .bind(asset_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(database_error)?;
+            metadata_json
+                .and_then(|raw| serde_json::from_str::<MediaMetadata>(&raw).ok())
+                .and_then(|metadata| metadata.captured_at)
+        };
+        sqlx::query(
+            "UPDATE media_assets
+             SET capture_time = ?, capture_time_manual = ?, updated_at = ?
+             WHERE id = ? AND owner_id = ?",
+        )
+        .bind(resolved)
+        .bind(manual)
+        .bind(now)
+        .bind(asset_id)
+        .bind(owner_id)
+        .execute(&self.pool)
+        .await
+        .map_err(database_error)?;
+        Ok(())
     }
 }

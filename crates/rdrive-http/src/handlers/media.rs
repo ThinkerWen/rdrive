@@ -91,7 +91,9 @@ pub(crate) async fn list_media(
         .is_some_and(|value| !value.trim().is_empty())
         || query.from.is_some()
         || query.to.is_some()
-        || query.has_location.unwrap_or(false);
+        || query.has_location.unwrap_or(false)
+        || query.archived.unwrap_or(false)
+        || query.favorite.unwrap_or(false);
     if query.limit.is_some() || has_filter || query.cursor.is_some() {
         let cursor = query.cursor.as_deref();
         let keyset = cursor.is_none_or(|key| key.starts_with("v1."));
@@ -119,6 +121,8 @@ pub(crate) async fn list_media(
             from: parse_media_time(query.from.as_deref(), "from")?,
             to: parse_media_time(query.to.as_deref(), "to")?,
             has_location: query.has_location.unwrap_or(false),
+            archived_only: query.archived.unwrap_or(false),
+            favorite_only: query.favorite.unwrap_or(false),
         };
         let page = state
             .service
@@ -150,6 +154,22 @@ pub(crate) struct MediaQuery {
     from: Option<String>,
     to: Option<String>,
     has_location: Option<bool>,
+    archived: Option<bool>,
+    favorite: Option<bool>,
+}
+
+pub(crate) async fn update_media(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(asset_id): Path<String>,
+    Json(input): Json<MediaUpdateInput>,
+) -> ApiResult<StatusCode> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    state
+        .service
+        .update_media(&owner_id, &asset_id, input)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) fn parse_media_time(

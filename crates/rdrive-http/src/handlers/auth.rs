@@ -2,17 +2,25 @@ use crate::*;
 
 pub(crate) async fn initialize(
     State(state): State<HttpState>,
+    headers: HeaderMap,
     Json(input): Json<InitializeOwner>,
 ) -> ApiResult<Response> {
-    let auth = state.service.initialize_owner(input).await?;
+    let auth = state
+        .service
+        .initialize_owner_with_client(input, &client_name_from_headers(&headers))
+        .await?;
     session_response(&state, auth)
 }
 
 pub(crate) async fn login(
     State(state): State<HttpState>,
+    headers: HeaderMap,
     Json(input): Json<LoginRequest>,
 ) -> ApiResult<Response> {
-    let auth = state.service.login(input).await?;
+    let auth = state
+        .service
+        .login_with_client(input, &client_name_from_headers(&headers))
+        .await?;
     session_response(&state, auth)
 }
 
@@ -48,7 +56,10 @@ pub(crate) async fn logout(
 ) -> ApiResult<Response> {
     if let Some(token) = bearer_token(&headers).or_else(|| cookie_value(&headers, "rdrive_session"))
     {
-        state.service.logout(&token).await?;
+        state
+            .service
+            .logout_with_client(&token, &client_name_from_headers(&headers))
+            .await?;
     }
     let cookie = build_cookie("rdrive_session", "", "/", 0, state.cookie_secure);
     let vault_cookie = build_cookie(VAULT_COOKIE, "", VAULT_PATH, 0, state.cookie_secure);
@@ -64,6 +75,88 @@ pub(crate) async fn logout(
             .map_err(|_| AppError::Internal("无法清理私密空间 Cookie".to_string()))?,
     );
     Ok(response)
+}
+
+pub(crate) async fn change_password(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<ChangePasswordInput>,
+) -> ApiResult<StatusCode> {
+    let user = authenticate_user(&state, &headers).await?;
+    let token = session_token(&headers)?;
+    state
+        .service
+        .change_password(
+            &user.id,
+            &token,
+            &input.current_password,
+            &input.new_password,
+            &client_name_from_headers(&headers),
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn list_sessions(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Items<rdrive_application::SessionView>>> {
+    let user = authenticate_user(&state, &headers).await?;
+    let token = session_token(&headers)?;
+    Ok(Json(Items {
+        items: state.service.list_sessions(&user.id, &token).await?,
+    }))
+}
+
+pub(crate) async fn revoke_session(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let user = authenticate_user(&state, &headers).await?;
+    state
+        .service
+        .revoke_session(&user.id, &id, &client_name_from_headers(&headers))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn revoke_other_sessions(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<CurrentPasswordInput>,
+) -> ApiResult<Json<Value>> {
+    let user = authenticate_user(&state, &headers).await?;
+    let token = session_token(&headers)?;
+    let revoked = state
+        .service
+        .revoke_other_sessions(
+            &user.id,
+            &token,
+            &input.current_password,
+            &client_name_from_headers(&headers),
+        )
+        .await?;
+    Ok(Json(json!({ "revoked": revoked })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SecurityEventsQuery {
+    limit: Option<i64>,
+}
+
+pub(crate) async fn list_security_events(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(query): Query<SecurityEventsQuery>,
+) -> ApiResult<Json<Items<rdrive_application::SecurityEventView>>> {
+    let user = authenticate_user(&state, &headers).await?;
+    Ok(Json(Items {
+        items: state
+            .service
+            .security_events(&user.id, query.limit.unwrap_or(50))
+            .await?,
+    }))
 }
 
 pub(crate) async fn me(

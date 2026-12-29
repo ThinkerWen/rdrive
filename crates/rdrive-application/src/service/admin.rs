@@ -15,12 +15,24 @@ impl DriveService {
             }
         }
         report.removed_blobs = self.store.confirm_blob_deletions(&deleted).await?;
+        let garbage = report.garbage_object_keys.clone();
+        let mut deleted_garbage = Vec::with_capacity(garbage.len());
+        for locator in &garbage {
+            match self.blobs.delete(locator).await {
+                Ok(()) => deleted_garbage.push(locator.clone()),
+                Err(error) => {
+                    tracing::warn!(%error, storage_id = %locator.storage_id, key = %locator.key, "回收迁移旧副本失败")
+                }
+            }
+        }
+        report.expired_migration_copies = self.store.confirm_storage_gc(&deleted_garbage).await?;
         for session_id in &report.expired_upload_ids {
             if let Err(error) = self.blobs.discard_upload(session_id).await {
                 tracing::warn!(%error, %session_id, "清理过期上传暂存失败");
             }
         }
         report.orphan_object_keys.clear();
+        report.garbage_object_keys.clear();
         report.expired_upload_ids.clear();
         Ok(report)
     }

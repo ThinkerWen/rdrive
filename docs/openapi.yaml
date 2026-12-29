@@ -148,6 +148,95 @@ paths:
                       device: { $ref: "#/components/schemas/Device" }
         "401": { $ref: "#/components/responses/Unauthorized" }
 
+  /auth/password:
+    put:
+      tags: [auth]
+      summary: 修改登录密码
+      description: |
+        仅接受用户登录会话，不接受设备凭据或 API Token。当前密码用于近期再认证；
+        成功后保留当前会话，撤销其他浏览器会话、全部 API Token 与私密空间 grant。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChangePasswordInput" }
+      responses:
+        "204": { description: 密码已修改，其他凭据已撤销 }
+        "400": { description: 新密码不符合要求或与当前密码相同 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /auth/sessions:
+    get:
+      tags: [auth]
+      summary: 列出当前账户的有效登录会话
+      description: 仅返回客户端名称和生命周期信息，不返回会话令牌或令牌哈希。
+      responses:
+        "200":
+          description: 会话列表，current 标记当前请求使用的会话
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/SessionView" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /auth/sessions/{id}:
+    delete:
+      tags: [auth]
+      summary: 撤销当前账户的指定会话
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "204": { description: 会话已撤销 }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /auth/sessions/revoke-others:
+    post:
+      tags: [auth]
+      summary: 验证当前密码并撤销除当前会话外的全部会话
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CurrentPasswordInput" }
+      responses:
+        "200":
+          description: 已撤销会话数量
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revoked]
+                properties:
+                  revoked: { type: integer, minimum: 0 }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /auth/security-events:
+    get:
+      tags: [auth]
+      summary: 读取当前账户的近期安全活动
+      parameters:
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        "200":
+          description: 按时间倒序排列，不包含密码、令牌或令牌哈希
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/SecurityEventView" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
   /auth/avatar:
     get:
       tags: [auth]
@@ -825,9 +914,13 @@ paths:
   /public/links/{token}:
     get:
       tags: [sharing]
-      summary: 读取公开链接元数据
+      summary: 读取公开链接元数据、目标列表和上传策略
       security: []
-      parameters: [{ $ref: "#/components/parameters/ShareToken" }]
+      parameters:
+        - { $ref: "#/components/parameters/ShareToken" }
+        - in: header
+          name: X-RDrive-Grant
+          schema: { type: string }
       responses:
         "200":
           description: 公共元数据
@@ -835,7 +928,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [token, file_name, size_bytes, mime_type, locked, permissions]
+                required: [token, file_name, size_bytes, mime_type, locked, permissions, kind, items]
                 properties:
                   token: { type: string }
                   file_name: { type: string }
@@ -845,7 +938,15 @@ paths:
                   expires_at: { type: [string, "null"], format: date-time }
                   permissions:
                     type: array
-                    items: { type: string, enum: [preview, download] }
+                    items: { type: string, enum: [preview, download, upload] }
+                  kind: { type: string, enum: [file, folder, multi, collection, upload] }
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/PublicShareItem" }
+                  upload:
+                    oneOf:
+                      - { $ref: "#/components/schemas/PublicUploadPolicy" }
+                      - { type: "null" }
   /public/links/{token}/unlock:
     post:
       tags: [sharing]
@@ -890,6 +991,89 @@ paths:
         "206": { description: 部分文件流 }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "410": { description: 链接或次数已失效 }
+  /public/links/{token}/items:
+    get:
+      tags: [sharing]
+      summary: 浏览目录、多文件或相册分享目标
+      security: []
+      parameters:
+        - { $ref: "#/components/parameters/ShareToken" }
+        - in: header
+          name: X-RDrive-Grant
+          schema: { type: string }
+        - in: query
+          name: node_id
+          schema: { type: string }
+          description: 当前文件夹 ID；省略时返回分享根目录
+      responses:
+        "200":
+          description: 当前目录项目
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/PublicShareItem" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /public/links/{token}/items/{node_id}/content:
+    get:
+      tags: [sharing]
+      summary: 预览或下载分享范围内的文件
+      security: []
+      parameters:
+        - { $ref: "#/components/parameters/ShareToken" }
+        - in: path
+          name: node_id
+          required: true
+          schema: { type: string }
+        - in: header
+          name: X-RDrive-Grant
+          schema: { type: string }
+        - in: header
+          name: Range
+          schema: { type: string }
+        - in: query
+          name: download
+          schema: { type: boolean, default: false }
+          description: true 时计入下载次数并返回附件；false 时只做预览
+      responses:
+        "200": { description: 文件流 }
+        "206": { description: 部分文件流 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "410": { description: 链接或次数已失效 }
+  /public/links/{token}/upload:
+    post:
+      tags: [sharing]
+      summary: 向文件收集链接上传单个文件
+      security: []
+      parameters:
+        - { $ref: "#/components/parameters/ShareToken" }
+        - in: header
+          name: X-RDrive-Grant
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        "200":
+          description: 已写入目标目录；不暴露网盘内已有文件
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PublicUploadResult" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "413": { description: 超过收集策略限制 }
+        "410": { description: 链接已失效 }
 
   /media/timeline:
     get:
@@ -963,6 +1147,14 @@ paths:
           name: has_location
           schema: { type: boolean }
           description: 仅返回带有效 GPS 坐标的媒体
+        - in: query
+          name: archived
+          schema: { type: boolean }
+          description: 为 true 时仅返回已归档媒体；缺省或 false 时排除已归档媒体
+        - in: query
+          name: favorite
+          schema: { type: boolean }
+          description: 为 true 时仅返回已收藏媒体
       responses:
         "200":
           description: 媒体列表
@@ -976,6 +1168,30 @@ paths:
                     items: { $ref: "#/components/schemas/MediaAsset" }
                   next_cursor: { type: string, nullable: true }
                   has_more: { type: boolean }
+  /media/{asset_id}:
+    patch:
+      tags: [media]
+      summary: 更新媒体收藏、归档状态或人工修正拍摄时间
+      parameters:
+        - in: path
+          name: asset_id
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                favorite: { type: boolean }
+                archived: { type: boolean }
+                capture_time: { type: string, format: date-time, description: 人工修正拍摄时间，后续媒体解析不会覆盖 }
+                reset_capture_time: { type: boolean, description: 清除人工修正并恢复解析值 }
+      responses:
+        "204": { description: 已更新 }
+        "400": { description: 参数无效 }
+        "404": { $ref: "#/components/responses/NotFound" }
   /media/{asset_id}/references:
     get:
       tags: [media]
@@ -1146,6 +1362,34 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Collection" }
+  /collections/{id}:
+    patch:
+      tags: [media]
+      summary: 重命名集合、修改描述或设置封面
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                description: { type: string }
+                cover_asset_id: { type: string, description: 必须是集合内的可见媒体资产 }
+                clear_cover: { type: boolean, description: 清除已设置的封面 }
+      responses:
+        "200":
+          description: 已更新
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Collection" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [media]
+      summary: 删除集合及其成员关系，不删除媒体文件
+      responses:
+        "204": { description: 已删除 }
+        "404": { $ref: "#/components/responses/NotFound" }
   /collections/{id}/items:
     get:
       tags: [media]
@@ -1555,6 +1799,21 @@ paths:
       summary: 立即锁定私密空间并撤销该所有者的全部私密空间 grant
       responses:
         "204": { description: 已锁定并清理 Cookie }
+  /vault/password:
+    put:
+      tags: [vault]
+      summary: 使用当前私密空间密码验证后修改独立密码
+      description: 成功后撤销该账户的全部私密空间 grant，并清理当前浏览器 Cookie。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChangePasswordInput" }
+      responses:
+        "204": { description: 私密空间密码已修改，需使用新密码重新解锁 }
+        "400": { description: 新密码不符合要求或与当前密码相同 }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
   /vault/nodes:
     get:
       tags: [vault]
@@ -2010,9 +2269,118 @@ paths:
                   expired_uploads: { type: integer }
                   expired_links: { type: integer }
                   expired_grants: { type: integer }
+                  expired_migration_copies: { type: integer }
+                  removed_versions: { type: integer }
                   removed_blobs: { type: integer }
                   removed_changes: { type: integer }
                   removed_events: { type: integer }
+
+  /admin/maintenance/storage/usage:
+    get:
+      tags: [auth]
+      summary: 获取按后端与用途划分的物理存储用量
+      responses:
+        "200":
+          description: 存储用量
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StorageUsageView" }
+
+  /admin/maintenance/storage/check:
+    post:
+      tags: [auth]
+      summary: 检查数据库引用对应的物理对象，可选校验 SHA-256
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                verify_checksums: { type: boolean, default: false }
+      responses:
+        "200":
+          description: 完整性检查报告
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StorageCheckReport" }
+
+  /admin/maintenance/storage/migrate:
+    post:
+      tags: [auth]
+      summary: 将已有对象复制校验后迁移到当前默认存储后端
+      responses:
+        "200":
+          description: 迁移报告；旧副本进入 24 小时宽限期
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StorageMigrationReport" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /admin/maintenance/media/rebuild:
+    post:
+      tags: [auth]
+      summary: 清理并由后台任务重建媒体缩略图与播放派生资源
+      responses:
+        "200":
+          description: 重建队列报告
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MediaRebuildReport" }
+
+  /admin/maintenance/backups:
+    get:
+      tags: [auth]
+      summary: 查看备份设置、运行状态与可验证备份包
+      responses:
+        "200":
+          description: 备份状态
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BackupStatusView" }
+    post:
+      tags: [auth]
+      summary: 立即创建数据库快照与原件副本并完成校验
+      responses:
+        "200":
+          description: 已完成备份摘要
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BackupSummary" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /admin/maintenance/backups/settings:
+    put:
+      tags: [auth]
+      summary: 更新自动备份开关、间隔与保留份数
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BackupSettings" }
+      responses:
+        "200":
+          description: 更新后的备份状态
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BackupStatusView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+
+  /admin/maintenance/backups/{id}/verify:
+    post:
+      tags: [auth]
+      summary: 复核备份数据库、清单与每个原件副本
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: 隔离校验结果
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BackupVerification" }
+        "404": { $ref: "#/components/responses/NotFound" }
 
   /admin/jobs:
     get:
@@ -2501,6 +2869,40 @@ components:
         token: { type: string }
         expires_at: { type: string, format: date-time }
         user: { $ref: "#/components/schemas/User" }
+    ChangePasswordInput:
+      type: object
+      required: [current_password, new_password]
+      additionalProperties: false
+      properties:
+        current_password: { type: string, format: password }
+        new_password: { type: string, format: password, minLength: 8, maxLength: 256 }
+    CurrentPasswordInput:
+      type: object
+      required: [current_password]
+      additionalProperties: false
+      properties:
+        current_password: { type: string, format: password }
+    SessionView:
+      type: object
+      required: [id, client_name, created_at, last_seen_at, expires_at, current]
+      properties:
+        id: { type: string }
+        client_name: { type: string }
+        created_at: { type: string, format: date-time }
+        last_seen_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        current: { type: boolean }
+    SecurityEventView:
+      type: object
+      required: [id, kind, client_name, metadata, created_at]
+      properties:
+        id: { type: string }
+        kind: { type: string }
+        client_name: { type: string }
+        metadata:
+          type: object
+          additionalProperties: true
+        created_at: { type: string, format: date-time }
     User:
       type: object
       required: [id, username, quota_bytes, used_bytes, reserved_bytes, created_at]
@@ -2645,14 +3047,17 @@ components:
         received_at: { type: string, format: date-time }
     AccessLink:
       type: object
-      required: [id, token, target_node_id, target_name, capabilities, view_count, download_count, status, created_at]
+      required: [id, token, target_node_id, target_name, capabilities, view_count, download_count, status, created_at, kind, locked, target_count]
       properties:
         id: { type: string }
         token: { type: string }
         owner_id: { type: string }
-        target_node_id: { type: string }
+        target_node_id: { type: [string, "null"] }
         target_name: { type: string }
-        capabilities: { type: string, description: 逗号分隔的 preview,download }
+        capabilities: { type: string, description: 逗号分隔的 preview,download,upload }
+        kind: { type: string, enum: [file, folder, multi, collection, upload] }
+        locked: { type: boolean }
+        target_count: { type: integer }
         expires_at: { type: [string, "null"], format: date-time }
         max_views: { type: [integer, "null"] }
         max_downloads: { type: [integer, "null"] }
@@ -2663,9 +3068,13 @@ components:
         last_accessed_at: { type: [string, "null"], format: date-time }
     CreateLink:
       type: object
-      required: [node_id]
       properties:
-        node_id: { type: string }
+        node_id: { type: [string, "null"] }
+        node_ids:
+          type: array
+          maxItems: 200
+          items: { type: string }
+        collection_id: { type: [string, "null"] }
         password: { type: [string, "null"], format: password }
         expires_at: { type: [string, "null"], format: date-time }
         max_views: { type: [integer, "null"], minimum: 1 }
@@ -2673,6 +3082,45 @@ components:
         permissions:
           type: array
           items: { type: string, enum: [preview, download] }
+        upload:
+          $ref: "#/components/schemas/UploadPolicyInput"
+    UploadPolicyInput:
+      type: object
+      properties:
+        allowed_extensions:
+          type: array
+          items: { type: string }
+        max_files: { type: [integer, "null"], minimum: 1 }
+        max_file_size: { type: [integer, "null"], minimum: 1 }
+        max_total_size: { type: [integer, "null"], minimum: 1 }
+    PublicShareItem:
+      type: object
+      required: [id, name, kind, size_bytes, mime_type]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        kind: { type: string, enum: [file, folder] }
+        size_bytes: { type: integer, format: int64 }
+        mime_type: { type: string }
+        asset_id: { type: [string, "null"] }
+    PublicUploadPolicy:
+      type: object
+      required: [allowed_extensions, uploaded_files, uploaded_bytes]
+      properties:
+        allowed_extensions:
+          type: array
+          items: { type: string }
+        max_files: { type: [integer, "null"] }
+        max_file_size: { type: [integer, "null"] }
+        max_total_size: { type: [integer, "null"] }
+        uploaded_files: { type: integer }
+        uploaded_bytes: { type: integer, format: int64 }
+    PublicUploadResult:
+      type: object
+      required: [name, size_bytes]
+      properties:
+        name: { type: string }
+        size_bytes: { type: integer, format: int64 }
     MediaAsset:
       type: object
       required:
@@ -2724,6 +3172,9 @@ components:
           items:
             type: string
             enum: [preview_web, thumb_sm, thumb_md, motion_preview, motion_poster]
+        favorite: { type: boolean, default: false }
+        archived: { type: boolean, default: false }
+        capture_time_manual: { type: boolean, default: false }
     MediaMetadataSummary:
       type: object
       properties:
@@ -2774,6 +3225,8 @@ components:
         name: { type: string }
         description: { type: string }
         item_count: { type: integer, format: int64 }
+        cover_asset_id: { type: [string, "null"], description: 显式封面；未设置时回退为最近加入的可见成员 }
+        cover_node_id: { type: [string, "null"], description: 封面缩略图对应的普通空间节点 ID }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
     VaultStatus:
@@ -2847,6 +3300,153 @@ components:
             - $ref: "#/components/schemas/S3StorageSettingsUpdate"
             - type: "null"
           description: backend=local 时可省略或传 null，服务端保留已有 S3 配置以便读取旧对象
+    StorageUsageView:
+      type: object
+      required: [generated_at, total_bytes, total_objects, backends]
+      properties:
+        generated_at: { type: string, format: date-time }
+        total_bytes: { type: integer }
+        total_objects: { type: integer }
+        backends:
+          type: array
+          items:
+            type: object
+            required: [storage_id, bytes, objects, categories]
+            properties:
+              storage_id: { type: string }
+              bytes: { type: integer }
+              objects: { type: integer }
+              categories:
+                type: array
+                items:
+                  type: object
+                  required: [category, bytes, objects]
+                  properties:
+                    category: { type: string }
+                    bytes: { type: integer }
+                    objects: { type: integer }
+    StorageIssue:
+      type: object
+      required: [kind, message]
+      properties:
+        kind: { type: string }
+        object_kind: { type: [string, "null"], enum: [blob, derivative, avatar, null] }
+        object_id: { type: [string, "null"] }
+        storage_id: { type: [string, "null"] }
+        storage_key: { type: [string, "null"] }
+        message: { type: string }
+    StorageCheckReport:
+      type: object
+      required:
+        - generated_at
+        - checked_objects
+        - verified_checksums
+        - healthy_objects
+        - missing_objects
+        - size_mismatches
+        - checksum_mismatches
+        - issues
+      properties:
+        generated_at: { type: string, format: date-time }
+        checked_objects: { type: integer }
+        verified_checksums: { type: boolean }
+        healthy_objects: { type: integer }
+        missing_objects: { type: integer }
+        size_mismatches: { type: integer }
+        checksum_mismatches: { type: integer }
+        issues:
+          type: array
+          items: { $ref: "#/components/schemas/StorageIssue" }
+    StorageMigrationReport:
+      type: object
+      required:
+        - generated_at
+        - target_storage_id
+        - attempted_objects
+        - migrated_objects
+        - migrated_bytes
+        - skipped_objects
+        - failed_objects
+        - failures
+      properties:
+        generated_at: { type: string, format: date-time }
+        target_storage_id: { type: string }
+        attempted_objects: { type: integer }
+        migrated_objects: { type: integer }
+        migrated_bytes: { type: integer }
+        skipped_objects: { type: integer }
+        failed_objects: { type: integer }
+        failures:
+          type: array
+          items: { $ref: "#/components/schemas/StorageIssue" }
+    MediaRebuildReport:
+      type: object
+      required: [queued_assets, removed_derivatives]
+      properties:
+        queued_assets: { type: integer }
+        removed_derivatives: { type: integer }
+    BackupSettings:
+      type: object
+      required: [enabled, interval_hours, retention_count]
+      properties:
+        enabled: { type: boolean }
+        interval_hours: { type: integer, minimum: 1, maximum: 168 }
+        retention_count: { type: integer, minimum: 1, maximum: 30 }
+    BackupRuntimeState:
+      type: object
+      required: [last_attempt_at, last_success_at, last_error]
+      properties:
+        last_attempt_at: { type: [string, "null"], format: date-time }
+        last_success_at: { type: [string, "null"], format: date-time }
+        last_error: { type: [string, "null"] }
+    BackupSummary:
+      type: object
+      required:
+        - id
+        - created_at
+        - database_bytes
+        - object_count
+        - object_bytes
+        - total_bytes
+        - schema_version
+      properties:
+        id: { type: string }
+        created_at: { type: string, format: date-time }
+        database_bytes: { type: integer }
+        object_count: { type: integer }
+        object_bytes: { type: integer }
+        total_bytes: { type: integer }
+        schema_version: { type: string }
+    BackupStatusView:
+      type: object
+      required: [settings, directory, runtime, backups]
+      properties:
+        settings: { $ref: "#/components/schemas/BackupSettings" }
+        directory: { type: string }
+        runtime: { $ref: "#/components/schemas/BackupRuntimeState" }
+        backups:
+          type: array
+          items: { $ref: "#/components/schemas/BackupSummary" }
+    BackupVerification:
+      type: object
+      required:
+        - id
+        - valid
+        - database_ok
+        - objects_ok
+        - checked_objects
+        - missing_objects
+        - checksum_mismatches
+        - message
+      properties:
+        id: { type: string }
+        valid: { type: boolean }
+        database_ok: { type: boolean }
+        objects_ok: { type: boolean }
+        checked_objects: { type: integer }
+        missing_objects: { type: integer }
+        checksum_mismatches: { type: integer }
+        message: { type: [string, "null"] }
     ImagebedAuthorizationView:
       type: object
       required:

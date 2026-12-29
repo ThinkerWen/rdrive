@@ -78,7 +78,13 @@ impl ServerConfig {
         let web_dir = std::env::var("RDRIVE_WEB_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("web/dist"));
-        let mut app = AppConfig::default();
+        let backup_directory = std::env::var("RDRIVE_BACKUP_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| data_dir.join("backups"));
+        let mut app = AppConfig {
+            backup_directory,
+            ..AppConfig::default()
+        };
         if let Ok(value) = std::env::var("RDRIVE_DEFAULT_QUOTA_BYTES") {
             app.default_quota_bytes = value.parse()?;
         }

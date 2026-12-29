@@ -462,6 +462,7 @@ impl SqliteStore {
             .map_err(database_error)?;
             node
         };
+        prune_node_history(&mut tx, owner_id, &node.id, now).await?;
         if upload.space == NodeSpace::Default {
             refresh_live_photo_pair_candidates(&mut tx, owner_id, &node, now).await?;
         }
@@ -726,6 +727,7 @@ impl SqliteStore {
             .map_err(database_error)?;
             node
         };
+        prune_node_history(&mut tx, owner_id, &node.id, now).await?;
         if space == NodeSpace::Default {
             refresh_live_photo_pair_candidates(&mut tx, owner_id, &node, now).await?;
         }

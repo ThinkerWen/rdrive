@@ -32,6 +32,37 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub(crate) async fn change_vault_password(
+        &self,
+        owner_id: &str,
+        password_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        let updated = sqlx::query(
+            "UPDATE vault_settings SET password_hash = ?, updated_at = ? WHERE owner_id = ?",
+        )
+        .bind(password_hash)
+        .bind(now)
+        .bind(owner_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        if updated.rows_affected() == 0 {
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE vault_grants SET revoked_at = ? WHERE owner_id = ? AND revoked_at IS NULL",
+        )
+        .bind(now)
+        .bind(owner_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        tx.commit().await.map_err(database_error)?;
+        Ok(true)
+    }
+
     pub(crate) async fn insert_vault_grant(
         &self,
         grant_id: &str,

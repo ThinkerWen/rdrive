@@ -164,16 +164,19 @@ impl SqliteStore {
         session_id: &str,
         user_id: &str,
         token_hash: &str,
+        client_name: &str,
         expires_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<(), AppError> {
         sqlx::query(
-            "INSERT INTO sessions(id, user_id, token_hash, expires_at, created_at, last_seen_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO sessions(
+                 id, user_id, token_hash, client_name, expires_at, created_at, last_seen_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(session_id)
         .bind(user_id)
         .bind(token_hash)
+        .bind(client_name)
         .bind(expires_at)
         .bind(now)
         .bind(now)
@@ -239,6 +242,179 @@ impl SqliteStore {
             .await
             .map_err(database_error)?;
         Ok(())
+    }
+
+    pub(crate) async fn list_sessions(
+        &self,
+        owner_id: &str,
+        current_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<SessionView>, AppError> {
+        let rows = sqlx::query(
+            "SELECT id, token_hash, client_name, created_at, last_seen_at, expires_at
+             FROM sessions
+             WHERE user_id = ? AND expires_at > ?
+             ORDER BY (token_hash = ?) DESC, last_seen_at DESC, id DESC",
+        )
+        .bind(owner_id)
+        .bind(now)
+        .bind(current_hash)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(database_error)?;
+        rows.into_iter()
+            .map(|row| {
+                let token_hash: String = row.try_get("token_hash")?;
+                Ok(SessionView {
+                    id: row.try_get("id")?,
+                    client_name: row.try_get("client_name")?,
+                    created_at: row.try_get("created_at")?,
+                    last_seen_at: row.try_get("last_seen_at")?,
+                    expires_at: row.try_get("expires_at")?,
+                    current: token_hash == current_hash,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .map_err(database_error)
+    }
+
+    pub(crate) async fn revoke_session(
+        &self,
+        owner_id: &str,
+        session_id: &str,
+    ) -> Result<bool, AppError> {
+        let result = sqlx::query("DELETE FROM sessions WHERE id = ? AND user_id = ?")
+            .bind(session_id)
+            .bind(owner_id)
+            .execute(&self.pool)
+            .await
+            .map_err(database_error)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub(crate) async fn revoke_other_sessions(
+        &self,
+        owner_id: &str,
+        current_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<u64, AppError> {
+        let result = sqlx::query(
+            "DELETE FROM sessions
+             WHERE user_id = ? AND token_hash <> ? AND expires_at > ?",
+        )
+        .bind(owner_id)
+        .bind(current_hash)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(database_error)?;
+        Ok(result.rows_affected())
+    }
+
+    pub(crate) async fn change_user_password(
+        &self,
+        owner_id: &str,
+        password_hash: &str,
+        current_session_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<u64, AppError> {
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        let updated = sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+            .bind(password_hash)
+            .bind(owner_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+        if updated.rows_affected() == 0 {
+            return Err(AppError::NotFound("用户不存在".to_string()));
+        }
+        let revoked = sqlx::query(
+            "DELETE FROM sessions
+             WHERE user_id = ? AND token_hash <> ? AND expires_at > ?",
+        )
+        .bind(owner_id)
+        .bind(current_session_hash)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?
+        .rows_affected();
+        sqlx::query(
+            "UPDATE api_tokens SET revoked_at = ?
+             WHERE owner_id = ? AND revoked_at IS NULL",
+        )
+        .bind(now)
+        .bind(owner_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        sqlx::query(
+            "UPDATE vault_grants SET revoked_at = ? WHERE owner_id = ? AND revoked_at IS NULL",
+        )
+        .bind(now)
+        .bind(owner_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        tx.commit().await.map_err(database_error)?;
+        Ok(revoked)
+    }
+
+    pub(crate) async fn insert_security_event(
+        &self,
+        owner_id: &str,
+        kind: &str,
+        client_name: &str,
+        metadata_json: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            "INSERT INTO security_events(
+                 id, owner_id, kind, client_name, metadata_json, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(uuid::Uuid::now_v7().to_string())
+        .bind(owner_id)
+        .bind(kind)
+        .bind(client_name)
+        .bind(metadata_json)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(database_error)?;
+        Ok(())
+    }
+
+    pub(crate) async fn list_security_events(
+        &self,
+        owner_id: &str,
+        limit: i64,
+    ) -> Result<Vec<SecurityEventView>, AppError> {
+        let rows = sqlx::query(
+            "SELECT id, kind, client_name, metadata_json, created_at
+             FROM security_events
+             WHERE owner_id = ?
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?",
+        )
+        .bind(owner_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(database_error)?;
+        rows.into_iter()
+            .map(|row| {
+                let metadata_json: String = row.try_get("metadata_json")?;
+                Ok(SecurityEventView {
+                    id: row.try_get("id")?,
+                    kind: row.try_get("kind")?,
+                    client_name: row.try_get("client_name")?,
+                    metadata: serde_json::from_str(&metadata_json).unwrap_or_default(),
+                    created_at: row.try_get("created_at")?,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .map_err(database_error)
     }
 
     pub(crate) async fn insert_api_token(&self, token: &ApiTokenRecord) -> Result<(), AppError> {

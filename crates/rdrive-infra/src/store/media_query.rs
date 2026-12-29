@@ -5,7 +5,11 @@ use rdrive_domain::{AppError, MediaAsset, MediaSearchFilter};
 use sha2::Digest;
 use sqlx::{QueryBuilder, Row, Sqlite};
 
-fn push_visible_media<'a>(query: &mut QueryBuilder<'a, Sqlite>, owner_id: &'a str) {
+fn push_visible_media<'a>(
+    query: &mut QueryBuilder<'a, Sqlite>,
+    owner_id: &'a str,
+    archived_only: bool,
+) {
     query
         .push(
             " FROM media_assets m
@@ -28,7 +32,12 @@ fn push_visible_media<'a>(query: &mut QueryBuilder<'a, Sqlite>, owner_id: &'a st
                 AND live.motion_file_id = m.file_id
                 AND live.subtype IN ('live_photo', 'motion_photo')
           )",
-        );
+        )
+        .push(if archived_only {
+            " AND m.archived = 1"
+        } else {
+            " AND m.archived = 0"
+        });
 }
 
 impl SqliteStore {
@@ -73,9 +82,13 @@ impl SqliteStore {
                                   WHERE mn.file_id = m.motion_file_id AND mn.in_trash = 0
                               )
                           )
-                    ), '') AS available_profiles",
+                    ), '') AS available_profiles,
+                    m.favorite, m.archived, m.capture_time_manual",
         );
-        push_visible_media(&mut query, owner_id);
+        push_visible_media(&mut query, owner_id, filter.archived_only);
+        if filter.favorite_only {
+            query.push(" AND m.favorite = 1");
+        }
         if let Some(kind) = filter
             .asset_kind
             .as_deref()
@@ -238,7 +251,7 @@ impl SqliteStore {
         };
         let mut query =
             QueryBuilder::<Sqlite>::new("SELECT COALESCE(m.capture_time, m.created_at)");
-        push_visible_media(&mut query, owner_id);
+        push_visible_media(&mut query, owner_id, false);
         query.push(" AND m.asset_kind=").push_bind(kind);
         if let Some(raw) = month {
             let invalid = || AppError::BadRequest("月份格式应为 YYYY-MM".into());

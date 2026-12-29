@@ -21,6 +21,31 @@ pub(crate) async fn create_collection(
     ))
 }
 
+pub(crate) async fn update_collection(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<CollectionUpdateInput>,
+) -> ApiResult<Json<Collection>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    Ok(Json(
+        state
+            .service
+            .update_collection(&owner_id, &id, input)
+            .await?,
+    ))
+}
+
+pub(crate) async fn delete_collection(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    state.service.delete_collection(&owner_id, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 pub(crate) struct NodeIdInput {
     node_id: String,

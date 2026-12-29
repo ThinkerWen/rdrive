@@ -177,6 +177,7 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await
         .map_err(database_error)?;
+        prune_node_history(&mut tx, owner_id, node_id, now).await?;
         let restored = node_in_tx(&mut tx, owner_id, node_id, false)
             .await?
             .ok_or_else(|| AppError::NotFound("文件不存在".to_string()))?;
@@ -265,6 +266,53 @@ impl SqliteStore {
             .await
             .map_err(database_error)?;
         tx.commit().await.map_err(database_error)
+    }
+
+    pub(crate) async fn prune_file_history(&self, now: DateTime<Utc>) -> Result<u64, AppError> {
+        let cutoff = now - chrono::Duration::days(7);
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(database_error)?;
+        let node_ids: Vec<String> = sqlx::query_scalar(
+            r#"WITH ranked AS (
+                   SELECT v.node_id, v.created_at,
+                          ROW_NUMBER() OVER (
+                              PARTITION BY v.node_id
+                              ORDER BY v.version DESC, v.created_at DESC, v.id DESC
+                          ) AS history_rank
+                   FROM node_versions v
+                   JOIN nodes n ON n.id = v.node_id
+                   WHERE v.id <> n.current_version_id
+                     AND NOT EXISTS (
+                         SELECT 1 FROM image_publications p
+                         WHERE p.node_version_id = v.id
+                     )
+               )
+               SELECT DISTINCT node_id
+               FROM ranked
+               WHERE history_rank > 7 OR created_at <= ?
+               LIMIT 500"#,
+        )
+        .bind(cutoff)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        let mut removed = 0_u64;
+        for node_id in node_ids {
+            let owner_id: Option<String> =
+                sqlx::query_scalar("SELECT owner_id FROM nodes WHERE id = ?")
+                    .bind(&node_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(database_error)?;
+            if let Some(owner_id) = owner_id {
+                removed += prune_node_history(&mut tx, &owner_id, &node_id, now).await?;
+            }
+        }
+        tx.commit().await.map_err(database_error)?;
+        Ok(removed)
     }
 }
 

@@ -31,7 +31,10 @@ async fn app() -> axum::Router {
         Arc::new(Argon2PasswordHasher),
         Arc::new(SystemClock),
         Arc::new(LocalMediaProcessor::new()),
-        AppConfig::default(),
+        AppConfig {
+            backup_directory: directory.join("backups"),
+            ..AppConfig::default()
+        },
     ));
     build_router(
         service,
@@ -40,6 +43,229 @@ async fn app() -> axum::Router {
             ..HttpOptions::default()
         },
     )
+}
+
+#[tokio::test]
+async fn public_collection_upload_route_accepts_multipart_and_enforces_policy() {
+    let app = app().await;
+    let auth = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/initialize")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username": "publicupload", "password": "correct-horse"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let auth = json(auth).await;
+    let bearer = format!("Bearer {}", auth["token"].as_str().unwrap());
+
+    let folder = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/nodes/folders")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"name": "Inbox", "parent_id": null}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(folder.status(), StatusCode::OK);
+    let folder_id = json(folder).await["id"].as_str().unwrap().to_string();
+
+    let share = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/shares")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "node_id": folder_id,
+                        "upload": {
+                            "allowed_extensions": ["txt"],
+                            "max_files": 1,
+                            "max_file_size": 5,
+                            "max_total_size": 5
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(share.status(), StatusCode::OK);
+    let share = json(share).await;
+    assert_eq!(share["kind"], "upload");
+    let token = share["token"].as_str().unwrap();
+
+    let boundary = "----rdrivepublicboundary";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--{boundary}--\r\n"
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/public/links/{token}/upload"))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let uploaded = json(response).await;
+    assert_eq!(uploaded["name"], "note.txt");
+    assert_eq!(uploaded["size_bytes"], 5);
+
+    let policy = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/public/links/{token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(policy.status(), StatusCode::OK);
+    let policy = json(policy).await;
+    assert_eq!(policy["upload"]["uploaded_files"], 1);
+    assert_eq!(policy["upload"]["uploaded_bytes"], 5);
+
+    let forbidden = app
+        .oneshot(
+            Request::get(format!("/api/v1/public/links/{token}/items"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn storage_operations_and_backup_routes_expose_reports() {
+    let app = app().await;
+    let auth = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/initialize")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username": "operations", "password": "correct-horse"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let auth = json(auth).await;
+    let bearer = format!("Bearer {}", auth["token"].as_str().unwrap());
+
+    let usage = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/admin/maintenance/storage/usage")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(usage.status(), StatusCode::OK);
+    let usage = json(usage).await;
+    assert!(usage["backends"].is_array());
+
+    let check = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/admin/maintenance/storage/check")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"verify_checksums": true}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(check.status(), StatusCode::OK);
+    assert_eq!(json(check).await["missing_objects"], 0);
+
+    let settings = app
+        .clone()
+        .oneshot(
+            Request::put("/api/v1/admin/maintenance/backups/settings")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"enabled": false, "interval_hours": 12, "retention_count": 3})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settings.status(), StatusCode::OK);
+    assert_eq!(json(settings).await["settings"]["interval_hours"], 12);
+
+    let created = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/admin/maintenance/backups")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+    let id = json(created).await["id"].as_str().unwrap().to_string();
+
+    let verified = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/admin/maintenance/backups/{id}/verify"))
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(verified.status(), StatusCode::OK);
+    assert_eq!(json(verified).await["valid"], true);
+
+    let migrated = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/admin/maintenance/storage/migrate")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(migrated.status(), StatusCode::OK);
+    assert_eq!(json(migrated).await["failed_objects"], 0);
+
+    let rebuilt = app
+        .oneshot(
+            Request::post("/api/v1/admin/maintenance/media/rebuild")
+                .header(header::AUTHORIZATION, &bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.status(), StatusCode::OK);
+    assert_eq!(json(rebuilt).await["queued_assets"], 0);
 }
 
 async fn json(response: axum::response::Response) -> Value {
@@ -1303,4 +1529,366 @@ async fn node_library_endpoints_expose_search_favorites_and_recent_access() {
         .await
         .unwrap();
     assert_eq!(removed.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn account_security_manages_sessions_passwords_vault_and_audit_history() {
+    let app = app().await;
+    let initialized = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/initialize")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::USER_AGENT,
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) Chrome/120.0 Safari/537.36",
+                )
+                .body(Body::from(
+                    json!({"username":"securityowner","password":"initial-password"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(initialized.status(), StatusCode::OK);
+    let first = json(initialized).await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let second_response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::USER_AGENT,
+                    "Mozilla/5.0 (X11; Linux x86_64) Firefox/120.0",
+                )
+                .body(Body::from(
+                    json!({"username":"securityowner","password":"initial-password"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second_response.status(), StatusCode::OK);
+    let second = json(second_response).await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let sessions = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/auth/sessions")
+                .header(header::AUTHORIZATION, format!("Bearer {first}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let sessions = json(sessions).await;
+    assert_eq!(sessions["items"].as_array().unwrap().len(), 2);
+    assert_eq!(sessions["items"][0]["current"], true);
+    assert_eq!(sessions["items"][0]["client_name"], "Chrome · macOS");
+    assert_eq!(sessions["items"][1]["client_name"], "Firefox · Linux");
+    assert!(!sessions.to_string().contains("token_hash"));
+
+    let enabled_imagebed = app
+        .clone()
+        .oneshot(
+            Request::put("/api/v1/admin/settings/imagebed")
+                .header(header::AUTHORIZATION, format!("Bearer {first}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"enabled":true}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(enabled_imagebed.status(), StatusCode::OK);
+    let imagebed_authorization = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/admin/settings/imagebed/authorization")
+                .header(header::AUTHORIZATION, format!("Bearer {first}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"password":"initial-password"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(imagebed_authorization.status(), StatusCode::OK);
+    assert!(
+        json(imagebed_authorization).await["authorization"]["configured"]
+            .as_bool()
+            .unwrap()
+    );
+
+    let wrong_password = app
+        .clone()
+        .oneshot(
+            Request::put("/api/v1/auth/password")
+                .header(header::AUTHORIZATION, format!("Bearer {first}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "current_password":"wrong-password",
+                        "new_password":"replacement-password"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_password.status(), StatusCode::FORBIDDEN);
+
+    let changed = app
+        .clone()
+        .oneshot(
+            Request::put("/api/v1/auth/password")
+                .header(header::AUTHORIZATION, format!("Bearer {first}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "current_password":"initial-password",
+                        "new_password":"replacement-password"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed.status(), StatusCode::NO_CONTENT);
+    let second_identity = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/auth/me")
+                .header(header::AUTHORIZATION, format!("Bearer {second}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second_identity.status(), StatusCode::UNAUTHORIZED);
+    let first_identity = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/auth/me")
+                .header(header::AUTHORIZATION, format!("Bearer {first}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first_identity.status(), StatusCode::OK);
+    let imagebed_after_change = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/admin/settings/imagebed")
+                .header(header::AUTHORIZATION, format!("Bearer {first}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(imagebed_after_change.status(), StatusCode::OK);
+    assert_eq!(
+        json(imagebed_after_change).await["authorization"]["configured"],
+        false
+    );
+
+    let old_login = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username":"securityowner","password":"initial-password"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(old_login.status(), StatusCode::UNAUTHORIZED);
+    let new_login = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::USER_AGENT, "Mozilla/5.0 (iPhone) Safari/605.1")
+                .body(Body::from(
+                    json!({"username":"securityowner","password":"replacement-password"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(new_login.status(), StatusCode::OK);
+    let third = json(new_login).await["token"].as_str().unwrap().to_string();
+
+    let revoke_wrong = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/sessions/revoke-others")
+                .header(header::AUTHORIZATION, format!("Bearer {first}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"current_password":"not-the-password"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoke_wrong.status(), StatusCode::FORBIDDEN);
+    let revoked = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/sessions/revoke-others")
+                .header(header::AUTHORIZATION, format!("Bearer {first}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"current_password":"replacement-password"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::OK);
+    assert_eq!(json(revoked).await["revoked"], 1);
+    let revoked_identity = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/auth/me")
+                .header(header::AUTHORIZATION, format!("Bearer {third}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked_identity.status(), StatusCode::UNAUTHORIZED);
+
+    let vault_setup = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/vault/setup")
+                .header(header::AUTHORIZATION, format!("Bearer {first}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"password":"vault-password-one"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vault_setup.status(), StatusCode::OK);
+    let old_vault_grant = json(vault_setup).await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let vault_changed = app
+        .clone()
+        .oneshot(
+            Request::put("/api/v1/vault/password")
+                .header(header::AUTHORIZATION, format!("Bearer {first}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "current_password":"vault-password-one",
+                        "new_password":"vault-password-two"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vault_changed.status(), StatusCode::NO_CONTENT);
+    let old_grant_status = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/vault/status")
+                .header(header::AUTHORIZATION, format!("Bearer {first}"))
+                .header("x-vault-token", &old_vault_grant)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(json(old_grant_status).await["unlocked"], false);
+    let old_vault_password = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/vault/unlock")
+                .header(header::AUTHORIZATION, format!("Bearer {first}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"password":"vault-password-one"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(old_vault_password.status(), StatusCode::FORBIDDEN);
+    let new_vault_password = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/vault/unlock")
+                .header(header::AUTHORIZATION, format!("Bearer {first}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"password":"vault-password-two"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(new_vault_password.status(), StatusCode::OK);
+
+    let events = app
+        .oneshot(
+            Request::get("/api/v1/auth/security-events?limit=100")
+                .header(header::AUTHORIZATION, format!("Bearer {first}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(events.status(), StatusCode::OK);
+    let events = json(events).await;
+    let kinds = events["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|event| event["kind"].as_str())
+        .collect::<Vec<_>>();
+    for expected in [
+        "login_failed",
+        "password_change_failed",
+        "password_changed",
+        "sessions_revoked",
+        "vault_password_changed",
+        "vault_unlock_failed",
+        "vault_unlocked",
+    ] {
+        assert!(
+            kinds.contains(&expected),
+            "missing security event {expected}"
+        );
+    }
+    let serialized = events.to_string();
+    for secret in [
+        "initial-password",
+        "replacement-password",
+        "vault-password-one",
+        "vault-password-two",
+        &first,
+    ] {
+        assert!(!serialized.contains(secret));
+    }
 }

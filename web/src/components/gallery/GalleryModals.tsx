@@ -1,5 +1,12 @@
 import { t } from '@/i18n'
-import { Broadcast, DownloadSimple, Trash } from '@phosphor-icons/react'
+import {
+  Archive,
+  Broadcast,
+  DownloadSimple,
+  PencilSimple,
+  Star,
+  Trash,
+} from '@phosphor-icons/react'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Field, FieldGroup, FieldLabel } from '@/components/ui/field'
@@ -19,6 +26,8 @@ interface CreateCollectionModalProps {
   onDescriptionChange: (value: string) => void
   onClose: () => void
   onCreate: () => void
+  title?: string
+  submitLabel?: string
 }
 
 export function CreateCollectionModal({
@@ -29,11 +38,13 @@ export function CreateCollectionModal({
   onDescriptionChange,
   onClose,
   onCreate,
+  title,
+  submitLabel,
 }: CreateCollectionModalProps) {
   return (
     <Modal
       open={open}
-      title={t('gallery.newCollection')}
+      title={title ?? t('gallery.newCollection')}
       description={t('gallery.collectionsOrganizeMediaAssetsWithoutOwningSeparateFiles')}
       onClose={onClose}
       footer={(
@@ -41,7 +52,7 @@ export function CreateCollectionModal({
           <Button variant="ghost" onClick={onClose}>
             {[' ', t('gallery.cancel'), ' ']}</Button>
           <Button onClick={() => void onCreate()} disabled={!name.trim()}>
-            {[' ', t('gallery.createCollection'), ' ']}</Button>
+            {[' ', submitLabel ?? t('gallery.createCollection'), ' ']}</Button>
         </>
       )}
     >
@@ -74,9 +85,18 @@ export function CreateCollectionModal({
 interface MediaPreviewModalProps {
   preview: MediaAsset | null
   onClose: () => void
+  onToggleFavorite: (asset: MediaAsset) => void
+  onToggleArchive: (asset: MediaAsset) => void
+  onEditCaptureTime: (asset: MediaAsset) => void
 }
 
-export function MediaPreviewModal({ preview, onClose }: MediaPreviewModalProps) {
+export function MediaPreviewModal({
+  preview,
+  onClose,
+  onToggleFavorite,
+  onToggleArchive,
+  onEditCaptureTime,
+}: MediaPreviewModalProps) {
   return (
     <Modal
       open={Boolean(preview)}
@@ -90,6 +110,21 @@ export function MediaPreviewModal({ preview, onClose }: MediaPreviewModalProps) 
       contentClassName="max-h-[92vh] overflow-hidden rounded-2xl sm:max-w-6xl"
       footer={preview && (
         <>
+          <Button variant="ghost" onClick={() => onToggleFavorite(preview)}>
+            <Star
+              data-icon="inline-start"
+              weight={preview.favorite ? 'fill' : 'regular'}
+            />
+            {preview.favorite ? t('gallery.unfavorite') : t('gallery.favorite')}
+          </Button>
+          <Button variant="ghost" onClick={() => onToggleArchive(preview)}>
+            <Archive data-icon="inline-start" />
+            {preview.archived ? t('gallery.unarchive') : t('gallery.archive')}
+          </Button>
+          <Button variant="ghost" onClick={() => onEditCaptureTime(preview)}>
+            <PencilSimple data-icon="inline-start" />
+            {t('gallery.editCaptureTime')}
+          </Button>
           {hasLiveMotion(preview) && (
             <Button variant="ghost" asChild>
               <a href={derivativeUrl(preview, 'motion_preview')}>

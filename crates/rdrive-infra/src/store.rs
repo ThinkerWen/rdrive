@@ -1,14 +1,21 @@
-use std::{collections::HashSet, path::Path, str::FromStr, time::Duration};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rdrive_application::{
-    ApiTokenRecord, AssetReference, AssetReferences, AssetTrash, ClaimedJob, CleanupReport,
-    CompletedMediaProcessing, DeviceAssetInput, DeviceAssetStatus, DriveStore, JobRecord,
-    MediaJobFailure, MediaProcessingJob, NewBlob, NewImagePublication, NewJob, ServerEvent,
-    SnapshotPage, StorageSettings, StoredDerivative, StoredImagePublication, StoredImagebedRequest,
-    StoredStorageSettings, StoredUserAvatar, SyncApplyResult, SyncMutation, UploadCheck,
-    UploadFinalizeResult,
+    ApiTokenRecord, AssetReference, AssetReferences, AssetTrash, BackupRuntimeState,
+    BackupSettings, ClaimedJob, CleanupReport, CompletedMediaProcessing, DatabaseBackupSnapshot,
+    DeviceAssetInput, DeviceAssetStatus, DriveStore, JobRecord, MediaJobFailure,
+    MediaProcessingJob, MediaRebuildReport, NewBlob, NewImagePublication, NewJob, PublicShareItem,
+    SecurityEventView, ServerEvent, SessionView, SnapshotPage, StorageObjectRecord,
+    StorageSettings, StorageUsageView, StoredDerivative, StoredImagePublication,
+    StoredImagebedRequest, StoredStorageSettings, StoredUserAvatar, SyncApplyResult, SyncMutation,
+    UploadCheck, UploadFinalizeResult,
 };
 use rdrive_domain::{
     AccessLink, AppError, Blob, BlobLocator, Collection, Device, FileInfo, MediaAsset,
@@ -24,33 +31,33 @@ use sqlx::{
 
 pub struct SqliteStore {
     pool: SqlitePool,
+    path: PathBuf,
 }
 
 impl SqliteStore {
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, AppError> {
-        if let Some(parent) = path.as_ref().parent()
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)
                 .map_err(|error| AppError::Internal(format!("创建数据目录失败: {error}")))?;
         }
-        let options = SqliteConnectOptions::from_str(&format!(
-            "sqlite://{}",
-            path.as_ref().to_string_lossy()
-        ))
-        .map_err(database_error)?
-        .create_if_missing(true)
-        .foreign_keys(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Normal)
-        .busy_timeout(Duration::from_secs(8));
+        let options =
+            SqliteConnectOptions::from_str(&format!("sqlite://{}", path.to_string_lossy()))
+                .map_err(database_error)?
+                .create_if_missing(true)
+                .foreign_keys(true)
+                .journal_mode(SqliteJournalMode::Wal)
+                .synchronous(SqliteSynchronous::Normal)
+                .busy_timeout(Duration::from_secs(8));
         let pool = SqlitePoolOptions::new()
             .max_connections(8)
             .connect_with(options)
             .await
             .map_err(database_error)?;
-        crate::schema::upgrade(&pool, path.as_ref()).await?;
-        Ok(Self { pool })
+        crate::schema::upgrade(&pool, &path).await?;
+        Ok(Self { pool, path })
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -201,6 +208,7 @@ mod maintenance;
 mod media;
 mod media_query;
 mod nodes;
+mod operations;
 mod settings;
 mod sharing;
 mod uploads;
@@ -240,6 +248,75 @@ impl DriveStore for SqliteStore {
 
     async fn storage_has_objects(&self, storage_id: &str) -> Result<bool, AppError> {
         SqliteStore::storage_has_objects(self, storage_id).await
+    }
+
+    async fn storage_usage(&self, now: DateTime<Utc>) -> Result<StorageUsageView, AppError> {
+        SqliteStore::storage_usage(self, now).await
+    }
+
+    async fn storage_objects(&self) -> Result<Vec<StorageObjectRecord>, AppError> {
+        SqliteStore::storage_objects(self).await
+    }
+
+    async fn switch_storage_object(
+        &self,
+        object: &StorageObjectRecord,
+        target: &BlobLocator,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        SqliteStore::switch_storage_object(self, object, target, now).await
+    }
+
+    async fn confirm_storage_gc(&self, locators: &[BlobLocator]) -> Result<u64, AppError> {
+        SqliteStore::confirm_storage_gc(self, locators).await
+    }
+
+    async fn backup_database(
+        &self,
+        destination: PathBuf,
+        now: DateTime<Utc>,
+    ) -> Result<DatabaseBackupSnapshot, AppError> {
+        SqliteStore::backup_database(self, destination, now).await
+    }
+
+    async fn verify_database_backup(&self, path: PathBuf) -> Result<(), AppError> {
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            runtime.block_on(async move { crate::schema::verify(&path).await })
+        })
+        .await
+        .map_err(|error| AppError::Internal(format!("数据库备份校验任务异常终止: {error}")))?
+    }
+
+    async fn backup_settings(&self) -> Result<BackupSettings, AppError> {
+        SqliteStore::backup_settings(self).await
+    }
+
+    async fn save_backup_settings(
+        &self,
+        settings: &BackupSettings,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        SqliteStore::save_backup_settings(self, settings, now).await
+    }
+
+    async fn backup_runtime_state(&self) -> Result<BackupRuntimeState, AppError> {
+        SqliteStore::backup_runtime_state(self).await
+    }
+
+    async fn save_backup_runtime_state(
+        &self,
+        state: &BackupRuntimeState,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        SqliteStore::save_backup_runtime_state(self, state, now).await
+    }
+
+    async fn rebuild_media_derivatives(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<MediaRebuildReport, AppError> {
+        SqliteStore::rebuild_media_derivatives(self, now).await
     }
 
     async fn imagebed_enabled(&self) -> Result<bool, AppError> {
@@ -301,10 +378,20 @@ impl DriveStore for SqliteStore {
         session_id: &str,
         user_id: &str,
         token_hash: &str,
+        client_name: &str,
         expires_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<(), AppError> {
-        SqliteStore::insert_session(self, session_id, user_id, token_hash, expires_at, now).await
+        SqliteStore::insert_session(
+            self,
+            session_id,
+            user_id,
+            token_hash,
+            client_name,
+            expires_at,
+            now,
+        )
+        .await
     }
 
     async fn user_by_session(
@@ -326,6 +413,59 @@ impl DriveStore for SqliteStore {
 
     async fn delete_session(&self, token_hash: &str) -> Result<(), AppError> {
         SqliteStore::delete_session(self, token_hash).await
+    }
+
+    async fn list_sessions(
+        &self,
+        owner_id: &str,
+        current_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<SessionView>, AppError> {
+        SqliteStore::list_sessions(self, owner_id, current_hash, now).await
+    }
+
+    async fn revoke_session(&self, owner_id: &str, session_id: &str) -> Result<bool, AppError> {
+        SqliteStore::revoke_session(self, owner_id, session_id).await
+    }
+
+    async fn revoke_other_sessions(
+        &self,
+        owner_id: &str,
+        current_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<u64, AppError> {
+        SqliteStore::revoke_other_sessions(self, owner_id, current_hash, now).await
+    }
+
+    async fn change_user_password(
+        &self,
+        owner_id: &str,
+        password_hash: &str,
+        current_session_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<u64, AppError> {
+        SqliteStore::change_user_password(self, owner_id, password_hash, current_session_hash, now)
+            .await
+    }
+
+    async fn insert_security_event(
+        &self,
+        owner_id: &str,
+        kind: &str,
+        client_name: &str,
+        metadata_json: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        SqliteStore::insert_security_event(self, owner_id, kind, client_name, metadata_json, now)
+            .await
+    }
+
+    async fn list_security_events(
+        &self,
+        owner_id: &str,
+        limit: i64,
+    ) -> Result<Vec<SecurityEventView>, AppError> {
+        SqliteStore::list_security_events(self, owner_id, limit).await
     }
 
     async fn insert_api_token(&self, token: &ApiTokenRecord) -> Result<(), AppError> {
@@ -369,6 +509,15 @@ impl DriveStore for SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<(), AppError> {
         SqliteStore::create_vault_password(self, owner_id, password_hash, now).await
+    }
+
+    async fn change_vault_password(
+        &self,
+        owner_id: &str,
+        password_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        SqliteStore::change_vault_password(self, owner_id, password_hash, now).await
     }
 
     async fn insert_vault_grant(
@@ -685,6 +834,10 @@ impl DriveStore for SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<(), AppError> {
         SqliteStore::delete_node_version(self, owner_id, space, node_id, version_id, now).await
+    }
+
+    async fn prune_file_history(&self, now: DateTime<Utc>) -> Result<u64, AppError> {
+        SqliteStore::prune_file_history(self, now).await
     }
 
     async fn create_document_file(
@@ -1084,6 +1237,36 @@ impl DriveStore for SqliteStore {
         SqliteStore::create_collection(self, owner_id, collection_id, name, description, now).await
     }
 
+    async fn update_collection(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        cover_asset_id: Option<Option<&str>>,
+        now: DateTime<Utc>,
+    ) -> Result<Collection, AppError> {
+        SqliteStore::update_collection(
+            self,
+            owner_id,
+            collection_id,
+            name,
+            description,
+            cover_asset_id,
+            now,
+        )
+        .await
+    }
+
+    async fn delete_collection(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        SqliteStore::delete_collection(self, owner_id, collection_id, now).await
+    }
+
     async fn asset_references(
         &self,
         owner_id: &str,
@@ -1138,6 +1321,115 @@ impl DriveStore for SqliteStore {
         collection_id: &str,
     ) -> Result<Vec<MediaAsset>, AppError> {
         SqliteStore::list_collection_items(self, owner_id, collection_id).await
+    }
+
+    async fn get_collection(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+    ) -> Result<Collection, AppError> {
+        SqliteStore::get_collection(self, owner_id, collection_id).await
+    }
+
+    async fn insert_access_link_targets(
+        &self,
+        link_id: &str,
+        node_ids: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        SqliteStore::insert_access_link_targets(self, link_id, node_ids, now).await
+    }
+
+    async fn share_link_targets(&self, link_id: &str) -> Result<Vec<PublicShareItem>, AppError> {
+        SqliteStore::share_link_targets(self, link_id).await
+    }
+
+    async fn share_link_target_count(&self, link_id: &str) -> Result<i64, AppError> {
+        SqliteStore::share_link_target_count(self, link_id).await
+    }
+
+    async fn public_folder_items(
+        &self,
+        owner_id: &str,
+        folder_id: &str,
+    ) -> Result<Vec<PublicShareItem>, AppError> {
+        SqliteStore::public_folder_items(self, owner_id, folder_id).await
+    }
+
+    async fn public_collection_items(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+    ) -> Result<Vec<PublicShareItem>, AppError> {
+        SqliteStore::public_collection_items(self, owner_id, collection_id).await
+    }
+
+    async fn node_in_shared_folder(
+        &self,
+        owner_id: &str,
+        node_id: &str,
+        folder_id: &str,
+        include_root: bool,
+    ) -> Result<bool, AppError> {
+        SqliteStore::node_in_shared_folder(self, owner_id, node_id, folder_id, include_root).await
+    }
+
+    async fn node_visible(&self, owner_id: &str, node_id: &str) -> Result<bool, AppError> {
+        SqliteStore::node_visible(self, owner_id, node_id).await
+    }
+
+    async fn node_visible_in_collection(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+        node_id: &str,
+    ) -> Result<bool, AppError> {
+        SqliteStore::node_visible_in_collection(self, owner_id, collection_id, node_id).await
+    }
+
+    async fn reserve_link_upload(
+        &self,
+        link_id: &str,
+        size_bytes: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AppError> {
+        SqliteStore::reserve_link_upload(self, link_id, size_bytes, now).await
+    }
+
+    async fn release_link_upload(&self, link_id: &str, size_bytes: i64) -> Result<(), AppError> {
+        SqliteStore::release_link_upload(self, link_id, size_bytes).await
+    }
+
+    async fn set_media_favorite(
+        &self,
+        owner_id: &str,
+        asset_id: &str,
+        favorite: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        SqliteStore::set_media_favorite(self, owner_id, asset_id, favorite, now).await
+    }
+
+    async fn set_media_archived(
+        &self,
+        owner_id: &str,
+        asset_id: &str,
+        archived: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        SqliteStore::set_media_archived(self, owner_id, asset_id, archived, now).await
+    }
+
+    async fn set_media_capture_time(
+        &self,
+        owner_id: &str,
+        asset_id: &str,
+        capture_time: Option<DateTime<Utc>>,
+        manual: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        SqliteStore::set_media_capture_time(self, owner_id, asset_id, capture_time, manual, now)
+            .await
     }
 
     async fn create_pairing(
@@ -1392,6 +1684,14 @@ fn row_to_link(row: &sqlx::sqlite::SqliteRow) -> Result<AccessLink, sqlx::Error>
         status: row.try_get("status")?,
         created_at: row.try_get("created_at")?,
         last_accessed_at: row.try_get("last_accessed_at")?,
+        kind: row.try_get("kind")?,
+        collection_id: row.try_get("collection_id")?,
+        upload_max_files: row.try_get("upload_max_files")?,
+        upload_max_file_size: row.try_get("upload_max_file_size")?,
+        upload_max_total_size: row.try_get("upload_max_total_size")?,
+        upload_allowed_extensions: row.try_get("upload_allowed_extensions")?,
+        upload_count: row.try_get("upload_count")?,
+        upload_bytes: row.try_get("upload_bytes")?,
     })
 }
 
@@ -1436,8 +1736,39 @@ fn row_to_media(row: &sqlx::sqlite::SqliteRow) -> Result<MediaAsset, sqlx::Error
             .filter(|profile| !profile.is_empty())
             .map(ToOwned::to_owned)
             .collect(),
+        favorite: row.try_get::<bool, _>("favorite").unwrap_or(false),
+        archived: row.try_get::<bool, _>("archived").unwrap_or(false),
+        capture_time_manual: row
+            .try_get::<bool, _>("capture_time_manual")
+            .unwrap_or(false),
     })
 }
+
+pub(crate) const COLLECTION_COLUMNS: &str = "
+    c.id, c.owner_id, c.name, c.description, c.created_at, c.updated_at,
+    (SELECT COUNT(*) FROM visible_collection_assets ci WHERE ci.collection_id = c.id) AS item_count,
+    COALESCE(
+        CASE WHEN c.cover_asset_id IS NOT NULL AND EXISTS (
+            SELECT 1 FROM visible_collection_assets ci
+            WHERE ci.collection_id = c.id AND ci.asset_id = c.cover_asset_id
+        ) THEN c.cover_asset_id END,
+        (SELECT ci.asset_id FROM visible_collection_assets ci
+         WHERE ci.collection_id = c.id
+         ORDER BY ci.added_at DESC, ci.asset_id DESC LIMIT 1)
+    ) AS cover_asset_id,
+    (SELECT n.id FROM ordinary_nodes n
+     JOIN media_assets cm ON cm.file_id = n.file_id AND cm.owner_id = n.owner_id
+     WHERE cm.id = COALESCE(
+         CASE WHEN c.cover_asset_id IS NOT NULL AND EXISTS (
+             SELECT 1 FROM visible_collection_assets ci
+             WHERE ci.collection_id = c.id AND ci.asset_id = c.cover_asset_id
+         ) THEN c.cover_asset_id END,
+         (SELECT ci.asset_id FROM visible_collection_assets ci
+          WHERE ci.collection_id = c.id
+          ORDER BY ci.added_at DESC, ci.asset_id DESC LIMIT 1)
+     )
+     ORDER BY n.created_at, n.id LIMIT 1) AS cover_node_id
+";
 
 fn row_to_collection(row: &sqlx::sqlite::SqliteRow) -> Result<Collection, sqlx::Error> {
     Ok(Collection {
@@ -1446,6 +1777,8 @@ fn row_to_collection(row: &sqlx::sqlite::SqliteRow) -> Result<Collection, sqlx::
         name: row.try_get("name")?,
         description: row.try_get("description")?,
         item_count: row.try_get("item_count")?,
+        cover_asset_id: row.try_get("cover_asset_id")?,
+        cover_node_id: row.try_get("cover_node_id")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })
@@ -2022,6 +2355,58 @@ async fn cleanup_orphan_files(
     Ok(())
 }
 
+async fn prune_node_history(
+    tx: &mut Transaction<'_, Sqlite>,
+    owner_id: &str,
+    node_id: &str,
+    now: DateTime<Utc>,
+) -> Result<u64, AppError> {
+    const RETAINED_OLD_VERSIONS: i64 = 7;
+    let cutoff = now - chrono::Duration::days(7);
+    let candidates: Vec<(String, String)> = sqlx::query_as(
+        r#"WITH ranked AS (
+               SELECT v.id, v.blob_id, v.created_at,
+                      ROW_NUMBER() OVER (
+                          ORDER BY v.version DESC, v.created_at DESC, v.id DESC
+                      ) AS history_rank
+               FROM node_versions v
+               JOIN nodes n ON n.id = v.node_id
+               WHERE v.node_id = ? AND n.owner_id = ?
+                 AND v.id <> n.current_version_id
+                 AND NOT EXISTS (
+                     SELECT 1 FROM image_publications p
+                     WHERE p.node_version_id = v.id
+                 )
+           )
+           SELECT id, blob_id
+           FROM ranked
+           WHERE history_rank > ? OR created_at <= ?"#,
+    )
+    .bind(node_id)
+    .bind(owner_id)
+    .bind(RETAINED_OLD_VERSIONS)
+    .bind(cutoff)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(database_error)?;
+    let mut removed = 0_u64;
+    for (version_id, blob_id) in candidates {
+        removed += sqlx::query("DELETE FROM node_versions WHERE id = ? AND node_id = ?")
+            .bind(version_id)
+            .bind(node_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(database_error)?
+            .rows_affected();
+        sqlx::query("UPDATE blobs SET ref_count = MAX(ref_count - 1, 0) WHERE id = ?")
+            .bind(blob_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(database_error)?;
+    }
+    Ok(removed)
+}
+
 async fn refresh_live_photo_pair_candidates(
     tx: &mut Transaction<'_, Sqlite>,
     owner_id: &str,
@@ -2416,6 +2801,18 @@ async fn change_membership(
             .rows_affected()
     };
     if removed > 0 {
+        if !add {
+            sqlx::query(
+                "UPDATE collections SET cover_asset_id = NULL
+                 WHERE id = ? AND owner_id = ? AND cover_asset_id = ?",
+            )
+            .bind(collection_id)
+            .bind(owner_id)
+            .bind(asset_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(database_error)?;
+        }
         sqlx::query("UPDATE collections SET updated_at = ? WHERE id = ?")
             .bind(now)
             .bind(collection_id)
@@ -2446,16 +2843,15 @@ async fn collection_in_tx(
     owner_id: &str,
     collection_id: &str,
 ) -> Result<Collection, AppError> {
-    let row = sqlx::query(
-        "SELECT c.*, (SELECT COUNT(*) FROM visible_collection_assets ci WHERE ci.collection_id = c.id) AS item_count
-         FROM collections c WHERE c.id = ? AND c.owner_id = ?",
-    )
-    .bind(collection_id)
-    .bind(owner_id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(database_error)?
-    .ok_or_else(|| AppError::NotFound("集合不存在".to_string()))?;
+    let sql =
+        format!("SELECT {COLLECTION_COLUMNS} FROM collections c WHERE c.id = ? AND c.owner_id = ?");
+    let row = sqlx::query(&sql)
+        .bind(collection_id)
+        .bind(owner_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(database_error)?
+        .ok_or_else(|| AppError::NotFound("集合不存在".to_string()))?;
     row_to_collection(&row).map_err(database_error)
 }
 
@@ -2879,12 +3275,13 @@ mod tests {
                 .fetch_one(store.pool())
                 .await
                 .unwrap();
-        assert_eq!(version, "19");
+        assert_eq!(version, "23");
         for table in [
             "blobs",
             "media_derivatives",
             "upload_sessions",
             "user_avatars",
+            "storage_gc_queue",
         ] {
             let column: Option<String> = sqlx::query_scalar(&format!(
                 "SELECT name FROM pragma_table_info('{table}') WHERE name = 'storage_id'"
@@ -2912,7 +3309,7 @@ mod tests {
                 .fetch_one(reopened.pool())
                 .await
                 .unwrap();
-        assert_eq!(version, "19");
+        assert_eq!(version, "23");
         let violations = sqlx::query("PRAGMA foreign_key_check")
             .fetch_all(reopened.pool())
             .await

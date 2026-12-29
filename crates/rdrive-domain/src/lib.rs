@@ -183,7 +183,8 @@ pub struct AccessLink {
     pub id: String,
     pub token: String,
     pub owner_id: String,
-    pub target_node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node_id: Option<String>,
     pub target_name: String,
     pub capabilities: String,
     #[serde(skip_serializing)]
@@ -196,6 +197,22 @@ pub struct AccessLink {
     pub status: String,
     pub created_at: DateTime<Utc>,
     pub last_accessed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_id: Option<String>,
+    #[serde(default)]
+    pub upload_max_files: Option<i64>,
+    #[serde(default)]
+    pub upload_max_file_size: Option<i64>,
+    #[serde(default)]
+    pub upload_max_total_size: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_allowed_extensions: Option<String>,
+    #[serde(default)]
+    pub upload_count: i64,
+    #[serde(default)]
+    pub upload_bytes: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,6 +261,12 @@ pub struct MediaAsset {
     pub metadata: Option<MediaMetadataSummary>,
     #[serde(default)]
     pub available_profiles: Vec<String>,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub capture_time_manual: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -295,6 +318,8 @@ pub struct MediaSearchFilter {
     pub from: Option<DateTime<Utc>>,
     pub to: Option<DateTime<Utc>>,
     pub has_location: bool,
+    pub archived_only: bool,
+    pub favorite_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -585,6 +610,10 @@ pub struct Collection {
     pub name: String,
     pub description: String,
     pub item_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_asset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_node_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

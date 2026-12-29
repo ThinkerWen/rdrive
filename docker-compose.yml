@@ -1,6 +1,7 @@
 x-rdrive-environment: &rdrive-environment
   RDRIVE_BIND: 0.0.0.0:2778
   RDRIVE_DATA_DIR: /data
+  RDRIVE_BACKUP_DIR: ${RDRIVE_BACKUP_DIR:-/data/backups}
   RDRIVE_WEB_DIR: /app/web/dist
   RDRIVE_STORAGE_BACKEND: ${RDRIVE_STORAGE_BACKEND:-local}
   RDRIVE_S3_ENDPOINT: ${RDRIVE_S3_ENDPOINT:-}

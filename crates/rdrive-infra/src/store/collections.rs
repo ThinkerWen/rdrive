@@ -1,18 +1,37 @@
 use super::*;
 
 impl SqliteStore {
+    pub(crate) async fn get_collection(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+    ) -> Result<Collection, AppError> {
+        let sql = format!(
+            "SELECT {COLLECTION_COLUMNS} FROM collections c WHERE c.id = ? AND c.owner_id = ?"
+        );
+        let row = sqlx::query(&sql)
+            .bind(collection_id)
+            .bind(owner_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(database_error)?
+            .ok_or_else(|| AppError::NotFound("集合不存在".to_string()))?;
+        row_to_collection(&row).map_err(database_error)
+    }
+
     pub(crate) async fn list_collections(
         &self,
         owner_id: &str,
     ) -> Result<Vec<Collection>, AppError> {
-        let rows = sqlx::query(
-            "SELECT c.*, (SELECT COUNT(*) FROM visible_collection_assets ci WHERE ci.collection_id = c.id) AS item_count
-             FROM collections c WHERE c.owner_id = ? ORDER BY c.updated_at DESC, c.id",
-        )
-        .bind(owner_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(database_error)?;
+        let sql = format!(
+            "SELECT {COLLECTION_COLUMNS} FROM collections c
+             WHERE c.owner_id = ? ORDER BY c.updated_at DESC, c.id"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(owner_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(database_error)?;
         rows.iter()
             .map(row_to_collection)
             .collect::<Result<_, _>>()
@@ -48,6 +67,8 @@ impl SqliteStore {
             name: clean_name(name),
             description: description.to_string(),
             item_count: 0,
+            cover_asset_id: None,
+            cover_node_id: None,
             created_at: now,
             updated_at: now,
         };
@@ -214,6 +235,7 @@ impl SqliteStore {
                         END)
                     END AS metadata_status,
                     md.metadata_json AS metadata_json,
+                    m.favorite, m.archived, m.capture_time_manual,
                     COALESCE((
                         SELECT GROUP_CONCAT(d.profile)
                         FROM media_derivatives d
@@ -255,5 +277,118 @@ impl SqliteStore {
             .map(row_to_media)
             .collect::<Result<_, _>>()
             .map_err(database_error)
+    }
+
+    pub(crate) async fn update_collection(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        cover_asset_id: Option<Option<&str>>,
+        now: DateTime<Utc>,
+    ) -> Result<Collection, AppError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(database_error)?;
+        ensure_collection(&mut tx, owner_id, collection_id).await?;
+        if let Some(Some(asset_id)) = cover_asset_id {
+            let visible: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM visible_collection_assets
+                 WHERE collection_id = ? AND asset_id = ?",
+            )
+            .bind(collection_id)
+            .bind(asset_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(database_error)?;
+            if visible.is_none() {
+                return Err(AppError::BadRequest(
+                    "封面必须是集合中的可见媒体".to_string(),
+                ));
+            }
+        }
+        let current: (String, String, Option<String>) = sqlx::query_as(
+            "SELECT name, description, cover_asset_id FROM collections
+             WHERE id = ? AND owner_id = ?",
+        )
+        .bind(collection_id)
+        .bind(owner_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        let next_name = name.map(clean_name).unwrap_or(current.0);
+        let next_description = description.unwrap_or(&current.1).to_string();
+        let next_cover = match cover_asset_id {
+            Some(value) => value.map(ToOwned::to_owned),
+            None => current.2,
+        };
+        sqlx::query(
+            "UPDATE collections
+             SET name = ?, description = ?, cover_asset_id = ?, updated_at = ?
+             WHERE id = ? AND owner_id = ?",
+        )
+        .bind(&next_name)
+        .bind(&next_description)
+        .bind(&next_cover)
+        .bind(now)
+        .bind(collection_id)
+        .bind(owner_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| map_write_error(error, "已存在同名集合"))?;
+        let seq = next_seq(&mut tx, owner_id, now).await?;
+        let collection = collection_in_tx(&mut tx, owner_id, collection_id).await?;
+        record_change(
+            &mut tx,
+            owner_id,
+            seq,
+            "collection",
+            collection_id,
+            "update",
+            seq,
+            Some(&collection),
+            now,
+        )
+        .await?;
+        tx.commit().await.map_err(database_error)?;
+        Ok(collection)
+    }
+
+    pub(crate) async fn delete_collection(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(database_error)?;
+        ensure_collection(&mut tx, owner_id, collection_id).await?;
+        sqlx::query("DELETE FROM collections WHERE id = ? AND owner_id = ?")
+            .bind(collection_id)
+            .bind(owner_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+        let seq = next_seq(&mut tx, owner_id, now).await?;
+        record_change(
+            &mut tx,
+            owner_id,
+            seq,
+            "collection",
+            collection_id,
+            "delete",
+            seq,
+            None::<&Collection>,
+            now,
+        )
+        .await?;
+        tx.commit().await.map_err(database_error)?;
+        Ok(())
     }
 }

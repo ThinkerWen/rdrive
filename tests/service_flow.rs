@@ -3,12 +3,15 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures_util::stream;
 use rdrive_application::{
-    AppConfig, ChunkStream, CollectionInput, CreateLink, DocumentInput, DriveService, DriveStore,
-    ImagebedSettingsUpdate, ImagebedUploadInput, InitializeOwner, LoginRequest, NewUpload,
-    PairDeviceInput, S3StorageSettingsUpdate, StorageBackend, StorageSettingsUpdate,
-    SyncApplyResult, SyncMutation, UploadLookupInput,
+    AppConfig, ChunkStream, CollectionInput, CollectionUpdateInput, CreateLink, DocumentInput,
+    DriveService, DriveStore, ImagebedSettingsUpdate, ImagebedUploadInput, InitializeOwner,
+    LoginRequest, MediaUpdateInput, NewUpload, PairDeviceInput, S3StorageSettingsUpdate,
+    StorageBackend, StorageSettingsUpdate, SyncApplyResult, SyncMutation, UploadLookupInput,
+    UploadPolicyInput,
 };
-use rdrive_domain::{AppError, LOCAL_STORAGE_ID, NodeKind, NodeSpace, UploadConflictPolicy};
+use rdrive_domain::{
+    AppError, LOCAL_STORAGE_ID, MediaSearchFilter, NodeKind, NodeSpace, UploadConflictPolicy,
+};
 use rdrive_infra::{
     Argon2PasswordHasher, LocalBlobStore, LocalMediaProcessor, SqliteStore, StorageRouter,
     SystemClock,
@@ -37,6 +40,303 @@ async fn test_service(quota_bytes: i64) -> (DriveService, tempfile::TempDir) {
         config,
     );
     (service, directory)
+}
+
+#[tokio::test]
+async fn folder_multi_collection_and_collect_shares_enforce_live_scope() {
+    let (service, _directory) = test_service(100_000).await;
+    let auth = service
+        .initialize_owner(InitializeOwner {
+            username: "share-owner".to_string(),
+            password: "correct-horse".to_string(),
+        })
+        .await
+        .unwrap();
+    let owner = auth.user.id.as_str();
+
+    let folder = service
+        .create_folder(owner, NodeSpace::Default, None, "Shared")
+        .await
+        .unwrap();
+    let inside = upload(
+        &service,
+        owner,
+        Some(&folder.id),
+        "inside.txt",
+        "text/plain",
+        b"inside",
+    )
+    .await;
+    let outside = upload(
+        &service,
+        owner,
+        None,
+        "outside.txt",
+        "text/plain",
+        b"outside",
+    )
+    .await;
+
+    let folder_link = service
+        .create_link(
+            owner,
+            CreateLink {
+                node_id: Some(folder.id.clone()),
+                node_ids: None,
+                collection_id: None,
+                password: None,
+                expires_at: None,
+                max_views: None,
+                max_downloads: None,
+                permissions: None,
+                upload: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(folder_link.kind, "folder");
+    let folder_info = service.public_link_info(&folder_link.token).await.unwrap();
+    assert_eq!(folder_info.kind, "folder");
+    assert_eq!(folder_info.items.len(), 1);
+    assert_eq!(folder_info.items[0].id, inside.id);
+    let mut preview = service
+        .open_public_node_preview(&folder_link.token, None, &inside.id, None)
+        .await
+        .unwrap();
+    let mut bytes = Vec::new();
+    preview.reader.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, b"inside");
+    assert!(matches!(
+        service
+            .open_public_node_preview(&folder_link.token, None, &outside.id, None)
+            .await,
+        Err(AppError::NotFound(_))
+    ));
+
+    service
+        .batch_move_nodes(
+            owner,
+            NodeSpace::Default,
+            std::slice::from_ref(&inside.id),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .open_public_node_preview(&folder_link.token, None, &inside.id, None)
+            .await,
+        Err(AppError::NotFound(_))
+    ));
+    let empty_folder = service
+        .public_link_items(&folder_link.token, None, None)
+        .await
+        .unwrap();
+    assert!(empty_folder.is_empty());
+
+    let multi = service
+        .create_link(
+            owner,
+            CreateLink {
+                node_id: None,
+                node_ids: Some(vec![inside.id.clone(), outside.id.clone()]),
+                collection_id: None,
+                password: None,
+                expires_at: None,
+                max_views: None,
+                max_downloads: None,
+                permissions: None,
+                upload: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(multi.kind, "multi");
+    assert_eq!(
+        service
+            .public_link_items(&multi.token, None, None)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(matches!(
+        service
+            .open_public_node_preview(&multi.token, None, &folder.id, None)
+            .await,
+        Err(AppError::NotFound(_))
+    ));
+
+    let photo = upload(
+        &service,
+        owner,
+        None,
+        "collection.png",
+        "image/png",
+        b"not-a-real-png",
+    )
+    .await;
+    let collection = service
+        .create_collection(
+            owner,
+            CollectionInput {
+                name: "Share album".to_string(),
+                description: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .add_collection_item(owner, &collection.id, &photo.id)
+        .await
+        .unwrap();
+    let collection_link = service
+        .create_link(
+            owner,
+            CreateLink {
+                node_id: None,
+                node_ids: None,
+                collection_id: Some(collection.id.clone()),
+                password: None,
+                expires_at: None,
+                max_views: None,
+                max_downloads: None,
+                permissions: None,
+                upload: None,
+            },
+        )
+        .await
+        .unwrap();
+    let collection_info = service
+        .public_link_info(&collection_link.token)
+        .await
+        .unwrap();
+    assert_eq!(collection_info.kind, "collection");
+    assert_eq!(collection_info.items.len(), 1);
+    assert_eq!(collection_info.items[0].id, photo.id);
+
+    let upload_link = service
+        .create_link(
+            owner,
+            CreateLink {
+                node_id: Some(folder.id.clone()),
+                node_ids: None,
+                collection_id: None,
+                password: None,
+                expires_at: None,
+                max_views: None,
+                max_downloads: None,
+                permissions: None,
+                upload: Some(UploadPolicyInput {
+                    allowed_extensions: Some(vec![".TXT".to_string()]),
+                    max_files: Some(2),
+                    max_file_size: Some(10),
+                    max_total_size: Some(30),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload_link.kind, "upload");
+    assert_eq!(upload_link.capabilities, "upload");
+    let policy = service
+        .public_upload_policy(&upload_link.token, None)
+        .await
+        .unwrap();
+    assert_eq!(policy.allowed_extensions, vec!["txt"]);
+    assert_eq!(policy.uploaded_files, 0);
+
+    let bad_extension = service
+        .public_upload_file(
+            &upload_link.token,
+            None,
+            "bad.bin",
+            "application/octet-stream",
+            3,
+            chunks(b"bad"),
+        )
+        .await;
+    assert!(matches!(bad_extension, Err(AppError::BadRequest(_))));
+    let failed_size = service
+        .public_upload_file(
+            &upload_link.token,
+            None,
+            "short.txt",
+            "text/plain",
+            5,
+            chunks(b"abc"),
+        )
+        .await;
+    assert!(matches!(failed_size, Err(AppError::BadRequest(_))));
+    assert_eq!(
+        service
+            .public_upload_policy(&upload_link.token, None)
+            .await
+            .unwrap()
+            .uploaded_files,
+        0
+    );
+
+    let uploaded = service
+        .public_upload_file(
+            &upload_link.token,
+            None,
+            "incoming.txt",
+            "text/plain",
+            5,
+            chunks(b"hello"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(uploaded.name, "incoming.txt");
+    let policy_after = service
+        .public_upload_policy(&upload_link.token, None)
+        .await
+        .unwrap();
+    assert_eq!(policy_after.uploaded_files, 1);
+    assert_eq!(policy_after.uploaded_bytes, 5);
+    assert!(matches!(
+        service
+            .public_link_items(&upload_link.token, None, None)
+            .await,
+        Err(AppError::Forbidden(_))
+    ));
+    let same_name = service
+        .public_upload_file(
+            &upload_link.token,
+            None,
+            "incoming.txt",
+            "text/plain",
+            5,
+            chunks(b"world"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same_name.name, "incoming.txt");
+    let folder_nodes = service
+        .list_nodes(owner, NodeSpace::Default, Some(&folder.id), None, None)
+        .await
+        .unwrap();
+    assert_eq!(folder_nodes.len(), 2);
+    let mut names = folder_nodes
+        .iter()
+        .map(|node| node.name.as_str())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(names, vec!["incoming (1).txt", "incoming.txt"]);
+    assert!(matches!(
+        service
+            .public_upload_file(
+                &upload_link.token,
+                None,
+                "third.txt",
+                "text/plain",
+                5,
+                chunks(b"third"),
+            )
+            .await,
+        Err(AppError::QuotaExceeded(_))
+    ));
 }
 
 fn chunks(bytes: &'static [u8]) -> ChunkStream {
@@ -247,12 +547,15 @@ async fn complete_vertical_flow_preserves_invariants() {
         .create_link(
             &auth.user.id,
             CreateLink {
-                node_id: file.id.clone(),
+                node_id: Some(file.id.clone()),
+                node_ids: None,
+                collection_id: None,
                 password: Some("share-secret".to_string()),
                 expires_at: None,
                 max_views: Some(20),
                 max_downloads: Some(20),
                 permissions: None,
+                upload: None,
             },
         )
         .await
@@ -836,12 +1139,15 @@ async fn vault_is_isolated_and_music_is_classified() {
             .create_link(
                 owner,
                 CreateLink {
-                    node_id: private_file.id.clone(),
+                    node_id: Some(private_file.id.clone()),
+                    node_ids: None,
+                    collection_id: None,
                     password: None,
                     expires_at: None,
                     max_views: None,
                     max_downloads: None,
                     permissions: None,
+                    upload: None,
                 }
             )
             .await,
@@ -1427,6 +1733,126 @@ async fn file_versions_preserve_history_and_restore_appends_a_new_version() {
             .len(),
         2
     );
+}
+
+#[tokio::test]
+async fn file_version_retention_keeps_seven_recent_history_versions() {
+    let (service, _directory) = test_service(10_000_000).await;
+    let auth = service
+        .initialize_owner(InitializeOwner {
+            username: "version-retention-owner".to_string(),
+            password: "correct-horse".to_string(),
+        })
+        .await
+        .unwrap();
+    let owner = &auth.user.id;
+    let original = upload(
+        &service,
+        owner,
+        None,
+        "retained.txt",
+        "text/plain",
+        b"version 1",
+    )
+    .await;
+    let mut current = original;
+    for version in 2..=10 {
+        current = upload_owned(
+            &service,
+            owner,
+            None,
+            "retained.txt",
+            "text/plain",
+            format!("version {version}").into_bytes(),
+            UploadConflictPolicy::Overwrite,
+        )
+        .await;
+    }
+    assert_eq!(current.version, 10);
+    let versions = service
+        .list_file_versions(owner, NodeSpace::Default, &current.id)
+        .await
+        .unwrap();
+    assert_eq!(versions.len(), 8);
+    assert_eq!(
+        versions
+            .iter()
+            .map(|version| version.version)
+            .collect::<Vec<_>>(),
+        vec![10, 9, 8, 7, 6, 5, 4, 3]
+    );
+    assert!(versions[0].current);
+    assert!(versions[1..].iter().all(|version| !version.current));
+}
+
+#[tokio::test]
+async fn cleanup_expires_history_older_than_seven_days() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        SqliteStore::connect(directory.path().join("rdrive.db"))
+            .await
+            .unwrap(),
+    );
+    let service_store: Arc<dyn DriveStore> = store.clone();
+    let service = DriveService::new(
+        service_store,
+        Arc::new(
+            LocalBlobStore::new(directory.path().join("objects"))
+                .await
+                .unwrap(),
+        ),
+        Arc::new(Argon2PasswordHasher),
+        Arc::new(SystemClock),
+        Arc::new(LocalMediaProcessor::new()),
+        AppConfig {
+            default_quota_bytes: 1_000_000,
+            ..AppConfig::default()
+        },
+    );
+    let auth = service
+        .initialize_owner(InitializeOwner {
+            username: "version-expiry-owner".to_string(),
+            password: "correct-horse".to_string(),
+        })
+        .await
+        .unwrap();
+    let owner = &auth.user.id;
+    let original = upload(
+        &service,
+        owner,
+        None,
+        "expiring.txt",
+        "text/plain",
+        b"old history",
+    )
+    .await;
+    let old_version = original.current_version_id.clone().unwrap();
+    let current = upload_owned(
+        &service,
+        owner,
+        None,
+        "expiring.txt",
+        "text/plain",
+        b"current content".to_vec(),
+        UploadConflictPolicy::Overwrite,
+    )
+    .await;
+    sqlx::query("UPDATE node_versions SET created_at = ? WHERE id = ?")
+        .bind(chrono::Utc::now() - chrono::Duration::days(8))
+        .bind(&old_version)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let report = service.cleanup().await.unwrap();
+    assert_eq!(report.removed_versions, 1);
+    let versions = service
+        .list_file_versions(owner, NodeSpace::Default, &current.id)
+        .await
+        .unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].id, current.current_version_id.clone().unwrap());
+    assert!(versions[0].current);
 }
 
 #[tokio::test]
@@ -2408,5 +2834,264 @@ async fn favorites_recent_and_global_search_filter_hidden_nodes() {
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn album_management_cover_favorite_archive_and_capture_time() {
+    let (service, _directory) = test_service(10_000).await;
+    let auth = service
+        .initialize_owner(InitializeOwner {
+            username: "owner".to_string(),
+            password: "correct-horse".to_string(),
+        })
+        .await
+        .unwrap();
+    let owner = auth.user.id.as_str();
+    upload(
+        &service,
+        owner,
+        None,
+        "alpha.png",
+        "image/png",
+        b"album-alpha-content",
+    )
+    .await;
+    upload(
+        &service,
+        owner,
+        None,
+        "beta.png",
+        "image/png",
+        b"album-beta-content",
+    )
+    .await;
+    let media = service.list_media(owner, Some("photo")).await.unwrap();
+    assert_eq!(media.len(), 2);
+    let alpha = media
+        .iter()
+        .find(|asset| asset.name == "alpha.png")
+        .unwrap()
+        .clone();
+    let beta = media
+        .iter()
+        .find(|asset| asset.name == "beta.png")
+        .unwrap()
+        .clone();
+
+    let collection = service
+        .create_collection(
+            owner,
+            CollectionInput {
+                name: "Trip".to_string(),
+                description: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let renamed = service
+        .update_collection(
+            owner,
+            &collection.id,
+            CollectionUpdateInput {
+                name: Some("Summer Trip".to_string()),
+                description: Some("2026".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed.name, "Summer Trip");
+    assert_eq!(renamed.description, "2026");
+    assert!(renamed.cover_asset_id.is_none());
+
+    service
+        .collection_asset(owner, &collection.id, &alpha.id, true)
+        .await
+        .unwrap();
+    service
+        .collection_asset(owner, &collection.id, &beta.id, true)
+        .await
+        .unwrap();
+    let with_cover = service
+        .update_collection(
+            owner,
+            &collection.id,
+            CollectionUpdateInput {
+                cover_asset_id: Some(alpha.id.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        with_cover.cover_asset_id.as_deref(),
+        Some(alpha.id.as_str())
+    );
+
+    service
+        .collection_asset(owner, &collection.id, &alpha.id, false)
+        .await
+        .unwrap();
+    let fallback = service.list_collections(owner).await.unwrap();
+    assert_eq!(
+        fallback[0].cover_asset_id.as_deref(),
+        Some(beta.id.as_str()),
+        "removing the cover member falls back to another visible member"
+    );
+    let invalid_cover = service
+        .update_collection(
+            owner,
+            &collection.id,
+            CollectionUpdateInput {
+                cover_asset_id: Some(alpha.id.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(invalid_cover, Err(AppError::BadRequest(_))));
+
+    service
+        .update_media(
+            owner,
+            &alpha.id,
+            MediaUpdateInput {
+                favorite: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let favorites = service
+        .search_media_page(
+            owner,
+            &MediaSearchFilter {
+                favorite_only: true,
+                ..Default::default()
+            },
+            0,
+            50,
+        )
+        .await
+        .unwrap();
+    assert_eq!(favorites.items.len(), 1);
+    assert_eq!(favorites.items[0].id, alpha.id);
+    assert!(favorites.items[0].favorite);
+
+    service
+        .update_media(
+            owner,
+            &beta.id,
+            MediaUpdateInput {
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let visible = service.list_media(owner, Some("photo")).await.unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(
+        visible[0].id, alpha.id,
+        "archived assets leave the timeline"
+    );
+    let archived = service
+        .search_media_page(
+            owner,
+            &MediaSearchFilter {
+                archived_only: true,
+                ..Default::default()
+            },
+            0,
+            50,
+        )
+        .await
+        .unwrap();
+    assert_eq!(archived.items.len(), 1);
+    assert_eq!(archived.items[0].id, beta.id);
+    assert!(archived.items[0].archived);
+    service
+        .update_media(
+            owner,
+            &beta.id,
+            MediaUpdateInput {
+                archived: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .list_media(owner, Some("photo"))
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    service
+        .update_media(
+            owner,
+            &alpha.id,
+            MediaUpdateInput {
+                capture_time: Some("2020-01-02T03:04:05Z".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let corrected = service
+        .list_media(owner, Some("photo"))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|asset| asset.id == alpha.id)
+        .unwrap();
+    assert!(corrected.capture_time_manual);
+    assert_eq!(
+        corrected.capture_time.unwrap().to_rfc3339(),
+        "2020-01-02T03:04:05+00:00"
+    );
+    service
+        .update_media(
+            owner,
+            &alpha.id,
+            MediaUpdateInput {
+                reset_capture_time: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let reset = service
+        .list_media(owner, Some("photo"))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|asset| asset.id == alpha.id)
+        .unwrap();
+    assert!(!reset.capture_time_manual);
+    assert_ne!(
+        reset
+            .capture_time
+            .map(|value| value.to_rfc3339())
+            .as_deref(),
+        Some("2020-01-02T03:04:05+00:00")
+    );
+
+    service
+        .delete_collection(owner, &collection.id)
+        .await
+        .unwrap();
+    assert!(service.list_collections(owner).await.unwrap().is_empty());
+    assert_eq!(
+        service
+            .list_media(owner, Some("photo"))
+            .await
+            .unwrap()
+            .len(),
+        2,
+        "deleting a collection never deletes media"
     );
 }

@@ -14,14 +14,15 @@ pub(crate) use axum::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{delete, get, get_service, post, put},
+    routing::{delete, get, get_service, patch, post, put},
 };
 pub(crate) use bytes::Bytes;
 pub(crate) use chrono::{DateTime, Utc};
 pub(crate) use futures_util::{StreamExt, stream};
 pub(crate) use rdrive_application::{
-    AccessLinkView, ChunkStream, CollectionInput, CreateLink, DeviceSession, DocumentInput,
-    DriveService, InitializeOwner, LoginRequest, NewUpload, PairDeviceInput, StorageSettingsUpdate,
+    AccessLinkView, ChangePasswordInput, ChunkStream, CollectionInput, CollectionUpdateInput,
+    CreateLink, CurrentPasswordInput, DeviceSession, DocumentInput, DriveService, InitializeOwner,
+    LoginRequest, MediaUpdateInput, NewUpload, PairDeviceInput, StorageSettingsUpdate,
     StorageSettingsView, SyncMutation, SyncProfileInput, UploadCheck, UploadFinalizeResult,
     UploadLookupInput,
 };

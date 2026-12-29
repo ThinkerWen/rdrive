@@ -9,13 +9,25 @@ export interface MediaPage {
   has_more?: boolean
 }
 
-export function mediaPage(kind: MediaKind, period: TimelinePeriod | null, cursor?: string | null) {
+export interface MediaPageFilter {
+  archived?: boolean
+  favorite?: boolean
+}
+
+export function mediaPage(
+  kind: MediaKind,
+  period: TimelinePeriod | null,
+  cursor?: string | null,
+  filter?: MediaPageFilter,
+) {
   const query = new URLSearchParams({ kind, limit: '100' })
   if (period) {
     query.set('from', period.from)
     query.set('to', period.to)
   }
   if (cursor) query.set('cursor', cursor)
+  if (filter?.archived) query.set('archived', 'true')
+  if (filter?.favorite) query.set('favorite', 'true')
   return api.get<MediaPage>(`/media?${query}`)
 }
 

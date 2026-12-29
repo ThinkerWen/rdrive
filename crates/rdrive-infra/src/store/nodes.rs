@@ -857,6 +857,7 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await
         .map_err(database_error)?;
+        prune_node_history(&mut tx, owner_id, node_id, now).await?;
         cleanup_orphan_files(&mut tx, owner_id, now).await?;
         recompute_used_bytes(&mut tx, owner_id).await?;
         let node = node_in_tx(&mut tx, owner_id, node_id, false)

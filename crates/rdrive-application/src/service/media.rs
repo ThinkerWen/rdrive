@@ -1,6 +1,43 @@
 use super::*;
 
 impl DriveService {
+    pub async fn update_media(
+        &self,
+        owner_id: &str,
+        asset_id: &str,
+        input: MediaUpdateInput,
+    ) -> Result<(), AppError> {
+        if input.capture_time.is_some() && input.reset_capture_time {
+            return Err(AppError::BadRequest(
+                "不能同时修正并重置拍摄时间".to_string(),
+            ));
+        }
+        let now = self.clock.now();
+        if let Some(favorite) = input.favorite {
+            self.store
+                .set_media_favorite(owner_id, asset_id, favorite, now)
+                .await?;
+        }
+        if let Some(archived) = input.archived {
+            self.store
+                .set_media_archived(owner_id, asset_id, archived, now)
+                .await?;
+        }
+        if let Some(raw) = input.capture_time.as_deref() {
+            let capture_time = DateTime::parse_from_rfc3339(raw.trim())
+                .map_err(|_| AppError::BadRequest("拍摄时间格式无效".to_string()))?
+                .with_timezone(&Utc);
+            self.store
+                .set_media_capture_time(owner_id, asset_id, Some(capture_time), true, now)
+                .await?;
+        } else if input.reset_capture_time {
+            self.store
+                .set_media_capture_time(owner_id, asset_id, None, false, now)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub async fn list_media(
         &self,
         owner_id: &str,

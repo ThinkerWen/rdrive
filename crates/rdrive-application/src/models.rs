@@ -142,6 +142,7 @@ pub struct AppConfig {
     pub max_document_bytes: i64,
     pub sync_tombstone_retention: i64,
     pub public_base_url: Option<String>,
+    pub backup_directory: PathBuf,
 }
 
 impl Default for AppConfig {
@@ -160,6 +161,7 @@ impl Default for AppConfig {
             max_document_bytes: 2 * 1024 * 1024,
             sync_tombstone_retention: 100_000,
             public_base_url: None,
+            backup_directory: PathBuf::from("data/backups"),
         }
     }
 }
@@ -329,6 +331,36 @@ pub struct InitializeOwner {
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionView {
+    pub id: String,
+    pub client_name: String,
+    pub created_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SecurityEventView {
+    pub id: String,
+    pub kind: String,
+    pub client_name: String,
+    pub metadata: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangePasswordInput {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurrentPasswordInput {
+    pub current_password: String,
 }
 
 #[derive(Debug, Clone)]
@@ -527,12 +559,28 @@ pub struct OpenedAvatar {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateLink {
-    pub node_id: String,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub node_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub collection_id: Option<String>,
     pub password: Option<String>,
     pub expires_at: Option<DateTime<Utc>>,
     pub max_views: Option<i64>,
     pub max_downloads: Option<i64>,
     pub permissions: Option<Vec<String>>,
+    #[serde(default)]
+    pub upload: Option<UploadPolicyInput>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UploadPolicyInput {
+    #[serde(default)]
+    pub allowed_extensions: Option<Vec<String>>,
+    pub max_files: Option<i64>,
+    pub max_file_size: Option<i64>,
+    pub max_total_size: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -563,6 +611,36 @@ pub struct PublicLinkView {
     pub locked: bool,
     pub expires_at: Option<DateTime<Utc>>,
     pub permissions: Vec<String>,
+    pub kind: String,
+    pub items: Vec<PublicShareItem>,
+    pub upload: Option<PublicUploadPolicyView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicShareItem {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub size_bytes: i64,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicUploadPolicyView {
+    pub allowed_extensions: Vec<String>,
+    pub max_files: Option<i64>,
+    pub max_file_size: Option<i64>,
+    pub max_total_size: Option<i64>,
+    pub uploaded_files: i64,
+    pub uploaded_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicUploadResult {
+    pub name: String,
+    pub size_bytes: i64,
 }
 
 pub struct OpenedFile {
@@ -596,6 +674,25 @@ pub struct VersionFileInfo {
 pub struct CollectionInput {
     pub name: String,
     pub description: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CollectionUpdateInput {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    #[serde(default)]
+    pub cover_asset_id: Option<String>,
+    #[serde(default)]
+    pub clear_cover: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MediaUpdateInput {
+    pub favorite: Option<bool>,
+    pub archived: Option<bool>,
+    pub capture_time: Option<String>,
+    #[serde(default)]
+    pub reset_capture_time: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -670,10 +767,232 @@ pub struct CleanupReport {
     pub expired_upload_ids: Vec<String>,
     pub expired_links: u64,
     pub expired_grants: u64,
+    pub expired_migration_copies: u64,
+    pub removed_versions: u64,
     pub removed_blobs: u64,
     pub removed_changes: u64,
     pub removed_events: u64,
     pub orphan_object_keys: Vec<BlobLocator>,
+    #[serde(skip)]
+    pub garbage_object_keys: Vec<BlobLocator>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageObjectKind {
+    Blob,
+    Derivative,
+    Avatar,
+}
+
+impl StorageObjectKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Blob => "blob",
+            Self::Derivative => "derivative",
+            Self::Avatar => "avatar",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "blob" => Some(Self::Blob),
+            "derivative" => Some(Self::Derivative),
+            "avatar" => Some(Self::Avatar),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StorageObjectRecord {
+    pub kind: StorageObjectKind,
+    pub id: String,
+    pub storage_id: String,
+    pub storage_key: String,
+    pub size_bytes: i64,
+    pub checksum_sha256: Option<String>,
+}
+
+impl StorageObjectRecord {
+    pub fn locator(&self) -> BlobLocator {
+        BlobLocator::new(self.storage_id.clone(), self.storage_key.clone())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageUsageCategory {
+    pub category: String,
+    pub bytes: i64,
+    pub objects: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageUsageBackend {
+    pub storage_id: String,
+    pub bytes: i64,
+    pub objects: i64,
+    pub categories: Vec<StorageUsageCategory>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageUsageView {
+    pub generated_at: DateTime<Utc>,
+    pub total_bytes: i64,
+    pub total_objects: i64,
+    pub backends: Vec<StorageUsageBackend>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageIssue {
+    pub kind: String,
+    pub object_kind: Option<StorageObjectKind>,
+    pub object_id: Option<String>,
+    pub storage_id: Option<String>,
+    pub storage_key: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageCheckReport {
+    pub generated_at: DateTime<Utc>,
+    pub checked_objects: i64,
+    pub verified_checksums: bool,
+    pub healthy_objects: i64,
+    pub missing_objects: i64,
+    pub size_mismatches: i64,
+    pub checksum_mismatches: i64,
+    pub issues: Vec<StorageIssue>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageMigrationReport {
+    pub generated_at: DateTime<Utc>,
+    pub target_storage_id: String,
+    pub attempted_objects: i64,
+    pub migrated_objects: i64,
+    pub migrated_bytes: i64,
+    pub skipped_objects: i64,
+    pub failed_objects: i64,
+    pub failures: Vec<StorageIssue>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaRebuildReport {
+    pub queued_assets: i64,
+    pub removed_derivatives: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupSettings {
+    pub enabled: bool,
+    pub interval_hours: u32,
+    pub retention_count: u32,
+}
+
+impl Default for BackupSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_hours: 24,
+            retention_count: 7,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackupRuntimeState {
+    pub last_attempt_at: Option<DateTime<Utc>>,
+    pub last_success_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupDatabaseFile {
+    pub path: String,
+    pub size_bytes: i64,
+    pub checksum_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupObjectManifest {
+    pub kind: StorageObjectKind,
+    pub id: String,
+    pub storage_id: String,
+    pub storage_key: String,
+    pub size_bytes: i64,
+    pub checksum_sha256: Option<String>,
+    pub backup_path: String,
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupManifest {
+    pub format_version: u32,
+    pub id: String,
+    pub created_at: DateTime<Utc>,
+    pub schema_version: String,
+    pub instance_id: Option<String>,
+    pub database: BackupDatabaseFile,
+    pub object_count: i64,
+    pub object_bytes: i64,
+    pub objects: Vec<BackupObjectManifest>,
+    pub excluded_rebuildable_objects: i64,
+    pub excluded_rebuildable_bytes: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DatabaseBackupSnapshot {
+    pub objects: Vec<StorageObjectRecord>,
+    pub schema_version: String,
+    pub instance_id: Option<String>,
+    pub excluded_rebuildable_objects: i64,
+    pub excluded_rebuildable_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupSummary {
+    pub id: String,
+    pub created_at: DateTime<Utc>,
+    pub database_bytes: i64,
+    pub object_count: i64,
+    pub object_bytes: i64,
+    pub total_bytes: i64,
+    pub schema_version: String,
+}
+
+impl From<&BackupManifest> for BackupSummary {
+    fn from(manifest: &BackupManifest) -> Self {
+        Self {
+            id: manifest.id.clone(),
+            created_at: manifest.created_at,
+            database_bytes: manifest.database.size_bytes,
+            object_count: manifest.object_count,
+            object_bytes: manifest.object_bytes,
+            total_bytes: manifest.database.size_bytes + manifest.object_bytes,
+            schema_version: manifest.schema_version.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupStatusView {
+    pub settings: BackupSettings,
+    pub directory: String,
+    pub runtime: BackupRuntimeState,
+    pub backups: Vec<BackupSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupVerification {
+    pub id: String,
+    pub valid: bool,
+    pub database_ok: bool,
+    pub objects_ok: bool,
+    pub checked_objects: i64,
+    pub missing_objects: i64,
+    pub checksum_mismatches: i64,
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -935,12 +1254,18 @@ pub struct AccessLinkView {
     #[serde(flatten)]
     pub link: AccessLink,
     pub locked: bool,
+    #[serde(default)]
+    pub target_count: i64,
 }
 
 impl From<AccessLink> for AccessLinkView {
     fn from(link: AccessLink) -> Self {
         let locked = link.password_hash.is_some();
-        Self { link, locked }
+        Self {
+            link,
+            locked,
+            target_count: 1,
+        }
     }
 }
 

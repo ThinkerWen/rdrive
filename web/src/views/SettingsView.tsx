@@ -48,7 +48,10 @@ import type {
   User,
 } from '@/types'
 import { errorMessage, formatBytes, formatDate } from '@/utils'
+import { AccountSecurityCard } from './AccountSecurityCard'
+import { BackupCard } from './BackupCard'
 import { SiteSettingsCard, type SiteSettings } from './SiteSettingsCard'
+import { StorageOperationsCard } from './StorageOperationsCard'
 
 interface SettingsViewProps {
   user: User
@@ -417,6 +420,11 @@ export function SettingsView({
                   </CardContent>
                 </Card>
 
+                <AccountSecurityCard
+                  notify={notify}
+                  onCredentialsChanged={() => void loadImagebed()}
+                />
+
                 {site && (
                   <SiteSettingsCard
                     settings={site}
@@ -591,6 +599,14 @@ export function SettingsView({
                     </div>
                   </CardFooter>
                 </Card>
+
+                <StorageOperationsCard
+                  storage={settings}
+                  notify={notify}
+                  onMigrated={() => void loadSettings(false)}
+                />
+
+                <BackupCard notify={notify} />
 
                 {imagebed && (
                   <Card>

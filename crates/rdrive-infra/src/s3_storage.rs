@@ -325,6 +325,20 @@ impl BlobStore for S3BlobStore {
         Ok(Box::pin(StreamReader::new(stream).take(length)))
     }
 
+    async fn object_size(&self, source: &BlobLocator) -> Result<u64, AppError> {
+        let response = self
+            .client
+            .stat_object(self.bucket.clone(), self.object_key(source)?)
+            .map_err(|error| s3_error(error.into()))?
+            .build()
+            .send()
+            .await
+            .map_err(s3_error)?;
+        response
+            .size()
+            .map_err(|error| AppError::Internal(format!("读取 S3 对象大小失败: {error}")))
+    }
+
     async fn delete(&self, target: &BlobLocator) -> Result<(), AppError> {
         let result = self
             .client

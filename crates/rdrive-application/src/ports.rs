@@ -11,13 +11,14 @@ use rdrive_domain::{
 };
 
 use crate::models::{
-    ApiTokenRecord, AssetReferences, AssetTrash, ClaimedJob, CleanupReport,
-    CompletedMediaProcessing, DeviceAssetInput, DeviceAssetStatus, JobRecord, MediaJobFailure,
-    MediaProcessInput, MediaProcessOutput, MediaProcessingJob, NewBlob, NewImagePublication,
-    NewJob, ServerEvent, SnapshotPage, StorageBackend, StorageSettings, StoredDerivative,
-    StoredImagePublication, StoredImagebedRequest, StoredObject, StoredStorageSettings,
-    StoredUserAvatar, SyncApplyResult, SyncMutation, UploadCheck, UploadFinalizeResult,
-    VersionFileInfo,
+    ApiTokenRecord, AssetReferences, AssetTrash, BackupRuntimeState, BackupSettings, ClaimedJob,
+    CleanupReport, CompletedMediaProcessing, DatabaseBackupSnapshot, DeviceAssetInput,
+    DeviceAssetStatus, JobRecord, MediaJobFailure, MediaProcessInput, MediaProcessOutput,
+    MediaProcessingJob, MediaRebuildReport, NewBlob, NewImagePublication, NewJob, ServerEvent,
+    SnapshotPage, StorageBackend, StorageObjectRecord, StorageSettings, StorageUsageView,
+    StoredDerivative, StoredImagePublication, StoredImagebedRequest, StoredObject,
+    StoredStorageSettings, StoredUserAvatar, SyncApplyResult, SyncMutation, UploadCheck,
+    UploadFinalizeResult, VersionFileInfo,
 };
 
 pub type ChunkStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static>>;
@@ -84,6 +85,8 @@ pub trait BlobStore: Send + Sync {
         length: u64,
     ) -> Result<ByteReader, AppError>;
 
+    async fn object_size(&self, source: &BlobLocator) -> Result<u64, AppError>;
+
     async fn delete(&self, target: &BlobLocator) -> Result<(), AppError>;
 
     async fn discard_upload(&self, session_id: &str) -> Result<(), AppError>;
@@ -112,6 +115,37 @@ pub trait DriveStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<StoredStorageSettings, AppError>;
     async fn storage_has_objects(&self, storage_id: &str) -> Result<bool, AppError>;
+    async fn storage_usage(&self, now: DateTime<Utc>) -> Result<StorageUsageView, AppError>;
+    async fn storage_objects(&self) -> Result<Vec<StorageObjectRecord>, AppError>;
+    async fn switch_storage_object(
+        &self,
+        object: &StorageObjectRecord,
+        target: &BlobLocator,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AppError>;
+    async fn confirm_storage_gc(&self, locators: &[BlobLocator]) -> Result<u64, AppError>;
+    async fn backup_database(
+        &self,
+        destination: std::path::PathBuf,
+        now: DateTime<Utc>,
+    ) -> Result<DatabaseBackupSnapshot, AppError>;
+    async fn verify_database_backup(&self, path: std::path::PathBuf) -> Result<(), AppError>;
+    async fn backup_settings(&self) -> Result<BackupSettings, AppError>;
+    async fn save_backup_settings(
+        &self,
+        settings: &BackupSettings,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn backup_runtime_state(&self) -> Result<BackupRuntimeState, AppError>;
+    async fn save_backup_runtime_state(
+        &self,
+        state: &BackupRuntimeState,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn rebuild_media_derivatives(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<MediaRebuildReport, AppError>;
 
     async fn imagebed_enabled(&self) -> Result<bool, AppError>;
     async fn save_imagebed_enabled(
@@ -139,6 +173,7 @@ pub trait DriveStore: Send + Sync {
         session_id: &str,
         user_id: &str,
         token_hash: &str,
+        client_name: &str,
         expires_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<(), AppError>;
@@ -154,6 +189,39 @@ pub trait DriveStore: Send + Sync {
         hash: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, AppError>;
+    async fn list_sessions(
+        &self,
+        owner_id: &str,
+        current_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<crate::SessionView>, AppError>;
+    async fn revoke_session(&self, owner_id: &str, session_id: &str) -> Result<bool, AppError>;
+    async fn revoke_other_sessions(
+        &self,
+        owner_id: &str,
+        current_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<u64, AppError>;
+    async fn change_user_password(
+        &self,
+        owner_id: &str,
+        password_hash: &str,
+        current_session_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<u64, AppError>;
+    async fn insert_security_event(
+        &self,
+        owner_id: &str,
+        kind: &str,
+        client_name: &str,
+        metadata_json: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn list_security_events(
+        &self,
+        owner_id: &str,
+        limit: i64,
+    ) -> Result<Vec<crate::SecurityEventView>, AppError>;
 
     async fn insert_api_token(&self, token: &ApiTokenRecord) -> Result<(), AppError>;
     async fn revoke_api_tokens(
@@ -214,6 +282,12 @@ pub trait DriveStore: Send + Sync {
         password_hash: &str,
         now: DateTime<Utc>,
     ) -> Result<(), AppError>;
+    async fn change_vault_password(
+        &self,
+        owner_id: &str,
+        password_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AppError>;
     async fn insert_vault_grant(
         &self,
         grant_id: &str,
@@ -441,6 +515,7 @@ pub trait DriveStore: Send + Sync {
         version_id: &str,
         now: DateTime<Utc>,
     ) -> Result<(), AppError>;
+    async fn prune_file_history(&self, now: DateTime<Utc>) -> Result<u64, AppError>;
     #[allow(clippy::too_many_arguments)]
     async fn create_document_file(
         &self,
@@ -625,6 +700,21 @@ pub trait DriveStore: Send + Sync {
         description: &str,
         now: DateTime<Utc>,
     ) -> Result<Collection, AppError>;
+    async fn update_collection(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        cover_asset_id: Option<Option<&str>>,
+        now: DateTime<Utc>,
+    ) -> Result<Collection, AppError>;
+    async fn delete_collection(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
     async fn asset_references(
         &self,
         owner_id: &str,
@@ -666,6 +756,75 @@ pub trait DriveStore: Send + Sync {
         owner_id: &str,
         collection_id: &str,
     ) -> Result<Vec<MediaAsset>, AppError>;
+    async fn get_collection(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+    ) -> Result<Collection, AppError>;
+    async fn insert_access_link_targets(
+        &self,
+        link_id: &str,
+        node_ids: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn share_link_targets(
+        &self,
+        link_id: &str,
+    ) -> Result<Vec<crate::PublicShareItem>, AppError>;
+    async fn share_link_target_count(&self, link_id: &str) -> Result<i64, AppError>;
+    async fn public_folder_items(
+        &self,
+        owner_id: &str,
+        folder_id: &str,
+    ) -> Result<Vec<crate::PublicShareItem>, AppError>;
+    async fn public_collection_items(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+    ) -> Result<Vec<crate::PublicShareItem>, AppError>;
+    async fn node_in_shared_folder(
+        &self,
+        owner_id: &str,
+        node_id: &str,
+        folder_id: &str,
+        include_root: bool,
+    ) -> Result<bool, AppError>;
+    async fn node_visible(&self, owner_id: &str, node_id: &str) -> Result<bool, AppError>;
+    async fn node_visible_in_collection(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+        node_id: &str,
+    ) -> Result<bool, AppError>;
+    async fn reserve_link_upload(
+        &self,
+        link_id: &str,
+        size_bytes: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, AppError>;
+    async fn release_link_upload(&self, link_id: &str, size_bytes: i64) -> Result<(), AppError>;
+    async fn set_media_favorite(
+        &self,
+        owner_id: &str,
+        asset_id: &str,
+        favorite: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn set_media_archived(
+        &self,
+        owner_id: &str,
+        asset_id: &str,
+        archived: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn set_media_capture_time(
+        &self,
+        owner_id: &str,
+        asset_id: &str,
+        capture_time: Option<DateTime<Utc>>,
+        manual: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
 
     async fn create_pairing(
         &self,

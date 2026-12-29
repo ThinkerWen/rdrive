@@ -116,6 +116,7 @@ Web「设置 → 站点与上传」可修改浏览器标签标题、默认分片
 | `RDRIVE_DATA_DIR` | `data` | 数据根目录 |
 | `RDRIVE_DATABASE_PATH` | `data/rdrive.db` | SQLite 数据库文件 |
 | `RDRIVE_STORAGE_PATH` | `data/objects` | 本地对象、上传暂存与媒体临时文件目录 |
+| `RDRIVE_BACKUP_DIR` | `<data>/backups` | 一致性数据库快照与对象副本备份目录 |
 | `RDRIVE_WEB_DIR` | `web/dist` | 前端构建产物目录 |
 | `RDRIVE_STORAGE_BACKEND` | `local` | 初始存储后端：`local` 或 `s3`；后台保存设置后以后台为准 |
 | `RDRIVE_S3_ENDPOINT` | 未设置 | S3 兼容服务地址，例如 `http://127.0.0.1:9000` |
@@ -174,7 +175,35 @@ RDRIVE_S3_SECRET_KEY=minioadmin
 
 使用前需要先创建 Bucket，并授予该前缀下的 `PutObject`、`GetObject`、`DeleteObject` 与分片上传权限，rdrive 不会自动创建 Bucket。上传分片先写入本地暂存目录，完成时经服务端流式写入 S3；读取时由服务端按 Range 流式返回。Secret Key 保存在本地 SQLite 中，请像保护数据库文件一样保护其文件权限。
 
-本地与 S3 之间切换不会自动迁移已有对象：旧对象仍按数据库中记录的 `storage_id` 从原后端读取，新对象写入当前默认后端。已有 S3 对象后暂不允许更换 Endpoint、Bucket 或 Prefix，避免旧对象失去关联。
+本地与 S3 之间切换不会在保存设置时自动迁移已有对象：旧对象仍按数据库中记录的 `storage_id` 从原后端读取，新对象写入当前默认后端。在“设置 → 存储运维”中可以复制并校验全部已有对象，再原子切换数据库定位；旧副本保留 24 小时后由维护任务回收。已有 S3 对象后暂不允许更换 Endpoint、Bucket 或 Prefix，避免旧对象失去关联。
+
+## 存储运维与灾难恢复
+
+“设置 → 存储运维”提供按后端和用途统计的物理用量、对象完整性检查（可选 SHA-256 校验）、本地与 S3 间迁移以及缩略图和播放派生资源重建。完整性检查默认只报告问题，不会自动删除或覆盖原件。
+
+“设置 → 备份与恢复”可以配置自动备份间隔和保留份数，也可立即创建备份。每个备份包包含经 `VACUUM INTO` 生成并校验的 SQLite 快照、原件与头像的独立副本以及带大小和 SHA-256 的 `manifest.json`；缩略图和播放派生资源不进入备份包，恢复后由媒体任务重建。自动备份默认关闭，间隔为 1–168 小时，保留 1–30 份。
+
+在线服务不会直接覆盖当前数据库。恢复先在独立目录验证数据库、清单、原件副本及短链引用，再构造一个本地存储模式的新实例；历史同步游标会失效并要求客户端重新建立快照：
+
+```bash
+# 只校验，不改动任何数据
+rdrive-admin verify-bundle /data/backups/20261231T020000Z-1a2b3c4d
+
+# 恢复到全新数据目录；目标必须不存在
+rdrive-admin restore-bundle \
+  /data/backups/20261231T020000Z-1a2b3c4d \
+  /srv/rdrive-restored
+
+# 确认后使用独立端口和恢复目录启动验证
+RDRIVE_BIND=127.0.0.1:2779 \
+RDRIVE_DATA_DIR=/srv/rdrive-restored \
+RDRIVE_DATABASE_PATH=/srv/rdrive-restored/rdrive.db \
+RDRIVE_STORAGE_PATH=/srv/rdrive-restored/objects \
+RDRIVE_WEB_DIR=$PWD/web/dist \
+target/release/rdrive
+```
+
+S3 中的对象也会通过已配置凭据下载到备份包，因此备份目录本身需要放在独立磁盘或异地副本中；仅保存对象键或同一存储桶的快照不能应对 Bucket 丢失。备份目录和文件在 Unix 上分别限制为 `0700` 与 `0600`。
 
 ## 开发与测试
 

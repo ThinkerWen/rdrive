@@ -85,10 +85,11 @@ export interface UploadFinalizeResult {
 export interface AccessLink {
   id: string
   token: string
-  target_node_id: string
+  target_node_id: string | null
   target_name: string
   capabilities: string
   locked: boolean
+  kind: 'file' | 'folder' | 'multi' | 'collection' | 'upload'
   expires_at: string | null
   max_views: number | null
   max_downloads: number | null
@@ -96,6 +97,14 @@ export interface AccessLink {
   download_count: number
   status: string
   created_at: string
+  target_count: number
+  collection_id?: string | null
+  upload_max_files?: number | null
+  upload_max_file_size?: number | null
+  upload_max_total_size?: number | null
+  upload_allowed_extensions?: string | null
+  upload_count?: number
+  upload_bytes?: number
 }
 
 export interface MediaAsset {
@@ -119,6 +128,9 @@ export interface MediaAsset {
   metadata_status: 'pending' | 'ready' | 'failed' | 'unsupported'
   metadata?: MediaMetadataSummary | null
   available_profiles: string[]
+  favorite: boolean
+  archived: boolean
+  capture_time_manual: boolean
 }
 
 export interface AssetReference {
@@ -241,6 +253,8 @@ export interface Collection {
   name: string
   description: string
   item_count: number
+  cover_asset_id: string | null
+  cover_node_id: string | null
   created_at: string
   updated_at: string
 }
@@ -270,12 +284,34 @@ export interface PublicLinkInfo {
   locked: boolean
   expires_at: string | null
   permissions: string[]
+  kind: 'file' | 'folder' | 'multi' | 'collection' | 'upload'
+  items: PublicShareItem[]
+  upload: PublicUploadPolicy | null
+}
+
+export interface PublicShareItem {
+  id: string
+  name: string
+  kind: 'file' | 'folder'
+  size_bytes: number
+  mime_type: string
+  asset_id?: string | null
+}
+
+export interface PublicUploadPolicy {
+  allowed_extensions: string[]
+  max_files: number | null
+  max_file_size: number | null
+  max_total_size: number | null
+  uploaded_files: number
+  uploaded_bytes: number
 }
 
 export interface CleanupReport {
   expired_uploads: number
   expired_links: number
   expired_grants: number
+  removed_versions: number
   removed_blobs: number
   removed_changes: number
 }
@@ -284,6 +320,23 @@ export interface VaultStatus {
   configured: boolean
   unlocked: boolean
   expires_at: string | null
+}
+
+export interface SessionView {
+  id: string
+  client_name: string
+  created_at: string
+  last_seen_at: string
+  expires_at: string
+  current: boolean
+}
+
+export interface SecurityEventView {
+  id: string
+  kind: string
+  client_name: string
+  metadata: Record<string, unknown>
+  created_at: string
 }
 
 export type StorageBackend = 'local' | 's3'

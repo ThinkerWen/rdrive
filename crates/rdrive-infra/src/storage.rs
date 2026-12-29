@@ -288,6 +288,18 @@ impl BlobStore for LocalBlobStore {
         Ok(Box::pin(file.take(length)))
     }
 
+    async fn object_size(&self, source: &BlobLocator) -> Result<u64, AppError> {
+        let path = self.checked_locator(source)?;
+        let metadata = fs::metadata(path).await.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                AppError::NotFound("物理对象不存在".to_string())
+            } else {
+                io_error(error)
+            }
+        })?;
+        Ok(metadata.len())
+    }
+
     async fn delete(&self, target: &BlobLocator) -> Result<(), AppError> {
         let path = self.checked_locator(target)?;
         match fs::remove_file(path).await {

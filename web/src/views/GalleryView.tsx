@@ -1,7 +1,16 @@
-import { FolderOpen, FolderPlus, Plus, UploadSimple, X } from '@phosphor-icons/react'
+import {
+  Copy,
+  FolderOpen,
+  FolderPlus,
+  Plus,
+  ShareNetwork,
+  UploadSimple,
+  X,
+} from '@phosphor-icons/react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api } from '@/api'
 import { EmptyState } from '@/components/EmptyState'
+import { Modal } from '@/components/Modal'
 import { MediaTimeline, type TimelinePeriod } from '@/components/MediaTimeline'
 import { UploadStatus } from '@/components/UploadStatus'
 import { Surface, ToolbarActions, ToolbarCard, ToolbarRow, ViewShell } from '@/components/Workspace'
@@ -14,6 +23,18 @@ import {
 import { MediaGrid } from '@/components/gallery/MediaGrid'
 import { MusicLibrary } from '@/components/gallery/MusicLibrary'
 import { Button } from '@/components/ui/button'
+import { Field, FieldLabel } from '@/components/ui/field'
+import { Input } from '@/components/ui/input'
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import { Spinner } from '@/components/ui/spinner'
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -32,13 +53,23 @@ import { uploadDropHandlers } from '@/lib/upload-drop'
 import { useFileUploader } from '@/lib/use-file-uploader'
 import { useMediaGrid } from '@/lib/use-media-grid'
 import { cn } from '@/lib/utils'
-import type { AssetReferences, Collection, MediaAsset } from '@/types'
+import type { AccessLink, AssetReferences, Collection, MediaAsset } from '@/types'
 import { errorMessage, uploadSuccessMessage } from '@/utils'
 
 interface GalleryViewProps {
   ownerId: string
   notify: (message: string, tone?: 'success' | 'error') => void
   kind: MediaKind
+}
+
+type GalleryFilter = 'all' | 'favorite' | 'archived'
+
+function toDateTimeLocal(iso: string | null) {
+  if (!iso) return ''
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return ''
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
 export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
@@ -62,6 +93,16 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [loading, setLoading] = useState(true)
   const [creating, setCreating] = useState(false)
+  const [mediaFilter, setMediaFilter] = useState<GalleryFilter>('all')
+  const [editingCollection, setEditingCollection] = useState<Collection | null>(null)
+  const [deletingCollection, setDeletingCollection] = useState<Collection | null>(null)
+  const [sharingCollection, setSharingCollection] = useState<Collection | null>(null)
+  const [sharePassword, setSharePassword] = useState('')
+  const [shareHours, setShareHours] = useState('24')
+  const [createdShareLink, setCreatedShareLink] = useState<AccessLink | null>(null)
+  const [shareBusy, setShareBusy] = useState(false)
+  const [captureTarget, setCaptureTarget] = useState<MediaAsset | null>(null)
+  const [captureValue, setCaptureValue] = useState('')
   const [collectionName, setCollectionName] = useState('')
   const [description, setDescription] = useState('')
   const [reload, setReload] = useState(0)
@@ -86,7 +127,12 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
   const refreshing = useRef(false)
   const refreshPending = useRef(false)
   const grid = useRef<HTMLDivElement>(null)
-  const scope = JSON.stringify([kind, activeCollection, period?.from, period?.to])
+  const scope = JSON.stringify([kind, activeCollection, period?.from, period?.to, mediaFilter])
+  const pageFilter = mediaFilter === 'archived'
+    ? { archived: true }
+    : mediaFilter === 'favorite'
+      ? { favorite: true }
+      : undefined
   const virtual = useMediaGrid(grid, loading || kind === 'music' ? 0 : media.length, scope)
   const moreButton = useRef<HTMLButtonElement>(null)
   const loadNext = useRef(loadMore)
@@ -121,6 +167,7 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
 
   function selectCollection(id: string | null) {
     setPeriod(null)
+    setMediaFilter('all')
     setActiveCollection(id)
   }
   const anchor = useRef<{ id: string; top: number } | null>(null)
@@ -168,18 +215,18 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
       setSelected(new Set())
     }
     async function refreshPages() {
-      let page = await mediaPage(kind, period)
+      let page = await mediaPage(kind, period, undefined, pageFilter)
       const items = [...page.items]
       const ids = new Set(items.map((item) => item.id))
       while (active && page.next_cursor && items.length < target) {
-        page = await mediaPage(kind, period, page.next_cursor)
+        page = await mediaPage(kind, period, page.next_cursor, pageFilter)
         for (const item of page.items) {
           if (!ids.has(item.id)) items.push(item)
           ids.add(item.id)
         }
       }
       if (active && page.next_cursor && lastId && !ids.has(lastId)) {
-        page = await mediaPage(kind, period, page.next_cursor)
+        page = await mediaPage(kind, period, page.next_cursor, pageFilter)
         items.push(...page.items.filter((item) => !ids.has(item.id)))
       }
       return { ...page, items }
@@ -251,9 +298,21 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
     }
   }, [isPlaying, playing])
 
-  async function createCollection() {
+  async function saveCollection() {
     if (!collectionName.trim()) return
     try {
+      if (editingCollection) {
+        await api.patch<Collection>(`/collections/${editingCollection.id}`, {
+          name: collectionName.trim(),
+          description: description.trim(),
+        })
+        setEditingCollection(null)
+        setCollectionName('')
+        setDescription('')
+        setReload((value) => value + 1)
+        notify(t('gallery.collectionUpdated'))
+        return
+      }
       const collection = await api.post<Collection>('/collections', {
         name: collectionName.trim(),
         description: description.trim(),
@@ -264,6 +323,138 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
       selectCollection(collection.id)
       setReload((value) => value + 1)
       notify(t('gallery.collectionCreated'))
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    }
+  }
+
+  function openEditCollection(collection: Collection) {
+    setEditingCollection(collection)
+    setCollectionName(collection.name)
+    setDescription(collection.description)
+  }
+
+  function closeCollectionModal() {
+    setCreating(false)
+    setEditingCollection(null)
+    setCollectionName('')
+    setDescription('')
+  }
+
+  function openCollectionShare(collection: Collection) {
+    setSharingCollection(collection)
+    setSharePassword('')
+    setShareHours('24')
+    setCreatedShareLink(null)
+  }
+
+  function closeCollectionShare() {
+    setSharingCollection(null)
+    setSharePassword('')
+    setShareHours('24')
+    setCreatedShareLink(null)
+  }
+
+  async function createCollectionShare() {
+    if (!sharingCollection) return
+    setShareBusy(true)
+    try {
+      const link = await api.post<AccessLink>('/shares', {
+        collection_id: sharingCollection.id,
+        password: sharePassword || null,
+        expires_at: shareHours === 'never'
+          ? null
+          : new Date(Date.now() + Number(shareHours) * 3600_000).toISOString(),
+        max_views: null,
+        max_downloads: null,
+        permissions: ['preview', 'download'],
+      })
+      setCreatedShareLink(link)
+      notify(t('files.shareLinkCreated'))
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    } finally {
+      setShareBusy(false)
+    }
+  }
+
+  async function deleteCollection() {
+    if (!deletingCollection) return
+    try {
+      await api.delete(`/collections/${deletingCollection.id}`)
+      if (activeCollection === deletingCollection.id) setActiveCollection(null)
+      setDeletingCollection(null)
+      setReload((value) => value + 1)
+      notify(t('gallery.collectionDeleted'))
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    }
+  }
+
+  async function setCollectionCover(asset: MediaAsset) {
+    if (!activeCollection) return
+    try {
+      await api.patch<Collection>(`/collections/${activeCollection}`, {
+        cover_asset_id: asset.id,
+      })
+      setReload((value) => value + 1)
+      notify(t('gallery.updated'))
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    }
+  }
+
+  async function toggleFavorite(asset: MediaAsset) {
+    try {
+      await api.patch(`/media/${encodeURIComponent(asset.id)}`, {
+        favorite: !asset.favorite,
+      })
+      const nextFavorite = !asset.favorite
+      setMedia((current) => (
+        mediaFilter === 'favorite' && !nextFavorite
+          ? current.filter((item) => item.id !== asset.id)
+          : current.map((item) => (
+              item.id === asset.id ? { ...item, favorite: nextFavorite } : item
+            ))
+      ))
+      setPreview((current) => (
+        current?.id === asset.id ? { ...current, favorite: nextFavorite } : current
+      ))
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    }
+  }
+
+  async function toggleArchive(asset: MediaAsset) {
+    try {
+      await api.patch(`/media/${encodeURIComponent(asset.id)}`, {
+        archived: !asset.archived,
+      })
+      setReload((value) => value + 1)
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    }
+  }
+
+  function openCaptureTime(asset: MediaAsset) {
+    setCaptureTarget(asset)
+    setCaptureValue(toDateTimeLocal(asset.capture_time ?? asset.created_at))
+  }
+
+  async function saveCaptureTime(reset: boolean) {
+    if (!captureTarget) return
+    try {
+      if (!reset && Number.isNaN(new Date(captureValue).getTime())) {
+        notify(t('gallery.captureTimeDescription'), 'error')
+        return
+      }
+      const body = reset
+        ? { reset_capture_time: true }
+        : { capture_time: new Date(captureValue).toISOString() }
+      await api.patch(`/media/${encodeURIComponent(captureTarget.id)}`, body)
+      setCaptureTarget(null)
+      setReload((value) => value + 1)
+      notify(t('gallery.captureTimeUpdated'))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     }
@@ -303,7 +494,7 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
     const request = ++pageRequest.current
     setLoadingMore(true)
     try {
-      const result = await mediaPage(kind, period, nextCursor)
+      const result = await mediaPage(kind, period, nextCursor, pageFilter)
       if (request !== pageRequest.current) return
       loadedWindow.current = {
         count: loadedWindow.current.count + result.items.length,
@@ -400,7 +591,8 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
     setDuration(0)
   }
 
-  const activeName = collections.find((item) => item.id === activeCollection)?.name
+  const activeCollectionItem = collections.find((item) => item.id === activeCollection)
+  const activeName = activeCollectionItem?.name
   const showAside = config.supportsCollections && kind === 'photo'
   const uploadDrop = uploadDropHandlers((files) => void uploader.uploadFiles(files))
 
@@ -539,6 +731,9 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
                 collections={collections}
                 activeCollection={activeCollection}
                 onSelect={selectCollection}
+                onEdit={openEditCollection}
+                onShare={openCollectionShare}
+                onDelete={(collection) => setDeletingCollection(collection)}
               />
             )}
 
@@ -548,7 +743,32 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
                   {showAside ? (activeName ?? t('gallery.allPhotos')) : t('gallery.all', [config.title])}
                 </h2>
                 <div className="flex shrink-0 items-center gap-2">
+                  {activeCollectionItem && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => openCollectionShare(activeCollectionItem)}
+                    >
+                      <ShareNetwork data-icon="inline-start" />
+                      <span className="hidden sm:inline">{t('gallery.shareCollection')}</span>
+                    </Button>
+                  )}
                   {!activeCollection && (
+                    <ToggleGroup
+                      type="single"
+                      variant="outline"
+                      size="sm"
+                      value={mediaFilter}
+                      onValueChange={(value) => {
+                        if (value) setMediaFilter(value as GalleryFilter)
+                      }}
+                    >
+                      <ToggleGroupItem value="all">{t('gallery.allItems')}</ToggleGroupItem>
+                      <ToggleGroupItem value="favorite">{t('gallery.favorites')}</ToggleGroupItem>
+                      <ToggleGroupItem value="archived">{t('gallery.archived')}</ToggleGroupItem>
+                    </ToggleGroup>
+                  )}
+                  {!activeCollection && mediaFilter === 'all' && (
                     <MediaTimeline kind={kind} value={period} onChange={setPeriod} revision={reload} />
                   )}
                   <span className="hidden text-xs tabular-nums text-muted-foreground sm:inline">
@@ -560,11 +780,23 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
                 {media.length === 0 ? (
                   <EmptyState
                     icon={showAside && activeCollection ? FolderOpen : KindIcon}
-                    title={showAside && activeCollection ? t('gallery.thisCollectionIsEmpty') : config.emptyTitle}
+                    title={
+                      showAside && activeCollection
+                        ? t('gallery.thisCollectionIsEmpty')
+                        : mediaFilter === 'favorite'
+                          ? t('gallery.noFavoritesYet')
+                          : mediaFilter === 'archived'
+                            ? t('gallery.noArchivedItems')
+                            : config.emptyTitle
+                    }
                     description={
                       showAside && activeCollection
                         ? t('gallery.selectItemsInAllPhotosThenUseAddToCollectionToOrganizeThemHere')
-                        : config.emptyDescription
+                        : mediaFilter === 'favorite'
+                          ? t('gallery.favoritesEmptyDescription')
+                          : mediaFilter === 'archived'
+                            ? t('gallery.archivedEmptyDescription')
+                            : config.emptyDescription
                     }
                     action={showAside && activeCollection ? (
                       <Button variant="outline" size="sm" onClick={() => selectCollection(null)}>
@@ -591,6 +823,10 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
                     onPreview={setPreview}
                     onOpenTrash={(asset) => void openTrash(asset)}
                     onRemoveItem={(assetId) => void removeItem(assetId)}
+                    onToggleFavorite={(asset) => void toggleFavorite(asset)}
+                    onToggleArchive={(asset) => void toggleArchive(asset)}
+                    onEditCaptureTime={openCaptureTime}
+                    onSetCover={(asset) => void setCollectionCover(asset)}
                     onLoadMore={() => void loadMore()}
                   />
                 )}
@@ -600,17 +836,158 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
         )}
       </Surface>
 
+      <Modal
+        open={Boolean(sharingCollection)}
+        title={createdShareLink
+          ? t('files.shareLinkReady')
+          : t('gallery.shareCollection')}
+        description={createdShareLink
+          ? t('files.theLinkPasswordIsNeverIncludedInTheUrlVisitorsReceiveShortLived')
+          : sharingCollection?.name}
+        onClose={closeCollectionShare}
+        footer={createdShareLink ? (
+          <Button onClick={closeCollectionShare}>{t('files.done')}</Button>
+        ) : (
+          <>
+            <Button variant="ghost" onClick={closeCollectionShare}>
+              {t('files.cancel')}
+            </Button>
+            <Button onClick={() => void createCollectionShare()} disabled={shareBusy}>
+              {shareBusy && <Spinner data-icon="inline-start" />}
+              {t('files.createLink')}
+            </Button>
+          </>
+        )}
+      >
+        {createdShareLink ? (
+          <Field>
+            <FieldLabel htmlFor="collection-share-url">{t('files.accessLink')}</FieldLabel>
+            <div className="flex items-center gap-2">
+              <Input
+                id="collection-share-url"
+                readOnly
+                value={`${window.location.origin}/s/${createdShareLink.token}`}
+                className="font-mono text-xs"
+              />
+              <Button
+                variant="outline"
+                onClick={() => {
+                  void navigator.clipboard.writeText(
+                    `${window.location.origin}/s/${createdShareLink.token}`,
+                  )
+                  notify(t('files.linkCopied'))
+                }}
+              >
+                <Copy data-icon="inline-start" />
+                {t('files.copy')}
+              </Button>
+            </div>
+          </Field>
+        ) : (
+          <div className="flex flex-col gap-4">
+            <Field>
+              <FieldLabel htmlFor="collection-share-password">
+                {t('files.accessPasswordOptional')}
+              </FieldLabel>
+              <Input
+                id="collection-share-password"
+                type="password"
+                value={sharePassword}
+                onChange={(event) => setSharePassword(event.target.value)}
+                placeholder={t('files.leaveBlankForNoPassword')}
+              />
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="collection-share-duration">{t('files.expires')}</FieldLabel>
+              <Select value={shareHours} onValueChange={setShareHours}>
+                <SelectTrigger id="collection-share-duration" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value="1">{t('files.n1Hour')}</SelectItem>
+                    <SelectItem value="24">{t('files.n24Hours')}</SelectItem>
+                    <SelectItem value="168">{t('files.n7Days')}</SelectItem>
+                    <SelectItem value="never">{t('files.doesNotExpire')}</SelectItem>
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </Field>
+          </div>
+        )}
+      </Modal>
+
       <CreateCollectionModal
-        open={creating}
+        open={creating || Boolean(editingCollection)}
         name={collectionName}
         description={description}
         onNameChange={setCollectionName}
         onDescriptionChange={setDescription}
-        onClose={() => setCreating(false)}
-        onCreate={() => void createCollection()}
+        onClose={closeCollectionModal}
+        onCreate={() => void saveCollection()}
+        title={editingCollection ? t('gallery.editCollection') : undefined}
+        submitLabel={editingCollection ? t('files.save') : undefined}
       />
 
-      <MediaPreviewModal preview={preview} onClose={() => setPreview(null)} />
+      <MediaPreviewModal
+        preview={preview}
+        onClose={() => setPreview(null)}
+        onToggleFavorite={(asset) => void toggleFavorite(asset)}
+        onToggleArchive={(asset) => void toggleArchive(asset)}
+        onEditCaptureTime={openCaptureTime}
+      />
+
+      <Modal
+        open={Boolean(deletingCollection)}
+        title={t('gallery.deleteCollectionConfirmTitle')}
+        description={t('gallery.deleteCollectionConfirmDescription')}
+        onClose={() => setDeletingCollection(null)}
+        footer={(
+          <>
+            <Button variant="ghost" onClick={() => setDeletingCollection(null)}>
+              {t('gallery.cancel')}
+            </Button>
+            <Button variant="destructive" onClick={() => void deleteCollection()}>
+              {t('gallery.deleteCollection')}
+            </Button>
+          </>
+        )}
+      >
+        <p className="truncate text-sm font-medium">{deletingCollection?.name}</p>
+      </Modal>
+
+      <Modal
+        open={Boolean(captureTarget)}
+        title={t('gallery.editCaptureTime')}
+        description={t('gallery.captureTimeDescription')}
+        onClose={() => setCaptureTarget(null)}
+        footer={(
+          <>
+            <Button
+              variant="ghost"
+              onClick={() => void saveCaptureTime(true)}
+            >
+              {t('gallery.resetToParsed')}
+            </Button>
+            <Button variant="ghost" onClick={() => setCaptureTarget(null)}>
+              {t('gallery.cancel')}
+            </Button>
+            <Button onClick={() => void saveCaptureTime(false)} disabled={!captureValue}>
+              {t('files.save')}
+            </Button>
+          </>
+        )}
+      >
+        <Field>
+          <FieldLabel htmlFor="capture-time">{t('gallery.captureTime')}</FieldLabel>
+          <Input
+            id="capture-time"
+            type="datetime-local"
+            value={captureValue}
+            onChange={(event) => setCaptureValue(event.target.value)}
+          />
+        </Field>
+      </Modal>
 
       <TrashModal
         target={trashDialog}

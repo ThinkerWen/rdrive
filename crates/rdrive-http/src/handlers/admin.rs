@@ -8,6 +8,81 @@ pub(crate) async fn run_cleanup(
     Ok(Json(state.service.cleanup().await?))
 }
 
+#[derive(Default, Deserialize)]
+pub(crate) struct StorageCheckInput {
+    #[serde(default)]
+    verify_checksums: bool,
+}
+
+pub(crate) async fn storage_usage(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<rdrive_application::StorageUsageView>> {
+    let _ = authenticate_user(&state, &headers).await?;
+    Ok(Json(state.service.storage_usage().await?))
+}
+
+pub(crate) async fn check_storage(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<StorageCheckInput>,
+) -> ApiResult<Json<rdrive_application::StorageCheckReport>> {
+    let _ = authenticate_user(&state, &headers).await?;
+    Ok(Json(
+        state.service.check_storage(input.verify_checksums).await?,
+    ))
+}
+
+pub(crate) async fn migrate_storage(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<rdrive_application::StorageMigrationReport>> {
+    let _ = authenticate_user(&state, &headers).await?;
+    Ok(Json(state.service.migrate_storage().await?))
+}
+
+pub(crate) async fn rebuild_media(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<rdrive_application::MediaRebuildReport>> {
+    let _ = authenticate_user(&state, &headers).await?;
+    Ok(Json(state.service.rebuild_media_derivatives().await?))
+}
+
+pub(crate) async fn list_backups(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<rdrive_application::BackupStatusView>> {
+    let _ = authenticate_user(&state, &headers).await?;
+    Ok(Json(state.service.backup_status().await?))
+}
+
+pub(crate) async fn update_backup_settings(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(settings): Json<rdrive_application::BackupSettings>,
+) -> ApiResult<Json<rdrive_application::BackupStatusView>> {
+    let _ = authenticate_user(&state, &headers).await?;
+    Ok(Json(state.service.update_backup_settings(settings).await?))
+}
+
+pub(crate) async fn create_backup(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<rdrive_application::BackupSummary>> {
+    let _ = authenticate_user(&state, &headers).await?;
+    Ok(Json(state.service.create_backup().await?))
+}
+
+pub(crate) async fn verify_backup(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<rdrive_application::BackupVerification>> {
+    let _ = authenticate_user(&state, &headers).await?;
+    Ok(Json(state.service.verify_backup(&id).await?))
+}
+
 #[derive(Deserialize)]
 pub(crate) struct JobsQuery {
     state: Option<String>,

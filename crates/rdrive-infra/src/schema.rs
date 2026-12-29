@@ -26,8 +26,24 @@ const MIGRATIONS: &[(i64, &str)] = &[
         19,
         include_str!("../../../migrations/0007_version_metadata.sql"),
     ),
+    (
+        20,
+        include_str!("../../../migrations/0008_account_security.sql"),
+    ),
+    (
+        21,
+        include_str!("../../../migrations/0009_album_management.sql"),
+    ),
+    (
+        22,
+        include_str!("../../../migrations/0010_share_enhancements.sql"),
+    ),
+    (
+        23,
+        include_str!("../../../migrations/0011_storage_operations.sql"),
+    ),
 ];
-const CURRENT_VERSION: &str = "19";
+const CURRENT_VERSION: &str = "23";
 const VERSION: &str = "SELECT value FROM schema_meta WHERE key='schema_version'";
 
 fn failure(error: impl std::fmt::Display) -> AppError {
@@ -141,7 +157,11 @@ async fn validate_schema(db: &mut SqliteConnection, version: &str) -> Result<(),
 }
 
 pub async fn verify(path: &Path) -> Result<(), AppError> {
-    let mut db = SqliteConnection::connect_with(&connect_options(path, true))
+    verify_owned(path.to_path_buf()).await
+}
+
+async fn verify_owned(path: std::path::PathBuf) -> Result<(), AppError> {
+    let mut db = SqliteConnection::connect_with(&connect_options(&path, true))
         .await
         .map_err(failure)?;
     let version: String = sqlx::query_scalar(VERSION)
@@ -153,7 +173,14 @@ pub async fn verify(path: &Path) -> Result<(), AppError> {
 }
 
 pub async fn backup(path: &Path, destination: &Path) -> Result<(), AppError> {
-    if !path.is_file() {
+    backup_owned(path.to_path_buf(), destination.to_path_buf()).await
+}
+
+async fn backup_owned(
+    source: std::path::PathBuf,
+    destination: std::path::PathBuf,
+) -> Result<(), AppError> {
+    if !source.is_file() {
         return Err(failure("要备份的数据库不存在"));
     }
     if destination.exists() {
@@ -170,43 +197,56 @@ pub async fn backup(path: &Path, destination: &Path) -> Result<(), AppError> {
         .ok_or_else(|| failure("备份路径无效"))?;
     let temp = parent.join(format!(".{filename}.{}.tmp", uuid::Uuid::now_v7()));
     let temp_text = temp.to_str().ok_or_else(|| failure("备份路径无效"))?;
-
-    let mut db = SqliteConnection::connect_with(&connect_options(path, false))
-        .await
-        .map_err(failure)?;
+    let destination = destination.to_path_buf();
+    let cleanup_temp = temp.clone();
+    let temp_text = temp_text.to_string();
     // VACUUM INTO requires a destination that does not exist yet. Writing to a
     // sibling temp file lets us verify it before exposing the backup path.
-    let result = async {
-        sqlx::query("VACUUM INTO ?")
-            .bind(temp_text)
-            .execute(&mut db)
-            .await
-            .map_err(failure)?;
-        drop(db);
-        #[cfg(unix)]
+    let mut db = match SqliteConnection::connect_with(&connect_options(&source, false)).await {
+        Ok(db) => db,
+        Err(error) => return Err(failure(error)),
+    };
+    if let Err(error) = sqlx::query("VACUUM INTO ?")
+        .bind(&temp_text)
+        .execute(&mut db)
+        .await
+    {
+        let _ = std::fs::remove_file(&cleanup_temp);
+        return Err(failure(error));
+    }
+    drop(db);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
-                .map_err(failure)?;
+            let _ = std::fs::remove_file(&cleanup_temp);
+            return Err(failure(error));
         }
-        verify(&temp).await?;
-        if let Ok(file) = std::fs::File::open(&temp) {
-            file.sync_all().map_err(failure)?;
-        }
-        std::fs::rename(&temp, destination).map_err(failure)?;
-        Ok::<(), AppError>(())
     }
-    .await;
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
+    if let Err(error) = verify_owned(temp.clone()).await {
+        let _ = std::fs::remove_file(&cleanup_temp);
+        return Err(error);
     }
-    result
+    if let Ok(file) = std::fs::File::open(&temp)
+        && let Err(error) = file.sync_all()
+    {
+        let _ = std::fs::remove_file(&cleanup_temp);
+        return Err(failure(error));
+    }
+    if let Err(error) = std::fs::rename(&temp, destination) {
+        let _ = std::fs::remove_file(&cleanup_temp);
+        return Err(failure(error));
+    }
+    Ok(())
 }
 
 pub async fn restore(source: &Path, destination: &Path) -> Result<(), AppError> {
-    verify(source).await?;
-    backup(source, destination).await?;
-    verify(destination).await
+    let source = source.to_path_buf();
+    let destination = destination.to_path_buf();
+    verify_owned(source.clone()).await?;
+    backup_owned(source, destination.clone()).await?;
+    verify_owned(destination).await
 }
 
 pub async fn upgrade_file(path: &Path) -> Result<(), AppError> {
@@ -412,6 +452,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upgrades_v19_to_v20_with_session_metadata_and_security_events() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("rdrive.db");
+        legacy_v13(&path).await;
+        let mut db =
+            SqliteConnection::connect_with(&connect_options(&path, false).create_if_missing(true))
+                .await
+                .unwrap();
+        for (_, sql) in &MIGRATIONS[1..=6] {
+            sqlx::raw_sql(sql).execute(&mut db).await.unwrap();
+        }
+        for (version, sql) in MIGRATIONS.iter().take(7) {
+            sqlx::query("INSERT INTO schema_history(version, checksum) VALUES (?, ?)")
+                .bind(version)
+                .bind(checksum(sql))
+                .execute(&mut db)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO sessions(
+                id, user_id, token_hash, expires_at, created_at, last_seen_at
+             ) VALUES (
+                'legacy-session', 'legacy-user', 'legacy-token',
+                '2030-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
+                '2026-01-01T00:00:00Z'
+             )",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        drop(db);
+
+        let pool = pool_at(&path).await;
+        upgrade(&pool, &path).await.unwrap();
+        drop(pool);
+        verify(&path).await.unwrap();
+
+        let mut db = SqliteConnection::connect_with(&connect_options(&path, true))
+            .await
+            .unwrap();
+        let version: String = sqlx::query_scalar(VERSION)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(version, CURRENT_VERSION);
+        let client_name: String =
+            sqlx::query_scalar("SELECT client_name FROM sessions WHERE id='legacy-session'")
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+        assert_eq!(client_name, "Unknown client");
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_events")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(events, 0);
+
+        let backup = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|entry| entry.file_name().to_string_lossy().contains(".v19-"))
+            .expect("v19 upgrade must create a verified backup");
+        verify(&backup.path()).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn upgrades_v18_and_backfills_version_size_and_mime() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("rdrive.db");
@@ -601,5 +708,225 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".v14-"))
             .count();
         assert_eq!(backups, 1);
+    }
+
+    #[tokio::test]
+    async fn upgrades_v20_to_v21_with_album_management_columns() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("rdrive.db");
+        legacy_v13(&path).await;
+        let mut db =
+            SqliteConnection::connect_with(&connect_options(&path, false).create_if_missing(true))
+                .await
+                .unwrap();
+        for (_, sql) in &MIGRATIONS[1..=7] {
+            sqlx::raw_sql(sql).execute(&mut db).await.unwrap();
+        }
+        for (version, sql) in MIGRATIONS.iter().take(8) {
+            sqlx::query("INSERT INTO schema_history(version, checksum) VALUES (?, ?)")
+                .bind(version)
+                .bind(checksum(sql))
+                .execute(&mut db)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO collections(id, owner_id, name, description, created_at, updated_at)
+             VALUES ('legacy-collection', 'legacy-user', 'Legacy', '',
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        drop(db);
+
+        let pool = pool_at(&path).await;
+        upgrade(&pool, &path).await.unwrap();
+        drop(pool);
+        verify(&path).await.unwrap();
+
+        let mut db = SqliteConnection::connect_with(&connect_options(&path, true))
+            .await
+            .unwrap();
+        let version: String = sqlx::query_scalar(VERSION)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(version, CURRENT_VERSION);
+        let cover: Option<String> = sqlx::query_scalar(
+            "SELECT cover_asset_id FROM collections WHERE id='legacy-collection'",
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+        assert!(cover.is_none());
+        for column in ["favorite", "archived", "capture_time_manual"] {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pragma_table_info('media_assets') WHERE name = ?",
+            )
+            .bind(column)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+            assert_eq!(count, 1, "missing media_assets column {column}");
+        }
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".v20-"))
+            .count();
+        assert_eq!(backups, 1);
+    }
+
+    #[tokio::test]
+    async fn upgrades_v21_to_v22_preserving_share_links_and_grants() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("rdrive.db");
+        legacy_v13(&path).await;
+        let mut db =
+            SqliteConnection::connect_with(&connect_options(&path, false).create_if_missing(true))
+                .await
+                .unwrap();
+        for (_, sql) in &MIGRATIONS[1..=8] {
+            sqlx::raw_sql(sql).execute(&mut db).await.unwrap();
+        }
+        for (version, sql) in MIGRATIONS.iter().take(9) {
+            sqlx::query("INSERT INTO schema_history(version, checksum) VALUES (?, ?)")
+                .bind(version)
+                .bind(checksum(sql))
+                .execute(&mut db)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO nodes(
+                id, owner_id, name, name_key, kind, created_at, updated_at
+             ) VALUES (
+                'legacy-node', 'legacy-user', 'legacy.txt', 'legacy.txt', 'file',
+                '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+             )",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO access_links(
+                id, token, owner_id, target_node_id, target_name, capabilities,
+                password_hash, view_count, download_count, status, created_at
+             ) VALUES (
+                'legacy-link', 'Legacy1234', 'legacy-user', 'legacy-node', 'legacy.txt',
+                'preview,download', NULL, 3, 2, 'active', '2026-01-01T00:00:00Z'
+             )",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO access_grants(
+                id, link_id, token_hash, expires_at, created_at
+             ) VALUES (
+                'legacy-grant', 'legacy-link', 'legacy-grant-hash',
+                '2099-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+             )",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        drop(db);
+
+        let pool = pool_at(&path).await;
+        upgrade(&pool, &path).await.unwrap();
+        drop(pool);
+        verify(&path).await.unwrap();
+
+        let mut db = SqliteConnection::connect_with(&connect_options(&path, true))
+            .await
+            .unwrap();
+        let version: String = sqlx::query_scalar(VERSION)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(version, CURRENT_VERSION);
+        let link: (String, i64, i64, String) = sqlx::query_as(
+            "SELECT token, view_count, download_count, kind
+             FROM share_links WHERE id = 'legacy-link'",
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+        assert_eq!(link, ("Legacy1234".to_string(), 3, 2, "file".to_string()));
+        let grant_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM share_grants WHERE id = 'legacy-grant'")
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+        assert_eq!(grant_count, 1);
+        let old_table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table' AND name = 'access_links'",
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+        assert_eq!(old_table, 0);
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".v21-"))
+            .count();
+        assert_eq!(backups, 1);
+    }
+
+    #[tokio::test]
+    async fn upgrades_v22_to_v23_with_storage_gc_queue_and_verified_backup() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("rdrive.db");
+        legacy_v13(&path).await;
+        let mut db =
+            SqliteConnection::connect_with(&connect_options(&path, false).create_if_missing(true))
+                .await
+                .unwrap();
+        for (_, sql) in &MIGRATIONS[1..=9] {
+            sqlx::raw_sql(sql).execute(&mut db).await.unwrap();
+        }
+        for (version, sql) in MIGRATIONS.iter().take(10) {
+            sqlx::query("INSERT INTO schema_history(version, checksum) VALUES (?, ?)")
+                .bind(version)
+                .bind(checksum(sql))
+                .execute(&mut db)
+                .await
+                .unwrap();
+        }
+        drop(db);
+
+        let pool = pool_at(&path).await;
+        upgrade(&pool, &path).await.unwrap();
+        drop(pool);
+        verify(&path).await.unwrap();
+
+        let mut db = SqliteConnection::connect_with(&connect_options(&path, true))
+            .await
+            .unwrap();
+        let version: String = sqlx::query_scalar(VERSION)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(version, "23");
+        let table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table' AND name = 'storage_gc_queue'",
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+        assert_eq!(table, 1);
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".v22-"))
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>();
+        assert_eq!(backups.len(), 1);
+        verify(&backups[0]).await.unwrap();
     }
 }

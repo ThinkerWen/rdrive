@@ -26,6 +26,19 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     });
+    let backup_service = Arc::clone(&app.service);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            match backup_service.run_due_backup().await {
+                Ok(false) => {}
+                Ok(true) => tracing::info!("定时备份已完成"),
+                Err(error) => tracing::warn!(%error, "定时备份失败"),
+            }
+        }
+    });
     tracing::info!(%bind, web_dir = %app.config.web_dir.display(), "rdrive 已启动");
     axum::serve(listener, app.router)
         .with_graceful_shutdown(rdrive::shutdown_signal())

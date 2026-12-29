@@ -62,6 +62,11 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
         .route("/auth/me", get(me))
+        .route("/auth/password", axum::routing::put(change_password))
+        .route("/auth/sessions", get(list_sessions))
+        .route("/auth/sessions/revoke-others", post(revoke_other_sessions))
+        .route("/auth/sessions/{id}", delete(revoke_session))
+        .route("/auth/security-events", get(list_security_events))
         .route("/auth/avatar", get(get_avatar).delete(delete_avatar))
         .route("/nodes", get(list_nodes).post(create_node))
         .route("/nodes/folders", post(create_folder))
@@ -113,6 +118,7 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         .route("/shares/{id}/password", put(update_link_password))
         .route("/media", get(list_media))
         .route("/media/timeline", get(media_timeline))
+        .route("/media/{asset_id}", patch(update_media))
         .route("/media/{asset_id}/references", get(media_references))
         .route("/media/batch/trash", post(trash_assets))
         .route(
@@ -128,6 +134,10 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         .route(
             "/collections",
             get(list_collections).post(create_collection),
+        )
+        .route(
+            "/collections/{id}",
+            patch(update_collection).delete(delete_collection),
         )
         .route(
             "/collections/{id}/items",
@@ -156,6 +166,7 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         .route("/vault/setup", post(vault_setup))
         .route("/vault/unlock", post(vault_unlock))
         .route("/vault/lock", post(vault_lock))
+        .route("/vault/password", axum::routing::put(change_vault_password))
         .route("/vault/nodes", get(vault_list_nodes))
         .route("/vault/nodes/folders", post(vault_create_folder))
         .route("/vault/nodes/batch/trash", post(vault_batch_trash))
@@ -186,6 +197,11 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         .route("/vault/uploads/{id}/complete", post(vault_complete_upload))
         .route("/public/links/{token}", get(public_link_info))
         .route("/public/links/{token}/unlock", post(public_unlock))
+        .route("/public/links/{token}/items", get(public_items))
+        .route(
+            "/public/links/{token}/items/{node_id}/content",
+            get(public_item_content),
+        )
         .route("/public/links/{token}/content", get(public_content))
         .route(
             "/admin/settings/storage",
@@ -207,8 +223,27 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         .route("/imagebed/images/{id}", delete(imagebed::delete_image))
         .route("/picgo/heartbeat", post(imagebed::picgo_heartbeat))
         .route("/admin/maintenance/cleanup", post(run_cleanup))
-        .layer(DefaultBodyLimit::max(50 * 1024 * 1024 + 1024 * 1024))
-        .with_state(state.clone());
+        .route("/admin/maintenance/storage/usage", get(storage_usage))
+        .route("/admin/maintenance/storage/check", post(check_storage))
+        .route("/admin/maintenance/storage/migrate", post(migrate_storage))
+        .route("/admin/maintenance/media/rebuild", post(rebuild_media))
+        .route(
+            "/admin/maintenance/backups",
+            get(list_backups).post(create_backup),
+        )
+        .route(
+            "/admin/maintenance/backups/settings",
+            put(update_backup_settings),
+        )
+        .route(
+            "/admin/maintenance/backups/{id}/verify",
+            post(verify_backup),
+        )
+        .layer(DefaultBodyLimit::max(50 * 1024 * 1024 + 1024 * 1024));
+    let public_upload_routes = Router::new()
+        .route("/public/links/{token}/upload", post(public_upload))
+        .layer(DefaultBodyLimit::disable());
+    let api = api.merge(public_upload_routes).with_state(state.clone());
 
     let index = options.web_dir.join("index.html");
     let page = get_service(ServeFile::new(index.clone()));
@@ -432,7 +467,11 @@ async fn vault_setup(
     let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
     let grant = state
         .service
-        .setup_vault(&owner_id, &input.password)
+        .setup_vault_with_client(
+            &owner_id,
+            &input.password,
+            &client_name_from_headers(&headers),
+        )
         .await?;
     vault_grant_response(&state, grant)
 }
@@ -445,14 +484,46 @@ async fn vault_unlock(
     let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
     let grant = state
         .service
-        .unlock_vault(&owner_id, &input.password)
+        .unlock_vault_with_client(
+            &owner_id,
+            &input.password,
+            &client_name_from_headers(&headers),
+        )
         .await?;
     vault_grant_response(&state, grant)
 }
 
 async fn vault_lock(State(state): State<HttpState>, headers: HeaderMap) -> ApiResult<Response> {
     let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
-    state.service.lock_vault(&owner_id).await?;
+    state
+        .service
+        .lock_vault_with_client(&owner_id, &client_name_from_headers(&headers))
+        .await?;
+    let cookie = build_cookie(VAULT_COOKIE, "", VAULT_PATH, 0, state.cookie_secure);
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response.headers_mut().insert(
+        SET_COOKIE,
+        HeaderValue::from_str(&cookie)
+            .map_err(|_| AppError::Internal("无法清理私密空间 Cookie".to_string()))?,
+    );
+    Ok(response)
+}
+
+async fn change_vault_password(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<rdrive_application::ChangePasswordInput>,
+) -> ApiResult<Response> {
+    let user = authenticate_user(&state, &headers).await?;
+    state
+        .service
+        .change_vault_password(
+            &user.id,
+            &input.current_password,
+            &input.new_password,
+            &client_name_from_headers(&headers),
+        )
+        .await?;
     let cookie = build_cookie(VAULT_COOKIE, "", VAULT_PATH, 0, state.cookie_secure);
     let mut response = StatusCode::NO_CONTENT.into_response();
     response.headers_mut().insert(
@@ -522,6 +593,59 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
         .eq_ignore_ascii_case("bearer")
         .then(|| token.trim().to_string())
         .filter(|token| !token.is_empty())
+}
+
+fn client_name_from_headers(headers: &HeaderMap) -> String {
+    if let Some(value) = headers
+        .get("x-rdrive-client")
+        .and_then(|value| value.to_str().ok())
+    {
+        return value.trim().to_string();
+    }
+    let user_agent = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("Unknown client");
+    friendly_client_name(user_agent)
+}
+
+fn friendly_client_name(user_agent: &str) -> String {
+    if user_agent.contains("RDrive Android") {
+        return "RDrive Android".to_string();
+    }
+    if user_agent.contains("Dart/") {
+        return "RDrive mobile client".to_string();
+    }
+    let browser = if user_agent.contains("Edg/") {
+        "Edge"
+    } else if user_agent.contains("Chrome/") {
+        "Chrome"
+    } else if user_agent.contains("Firefox/") {
+        "Firefox"
+    } else if user_agent.contains("Safari/") {
+        "Safari"
+    } else {
+        ""
+    };
+    let platform = if user_agent.contains("Android") {
+        "Android"
+    } else if user_agent.contains("iPhone") || user_agent.contains("iPad") {
+        "iOS"
+    } else if user_agent.contains("Windows") {
+        "Windows"
+    } else if user_agent.contains("Macintosh") || user_agent.contains("Mac OS X") {
+        "macOS"
+    } else if user_agent.contains("Linux") {
+        "Linux"
+    } else {
+        ""
+    };
+    match (browser, platform) {
+        ("", "") => user_agent.to_string(),
+        (browser, "") => browser.to_string(),
+        ("", platform) => platform.to_string(),
+        (browser, platform) => format!("{browser} · {platform}"),
+    }
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {

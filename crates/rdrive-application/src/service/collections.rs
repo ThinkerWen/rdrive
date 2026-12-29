@@ -22,6 +22,49 @@ impl DriveService {
             .await
     }
 
+    pub async fn update_collection(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+        input: CollectionUpdateInput,
+    ) -> Result<Collection, AppError> {
+        let name = input
+            .name
+            .map(|value| clean_collection_name(&value))
+            .transpose()?;
+        let description = input
+            .description
+            .map(|value| value.trim().chars().take(500).collect::<String>());
+        let cover = if input.clear_cover {
+            Some(None)
+        } else {
+            input.cover_asset_id.map(|value| {
+                let trimmed = value.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            })
+        };
+        self.store
+            .update_collection(
+                owner_id,
+                collection_id,
+                name.as_deref(),
+                description.as_deref(),
+                cover.as_ref().map(|value| value.as_deref()),
+                self.clock.now(),
+            )
+            .await
+    }
+
+    pub async fn delete_collection(
+        &self,
+        owner_id: &str,
+        collection_id: &str,
+    ) -> Result<(), AppError> {
+        self.store
+            .delete_collection(owner_id, collection_id, self.clock.now())
+            .await
+    }
+
     pub async fn asset_references(
         &self,
         owner: &str,
