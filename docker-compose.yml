@@ -25,11 +25,13 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: rdrive:0.2.0
+    image: rdrive:0.4.0
     restart: unless-stopped
     ports:
       - "${RDRIVE_PORT:-2778}:2778"
-    environment: *rdrive-environment
+    environment:
+      <<: *rdrive-environment
+      RDRIVE_EXTERNAL_MAINTENANCE: "true"
     volumes:
       - rdrive-data:/data
     stop_grace_period: 30s
@@ -38,7 +40,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: rdrive:0.2.0
+    image: rdrive:0.4.0
     command: ["rdrive-worker"]
     healthcheck:
       disable: true

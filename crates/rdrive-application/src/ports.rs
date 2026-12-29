@@ -695,11 +695,12 @@ pub trait DriveStore: Send + Sync {
         owner_id: &str,
         filter: &MediaSearchFilter,
     ) -> Result<Vec<MediaAsset>, AppError>;
-    async fn media_map_points(
+    async fn media_map_buckets(
         &self,
         owner_id: &str,
+        cell: f64,
         bbox: Option<(f64, f64, f64, f64)>,
-    ) -> Result<Vec<crate::MediaMapPoint>, AppError>;
+    ) -> Result<Vec<crate::MediaMapBucket>, AppError>;
     async fn media_by_ids(
         &self,
         owner_id: &str,

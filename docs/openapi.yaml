@@ -1,9 +1,9 @@
 openapi: 3.1.0
 info:
   title: rdrive API
-  version: 0.2.0
+  version: 0.4.0
   description: |
-    rdrive v0.2 的语言无关 HTTP 契约。Web 与 Flutter 客户端使用同一组资源、
+    rdrive v0.4 的语言无关 HTTP 契约。Web 与 Flutter 客户端使用同一组资源、
     错误包络和同步语义。浏览器使用 HttpOnly Cookie；原生客户端可使用
     Authorization: Bearer，文件接口接受登录会话或已配对设备凭据。
     所有节点属于 default 或 private 两个隔离空间：工作台、媒体、分享、文档、
@@ -38,8 +38,9 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [status, version]
+                required: [status, version, instance_id]
                 properties:
+                  instance_id: { type: string }
                   status: { const: ok }
                   version: { type: string }
   /capabilities:
@@ -53,6 +54,7 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [api_version, server_version, features]
                 properties:
                   api_version: { const: v1 }
                   server_version: { type: string }

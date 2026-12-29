@@ -950,6 +950,7 @@
   "backup.verificationFailed": "校验失败",
   "backup.objectCount": "{0} 个对象",
   "backup.verify": "校验",
+  "backup.scanFailed": "设置已保存，无法读取备份列表。请检查目标地址和访问权限。",
   "backup.empty": "暂无备份",
   "backup.restoreNote": "恢复使用 rdrive-admin restore-bundle 或 restore-remote-bundle 在独立数据目录中离线执行。"
 }

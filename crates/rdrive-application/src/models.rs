@@ -1350,11 +1350,17 @@ pub struct MediaMapCluster {
 }
 
 #[derive(Debug, Clone)]
-pub struct MediaMapPoint {
-    pub asset_id: String,
+pub struct MediaMapBucket {
+    pub row: i64,
+    pub col: i64,
+    pub count: usize,
     pub latitude: f64,
     pub longitude: f64,
-    pub captured_at: DateTime<Utc>,
+    pub min_latitude: f64,
+    pub max_latitude: f64,
+    pub min_longitude: f64,
+    pub max_longitude: f64,
+    pub cover_id: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

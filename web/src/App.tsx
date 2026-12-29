@@ -264,7 +264,7 @@ function WorkbenchApp() {
               </span>
               <span className="text-[18px] font-semibold tracking-[-0.02em]">RDrive</span>
               <Badge variant="secondary" className="h-4 px-1.5 text-[10px] text-muted-foreground">
-                v0.2
+                v0.4
               </Badge>
             </div>
             <IconAction label={t('app.closeNavigation')} className="lg:hidden" onClick={() => setSidebarOpen(false)}>

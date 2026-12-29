@@ -238,42 +238,55 @@ impl SqliteStore {
         owner_id: &str,
         ids: &[String],
     ) -> Result<HashMap<String, MediaAsset>, AppError> {
-        if ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let mut query = QueryBuilder::<Sqlite>::new("SELECT ");
-        query.push(MEDIA_SELECT_COLUMNS);
-        push_visible_media(&mut query, owner_id, false);
-        query.push(" AND m.id IN (");
-        let mut separated = query.separated(", ");
-        for id in ids {
-            separated.push_bind(id);
-        }
-        separated.push_unseparated(")");
-        let rows = query
-            .build()
-            .fetch_all(&self.pool)
-            .await
-            .map_err(database_error)?;
-        let mut assets = HashMap::with_capacity(rows.len());
-        for row in &rows {
-            let asset = row_to_media(row).map_err(database_error)?;
-            assets.insert(asset.id.clone(), asset);
+        let mut assets = HashMap::with_capacity(ids.len());
+        for ids in ids.chunks(900) {
+            let mut query = QueryBuilder::<Sqlite>::new("SELECT ");
+            query.push(MEDIA_SELECT_COLUMNS);
+            push_visible_media(&mut query, owner_id, false);
+            query.push(" AND m.id IN (");
+            let mut separated = query.separated(", ");
+            for id in ids {
+                separated.push_bind(id);
+            }
+            separated.push_unseparated(")");
+            let rows = query
+                .build()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(database_error)?;
+
+            for row in &rows {
+                let asset = row_to_media(row).map_err(database_error)?;
+                assets.insert(asset.id.clone(), asset);
+            }
         }
         Ok(assets)
     }
 
-    pub(super) async fn media_map_points(
+    pub(super) async fn media_map_buckets(
         &self,
         owner_id: &str,
+        cell: f64,
         bbox: Option<(f64, f64, f64, f64)>,
-    ) -> Result<Vec<rdrive_application::MediaMapPoint>, AppError> {
+    ) -> Result<Vec<rdrive_application::MediaMapBucket>, AppError> {
         let mut query = QueryBuilder::<Sqlite>::new(
-            "SELECT m.id, m.capture_time, m.created_at,
+            "WITH points AS MATERIALIZED (SELECT m.id, COALESCE(m.capture_time, m.created_at) AS taken,
                     CAST(json_extract(md.metadata_json, '$.latitude') AS REAL) AS latitude,
                     CAST(json_extract(md.metadata_json, '$.longitude') AS REAL) AS longitude",
         );
-        push_visible_media(&mut query, owner_id, false);
+        query
+            .push(
+                " FROM media_assets m
+              JOIN media_metadata md ON md.asset_id = m.id
+              WHERE m.owner_id = ",
+            )
+            .push_bind(owner_id);
+        query.push(" AND m.archived = 0
+              AND EXISTS (SELECT 1 FROM files f WHERE f.id = m.file_id AND f.space = 'default')
+              AND EXISTS (SELECT 1 FROM ordinary_nodes n WHERE n.file_id = m.file_id
+                  AND n.owner_id = m.owner_id AND n.space = 'default' AND n.in_trash = 0 AND n.kind = 'file')
+              AND NOT EXISTS (SELECT 1 FROM media_assets live WHERE live.owner_id = m.owner_id
+                  AND live.motion_file_id = m.file_id AND live.subtype IN ('live_photo', 'motion_photo'))");
         query.push(
             " AND md.status = 'ready' \
               AND json_type(md.metadata_json, '$.latitude') IN ('integer', 'real') \
@@ -294,29 +307,51 @@ impl SqliteStore {
                 .push(" AND ")
                 .push_bind(max_lat);
         }
-        let rows = query
+        query
+            .push(
+                "), grid AS (
+                SELECT *, CAST((latitude + 90.0) / ",
+            )
+            .push_bind(cell)
+            .push(" AS INTEGER) AS lat_cell, CAST((longitude + 180.0) / ")
+            .push_bind(cell)
+            .push(
+                " AS INTEGER) AS lon_cell FROM points
+            ), ranked AS (
+                SELECT *, ROW_NUMBER() OVER (
+                    PARTITION BY lat_cell, lon_cell
+                    ORDER BY taken DESC, id DESC
+                ) AS ranking FROM grid
+            )
+            SELECT lat_cell, lon_cell, COUNT(*) AS total,
+                   AVG(latitude) AS latitude, AVG(longitude) AS longitude,
+                   MIN(latitude) AS min_latitude, MAX(latitude) AS max_latitude,
+                   MIN(longitude) AS min_longitude, MAX(longitude) AS max_longitude,
+                   MAX(CASE WHEN ranking = 1 THEN id END) AS cover_id
+            FROM ranked GROUP BY lat_cell, lon_cell",
+            );
+        query
             .build()
             .fetch_all(&self.pool)
             .await
-            .map_err(database_error)?;
-        let mut points = Vec::with_capacity(rows.len());
-        for row in rows {
-            let latitude: f64 = row.try_get("latitude").map_err(database_error)?;
-            let longitude: f64 = row.try_get("longitude").map_err(database_error)?;
-            if !latitude.is_finite() || !longitude.is_finite() {
-                continue;
-            }
-            let capture_time: Option<DateTime<Utc>> =
-                row.try_get("capture_time").map_err(database_error)?;
-            let created_at: DateTime<Utc> = row.try_get("created_at").map_err(database_error)?;
-            points.push(rdrive_application::MediaMapPoint {
-                asset_id: row.try_get("id").map_err(database_error)?,
-                latitude,
-                longitude,
-                captured_at: capture_time.unwrap_or(created_at),
-            });
-        }
-        Ok(points)
+            .map_err(database_error)?
+            .iter()
+            .map(|row| {
+                Ok(rdrive_application::MediaMapBucket {
+                    row: row.try_get("lat_cell")?,
+                    col: row.try_get("lon_cell")?,
+                    count: row.try_get::<i64, _>("total")? as usize,
+                    latitude: row.try_get("latitude")?,
+                    longitude: row.try_get("longitude")?,
+                    min_latitude: row.try_get("min_latitude")?,
+                    max_latitude: row.try_get("max_latitude")?,
+                    min_longitude: row.try_get("min_longitude")?,
+                    max_longitude: row.try_get("max_longitude")?,
+                    cover_id: row.try_get("cover_id")?,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .map_err(database_error)
     }
 
     pub(super) async fn timeline_buckets(

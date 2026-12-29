@@ -136,10 +136,11 @@ export function BackupCard({ notify }: BackupCardProps) {
     try {
       const next = await api.put<BackupStatus>('/admin/maintenance/backups/settings', {
         ...settings,
-        s3: settings.s3 ? { ...settings.s3, secret_key: secretKey } : null,
+        s3: settings.destination === 's3' && settings.s3 ? { ...settings.s3, secret_key: secretKey } : null,
       })
       applyStatus(next)
-      notify(t('backup.settingsSaved'))
+      if (next.scan_error) notify(t('backup.scanFailed'), 'error')
+      else notify(t('backup.settingsSaved'))
     } catch (cause) {
       notify(errorMessage(cause), 'error')
     } finally {
@@ -493,7 +494,7 @@ export function BackupCard({ notify }: BackupCardProps) {
                   )
                 })}
               </div>
-            ) : (
+            ) : status?.scan_error ? null : (
               <div className="rounded-xl border border-dashed p-6 text-center text-sm text-muted-foreground">
                 {t('backup.empty')}
               </div>

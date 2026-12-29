@@ -351,6 +351,10 @@ async fn rewrite_database(
                  value = excluded.value,
                  updated_at = excluded.updated_at",
         )
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        sqlx::query("DELETE FROM app_settings WHERE key IN ('backup_settings', 'backup_state')")
             .execute(&mut *tx)
             .await
             .map_err(database_error)?;

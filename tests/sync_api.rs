@@ -630,6 +630,18 @@ async fn protocol_two_snapshot_references_and_device_reconcile_over_http() {
     )
     .await;
     let snapshot_id = page["snapshot_id"].as_str().unwrap();
+    let parallel = json(
+        request(
+            &app,
+            Method::GET,
+            "/api/v1/devices/sync/bootstrap?protocol=2&limit=1",
+            Some(device_token),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_ne!(parallel["snapshot_id"], page["snapshot_id"]);
     assert_eq!(page["nodes"].as_array().unwrap().len(), 1);
     assert_eq!(page["has_more"], true);
     let cursor = page["next_cursor"].as_str().unwrap();

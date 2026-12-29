@@ -445,6 +445,7 @@ impl DriveService {
         }
         match settings.destination {
             crate::models::BackupDestination::Local => {
+                settings.s3 = self.store.backup_settings().await?.s3;
                 settings.local_directory = settings.local_directory.and_then(|directory| {
                     let directory = directory.trim().to_string();
                     (!directory.is_empty()).then_some(directory)
@@ -534,6 +535,9 @@ impl DriveService {
     }
 
     pub async fn run_due_backup(&self) -> Result<bool, AppError> {
+        let Ok(_guard) = self.backup_lock.try_lock() else {
+            return Ok(false);
+        };
         let settings = self.store.backup_settings().await?;
         if !settings.enabled {
             return Ok(false);
@@ -545,9 +549,6 @@ impl DriveService {
         }) {
             return Ok(false);
         }
-        let Ok(_guard) = self.backup_lock.try_lock() else {
-            return Ok(false);
-        };
         self.create_backup_inner().await?;
         Ok(true)
     }
@@ -589,7 +590,7 @@ impl DriveService {
         tokio::fs::create_dir_all(&working_directory)
             .await
             .map_err(|error| AppError::Internal(format!("创建备份目录失败: {error}")))?;
-        restrict_backup_permissions(&working_directory, true).await?;
+
         let uuid = Uuid::now_v7().simple().to_string();
         let id = format!(
             "{}-{}",
@@ -754,13 +755,15 @@ impl DriveService {
                 for file in files {
                     if let Some((id, remainder)) = file.key.split_once('/')
                         && remainder == "manifest.json"
-                        && !id.starts_with('.')
+                        && validate_backup_id(id).is_ok()
                     {
                         ids.insert(id.to_string());
                     }
                 }
                 for id in ids {
-                    if let Ok(manifest) = read_remote_backup_manifest(storage, &id).await {
+                    if let Ok(manifest) = read_remote_backup_manifest(storage, &id).await
+                        && manifest.id == id
+                    {
                         backups.push(crate::models::BackupSummary::from(&manifest));
                     }
                 }
@@ -787,7 +790,10 @@ impl DriveService {
             {
                 continue;
             }
-            if let Ok(manifest) = read_backup_manifest(&entry.path()).await {
+            if let Ok(manifest) = read_backup_manifest(&entry.path()).await
+                && validate_backup_id(&manifest.id).is_ok()
+                && entry.file_name() == manifest.id.as_str()
+            {
                 backups.push(crate::models::BackupSummary::from(&manifest));
             }
         }
@@ -810,6 +816,9 @@ impl DriveService {
             return Ok(());
         }
         for backup in backups.into_iter().skip(keep) {
+            if backup.id == newest_id {
+                continue;
+            }
             match &target {
                 BackupTarget::Local(directory) => {
                     let path = safe_join(directory, &backup.id)?;

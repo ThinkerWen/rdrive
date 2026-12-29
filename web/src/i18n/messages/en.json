@@ -950,6 +950,7 @@
   "backup.verificationFailed": "Verification failed",
   "backup.objectCount": "{0} objects",
   "backup.verify": "Verify",
+  "backup.scanFailed": "Settings saved. Check the destination and permissions to load the backup list.",
   "backup.empty": "No backups yet",
   "backup.restoreNote": "Restore runs offline into a separate data directory with rdrive-admin restore-bundle or restore-remote-bundle."
 }

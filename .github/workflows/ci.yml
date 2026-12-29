@@ -18,6 +18,15 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
+      - run: python3 -m pip install PyYAML jsonschema
+      - name: Validate live HTTP responses against OpenAPI
+        run: |
+          cargo build --bin rdrive --locked
+          RDRIVE_DATA_DIR="$(mktemp -d)" RDRIVE_BIND=127.0.0.1:19089 target/debug/rdrive &
+          server=$!
+          trap 'kill "$server"' EXIT
+          python3 tests/check_api_contract.py http://127.0.0.1:19089
+
   web:
     runs-on: ubuntu-latest
     steps:
@@ -31,6 +40,8 @@ jobs:
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
+        working-directory: web
+      - run: pnpm check:i18n
         working-directory: web
       - run: pnpm build
         working-directory: web

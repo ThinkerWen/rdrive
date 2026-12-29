@@ -272,7 +272,17 @@ async fn backup_bundle_verifies_restores_and_rebuilds_media_indexes() {
         .await
         .unwrap();
     let first = service.create_backup().await.unwrap();
+    let unrelated = directory.path().join("backups/unrelated");
+    std::fs::create_dir(&unrelated).unwrap();
+    let original = directory.path().join("backups").join(&first.id);
+    std::fs::copy(
+        original.join("manifest.json"),
+        unrelated.join("manifest.json"),
+    )
+    .unwrap();
+    assert_eq!(service.backup_status().await.unwrap().backups.len(), 1);
     let second = service.create_backup().await.unwrap();
+    assert!(unrelated.join("manifest.json").exists());
     let remaining_pins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM backup_object_pins")
         .fetch_one(_store.pool())
         .await
@@ -309,6 +319,13 @@ async fn backup_bundle_verifies_restores_and_rebuilds_media_indexes() {
                 .fetch_one(&mut connection)
                 .await
                 .unwrap();
+        let old_settings: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM app_settings WHERE key IN ('backup_settings', 'backup_state')",
+        )
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+        assert_eq!(old_settings, 0);
         let queue_tables: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='storage_gc_queue'",
         )
@@ -422,6 +439,26 @@ async fn remote_backup_uses_selected_s3_destination_and_verifies() {
     assert_eq!(status.settings.destination, BackupDestination::S3);
     assert_eq!(status.directory, "s3://backup-bucket/rdrive-backups");
     assert!(status.settings.s3.as_ref().unwrap().secret_key_configured);
+    let local = service
+        .update_backup_settings(BackupSettings::default())
+        .await
+        .unwrap();
+    assert!(local.settings.s3.unwrap().secret_key_configured);
+    service
+        .update_backup_settings(BackupSettings {
+            destination: BackupDestination::S3,
+            s3: Some(BackupRemoteSettings {
+                endpoint: status.settings.s3.as_ref().unwrap().endpoint.clone(),
+                region: "us-east-1".into(),
+                bucket: "backup-bucket".into(),
+                prefix: "rdrive-backups".into(),
+                access_key: status.settings.s3.unwrap().access_key,
+                secret_key: String::new(),
+            }),
+            ..BackupSettings::default()
+        })
+        .await
+        .unwrap();
 
     let backup = service.create_backup().await.unwrap();
     let remote_bundle = remote.join("rdrive-backups").join(&backup.id);
@@ -676,6 +713,32 @@ async fn media_rebuild_marks_derivatives_for_gc_and_requeues_processing() {
             &upload.id,
             UploadConflictPolicy::Strict,
         )
+        .await
+        .unwrap();
+    let photo: String = sqlx::query_scalar("SELECT id FROM nodes WHERE name = 'photo.png'")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    service
+        .trash_nodes(
+            &auth.user.id,
+            NodeSpace::Default,
+            std::slice::from_ref(&photo),
+        )
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        assert_eq!(service.process_pending_media(8).await.unwrap(), 0);
+    }
+    let cancelled: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs WHERE kind = 'media_process' AND state = 'cancelled'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert!(cancelled <= 1);
+    service
+        .restore_nodes(&auth.user.id, NodeSpace::Default, &[photo])
         .await
         .unwrap();
     let asset_id: String = sqlx::query_scalar("SELECT id FROM media_assets WHERE owner_id = ?")

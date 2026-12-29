@@ -374,16 +374,30 @@ impl SqliteStore {
                 .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map_err(database_error)?;
-            sqlx::query(
-                "DELETE FROM sync_snapshots
-                 WHERE device_id = ? AND high_water < ? AND id <> ?",
+            let floor: i64 = sqlx::query_scalar(
+                "SELECT min_retained_seq FROM sync_sequences WHERE owner_id = ?",
+            )
+            .bind(owner_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(database_error)?
+            .unwrap_or(0);
+            let active: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM devices WHERE id = ? AND owner_id = ? AND status = 'active')",
             )
             .bind(device_id)
-            .bind(high_water)
-            .bind(&snapshot_id)
-            .execute(&mut *tx)
+            .bind(owner_id)
+            .fetch_one(&mut *tx)
             .await
             .map_err(database_error)?;
+            if !active {
+                return Err(AppError::Unauthorized);
+            }
+            if high_water < floor {
+                return Err(AppError::ResyncRequired(
+                    "生成快照期间同步游标已过期".into(),
+                ));
+            }
             sqlx::query(
                 "INSERT INTO sync_snapshots(id, device_id, high_water, expires_at)
                  VALUES (?, ?, ?, ?)",
@@ -395,6 +409,26 @@ impl SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(database_error)?;
+            sqlx::query(
+                "DELETE FROM sync_snapshots WHERE device_id = ? AND id NOT IN (
+                     SELECT id FROM sync_snapshots WHERE device_id = ?
+                     ORDER BY high_water DESC, id DESC LIMIT 2
+                 )",
+            )
+            .bind(device_id)
+            .bind(device_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+            if sqlx::query_scalar::<_, i64>("SELECT 1 FROM sync_snapshots WHERE id = ?")
+                .bind(&snapshot_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(database_error)?
+                .is_none()
+            {
+                return Err(AppError::ResyncRequired("设备已有更新的同步快照".into()));
+            }
             const BATCH_SIZE: usize = 200;
             for (batch, chunk) in items.chunks(BATCH_SIZE).enumerate() {
                 let mut insert = QueryBuilder::<Sqlite>::new(

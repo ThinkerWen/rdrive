@@ -10,7 +10,7 @@
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.89%2B-000000?logo=rust&logoColor=white" alt="Rust"></a>
   <a href="https://react.dev/"><img src="https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=white" alt="React"></a>
   <a href="./Dockerfile"><img src="https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white" alt="Docker"></a>
-  <a href="./Cargo.toml"><img src="https://img.shields.io/badge/version-0.2.0-blue" alt="Version"></a>
+  <a href="./Cargo.toml"><img src="https://img.shields.io/badge/version-0.4.0-blue" alt="Version"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License"></a>
 </p>
 
@@ -142,19 +142,19 @@ Web「设置 → 站点与上传」可修改浏览器标签标题、默认分片
 Docker 单独运行示例：
 
 ```bash
-docker build -t rdrive:0.2.0 .
+docker build -t rdrive:0.4.0 .
 docker run -d --name rdrive \
   --restart unless-stopped \
   -p 2778:2778 \
   -v rdrive-data:/data \
-  rdrive:0.2.0
+  rdrive:0.4.0
 
 # 可选：周期维护进程
 docker run -d --name rdrive-worker \
   --no-healthcheck \
   --restart unless-stopped \
   -v rdrive-data:/data \
-  rdrive:0.2.0 rdrive-worker
+  rdrive:0.4.0 rdrive-worker
 ```
 
 容器默认以 UID/GID `10001` 运行；使用宿主机目录挂载数据时，需要先执行 `chown -R 10001:10001 ./data`。
@@ -176,6 +176,13 @@ RDRIVE_S3_SECRET_KEY=minioadmin
 使用前需要先创建 Bucket，并授予该前缀下的 `PutObject`、`GetObject`、`DeleteObject` 与分片上传权限，rdrive 不会自动创建 Bucket。上传分片先写入本地暂存目录，完成时经服务端流式写入 S3；读取时由服务端按 Range 流式返回。Secret Key 保存在本地 SQLite 中，请像保护数据库文件一样保护其文件权限。
 
 本地与 S3 之间切换不会在保存设置时自动迁移已有对象：旧对象仍按数据库中记录的 `storage_id` 从原后端读取，新对象写入当前默认后端。在“设置 → 存储运维”中可以复制并校验全部已有对象，再原子切换数据库定位；旧副本保留 24 小时后由维护任务回收。已有 S3 对象后暂不允许更换 Endpoint、Bucket 或 Prefix，避免旧对象失去关联。
+
+## v0.4.0 发布记录
+
+- 增加批量整理、目录上传、ZIP 下载、最近访问、收藏、搜索和历史版本。历史版本最多保留 7 个、最长 7 天，回收站默认保留 7 天。
+- 增加相册整理、分享收集、会话管理、存储检查与后台迁移、定时备份和隔离恢复。升级前请保留数据库和对象的独立副本。
+- Compose 中 Web 服务负责定时备份，Worker 负责周期清理。独立启动服务时默认由 Web 执行清理。仅在独立 Worker 运行时为 Web 设置 `RDRIVE_EXTERNAL_MAINTENANCE=true`。
+- 同步操作结果保留 30 天。超过窗口的待确认操作应先核对服务端状态再重试。
 
 ## 存储运维与灾难恢复
 
@@ -214,6 +221,8 @@ rdrive-admin restore-remote-bundle \
   20261231T020000Z-1a2b3c4d \
   /srv/rdrive-restored
 ```
+
+恢复实例默认使用本地存储，并清除原备份目标与定时设置。请在恢复实例中重新配置备份。数据库快照可能包含存储访问凭据，应限制备份包读取权限。若源数据库丢失，可用独立保管的凭据下载整个备份 ID 目录，保留对象层级，然后使用本地校验和恢复命令。
 
 `verify-remote-bundle` / `restore-remote-bundle` 会从数据库中读取已保存的远程备份配置并下载对应备份包，适合异地灾备演练；如果线上配置改过密钥，请确保当前数据库中的配置仍能访问旧备份。S3 存储模式中的对象也会通过已配置凭据下载到备份包，因此本地备份目录需要放在独立磁盘，远程备份应使用与在线对象 Bucket 不同的 Bucket 或 Prefix；仅保存对象键或同一存储桶的快照不能应对 Bucket 丢失。备份目录和文件在 Unix 上分别限制为 `0700` 与 `0600`。
 

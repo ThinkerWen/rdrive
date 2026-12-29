@@ -130,80 +130,23 @@ impl DriveService {
         zoom: u8,
         bbox: Option<(f64, f64, f64, f64)>,
     ) -> Result<Vec<MediaMapCluster>, AppError> {
-        let points = self.store.media_map_points(owner_id, bbox).await?;
-        let zoom = zoom.clamp(0, 20);
+        let zoom = zoom.min(20);
         let cell = 360.0 / 2f64.powi(i32::from(zoom) + 2);
-        struct GeoBucket {
-            count: usize,
-            sum_latitude: f64,
-            sum_longitude: f64,
-            min_latitude: f64,
-            max_latitude: f64,
-            min_longitude: f64,
-            max_longitude: f64,
-            cover_id: String,
-            cover_time: DateTime<Utc>,
-        }
-        let mut buckets: HashMap<(i64, i64), GeoBucket> = HashMap::new();
-        for point in points {
-            let (latitude, longitude) = (point.latitude, point.longitude);
-            if !latitude.is_finite()
-                || !longitude.is_finite()
-                || latitude.abs() > 90.0
-                || longitude.abs() > 180.0
-                || (latitude == 0.0 && longitude == 0.0)
-            {
-                continue;
-            }
-            let key = (
-                ((latitude + 90.0) / cell).floor() as i64,
-                ((longitude + 180.0) / cell).floor() as i64,
-            );
-            match buckets.entry(key) {
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(GeoBucket {
-                        count: 1,
-                        sum_latitude: latitude,
-                        sum_longitude: longitude,
-                        min_latitude: latitude,
-                        max_latitude: latitude,
-                        min_longitude: longitude,
-                        max_longitude: longitude,
-                        cover_id: point.asset_id,
-                        cover_time: point.captured_at,
-                    });
-                }
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    let bucket = entry.get_mut();
-                    bucket.count += 1;
-                    bucket.sum_latitude += latitude;
-                    bucket.sum_longitude += longitude;
-                    bucket.min_latitude = bucket.min_latitude.min(latitude);
-                    bucket.max_latitude = bucket.max_latitude.max(latitude);
-                    bucket.min_longitude = bucket.min_longitude.min(longitude);
-                    bucket.max_longitude = bucket.max_longitude.max(longitude);
-                    if (point.captured_at, &point.asset_id) > (bucket.cover_time, &bucket.cover_id)
-                    {
-                        bucket.cover_id = point.asset_id;
-                        bucket.cover_time = point.captured_at;
-                    }
-                }
-            }
-        }
-        let cover_ids: Vec<String> = buckets
-            .values()
+        let buckets = self.store.media_map_buckets(owner_id, cell, bbox).await?;
+        let cover_ids: Vec<_> = buckets
+            .iter()
             .map(|bucket| bucket.cover_id.clone())
             .collect();
         let mut covers = self.store.media_by_ids(owner_id, &cover_ids).await?;
         let mut clusters = Vec::with_capacity(buckets.len());
-        for ((row, col), bucket) in buckets {
+        for bucket in buckets {
             let Some(cover) = covers.remove(&bucket.cover_id) else {
                 continue;
             };
             clusters.push(MediaMapCluster {
-                id: format!("{row}:{col}"),
-                latitude: bucket.sum_latitude / bucket.count as f64,
-                longitude: bucket.sum_longitude / bucket.count as f64,
+                id: format!("{}:{}", bucket.row, bucket.col),
+                latitude: bucket.latitude,
+                longitude: bucket.longitude,
                 count: bucket.count,
                 min_latitude: bucket.min_latitude,
                 min_longitude: bucket.min_longitude,

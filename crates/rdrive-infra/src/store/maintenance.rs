@@ -128,9 +128,11 @@ impl SqliteStore {
             .map_err(database_error)?
             .rows_affected();
         report.removed_sync_mutations = sqlx::query(
-            "DELETE FROM sync_mutations
-             WHERE created_at < ?
-                OR device_id IN (SELECT id FROM devices WHERE status <> 'active')",
+            "DELETE FROM sync_mutations WHERE rowid IN (
+                 SELECT rowid FROM sync_mutations
+                 WHERE created_at < ? OR device_id IN (SELECT id FROM devices WHERE status <> 'active')
+                 LIMIT 5000
+             )",
         )
         .bind(now - chrono::Duration::days(SYNC_MUTATION_RETENTION_DAYS))
         .execute(&mut *tx)

@@ -52,30 +52,32 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     });
-    let cleanup_service = Arc::clone(&app.service);
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(600));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            match cleanup_service.cleanup().await {
-                Ok(report)
-                    if report.purged_trash_nodes > 0
-                        || report.removed_blobs > 0
-                        || report.expired_migration_copies > 0 =>
-                {
-                    tracing::info!(
-                        purged_trash_nodes = report.purged_trash_nodes,
-                        removed_blobs = report.removed_blobs,
-                        expired_migration_copies = report.expired_migration_copies,
-                        "后台维护清理完成"
-                    );
+    if std::env::var("RDRIVE_EXTERNAL_MAINTENANCE").as_deref() != Ok("true") {
+        let cleanup_service = Arc::clone(&app.service);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(600));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                match cleanup_service.cleanup().await {
+                    Ok(report)
+                        if report.purged_trash_nodes > 0
+                            || report.removed_blobs > 0
+                            || report.expired_migration_copies > 0 =>
+                    {
+                        tracing::info!(
+                            purged_trash_nodes = report.purged_trash_nodes,
+                            removed_blobs = report.removed_blobs,
+                            expired_migration_copies = report.expired_migration_copies,
+                            "后台维护清理完成"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(%error, "后台维护清理失败"),
                 }
-                Ok(_) => {}
-                Err(error) => tracing::warn!(%error, "后台维护清理失败"),
             }
-        }
-    });
+        });
+    }
     tracing::info!(%bind, web_dir = %app.config.web_dir.display(), "rdrive 已启动");
     axum::serve(listener, app.router)
         .with_graceful_shutdown(rdrive::shutdown_signal())

@@ -182,6 +182,13 @@ async fn enqueue_pending_media_jobs(
                 5
          FROM media_assets m
          WHERE m.processing_status = 'pending'
+           AND EXISTS (
+               SELECT 1 FROM ordinary_nodes n
+               JOIN files f ON f.id = n.file_id
+               WHERE n.file_id = m.file_id AND n.owner_id = m.owner_id
+                 AND f.space = 'default' AND n.space = 'default'
+                 AND n.in_trash = 0 AND n.kind = 'file' AND n.current_version_id IS NOT NULL
+           )
            AND NOT EXISTS (
                SELECT 1 FROM jobs j
                WHERE j.kind = 'media_process'
@@ -1204,12 +1211,13 @@ impl DriveStore for SqliteStore {
         SqliteStore::list_media(self, owner_id, filter).await
     }
 
-    async fn media_map_points(
+    async fn media_map_buckets(
         &self,
         owner_id: &str,
+        cell: f64,
         bbox: Option<(f64, f64, f64, f64)>,
-    ) -> Result<Vec<rdrive_application::MediaMapPoint>, AppError> {
-        SqliteStore::media_map_points(self, owner_id, bbox).await
+    ) -> Result<Vec<rdrive_application::MediaMapBucket>, AppError> {
+        SqliteStore::media_map_buckets(self, owner_id, cell, bbox).await
     }
 
     async fn media_by_ids(

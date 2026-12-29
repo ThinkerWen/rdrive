@@ -408,7 +408,13 @@ impl SqliteStore {
             None => (None, None, None, None),
         };
         let rows = sqlx::query(
-            "SELECT * FROM (
+            "WITH RECURSIVE hidden(id) AS (
+                 SELECT id FROM nodes WHERE owner_id = ? AND space = ? AND kind = 'folder'
+                   AND substr(name, 1, 1) = '.'
+                 UNION
+                 SELECT child.id FROM hidden h JOIN nodes child ON child.parent_id = h.id
+             )
+             SELECT * FROM (
                  SELECT nodes.*,
                         CASE WHEN name_key = lower(?) THEN 0
                              WHEN name_key LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END AS search_rank,
@@ -417,17 +423,7 @@ impl SqliteStore {
                  WHERE owner_id = ? AND space = ? AND in_trash = 0
                    AND substr(name, 1, 1) <> '.'
                    AND name_key LIKE ? ESCAPE '\\'
-                   AND NOT EXISTS (
-                       WITH RECURSIVE ancestors(id, parent_id, name) AS (
-                           SELECT a0.id, a0.parent_id, a0.name FROM nodes a0
-                           WHERE a0.id = nodes.id
-                           UNION ALL
-                           SELECT p.id, p.parent_id, p.name FROM nodes p
-                           JOIN ancestors a ON p.id = a.parent_id
-                       )
-                       SELECT 1 FROM ancestors
-                       WHERE id <> nodes.id AND substr(name, 1, 1) = '.'
-                   )
+                   AND nodes.id NOT IN (SELECT id FROM hidden)
              )
              WHERE ? IS NULL
                 OR search_rank > ?
@@ -445,6 +441,8 @@ impl SqliteStore {
              ORDER BY search_rank, kind_rank, updated_at DESC, id
              LIMIT ?",
         )
+        .bind(owner_id)
+        .bind(space.as_str())
         .bind(query)
         .bind(&prefix)
         .bind(owner_id)
