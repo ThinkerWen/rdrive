@@ -242,6 +242,12 @@ pub trait DriveStore: Send + Sync {
         page: Option<&crate::DirectoryPage>,
     ) -> Result<Vec<Node>, AppError>;
     async fn list_all_nodes(&self, owner_id: &str) -> Result<Vec<Node>, AppError>;
+    async fn list_subtree_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+    ) -> Result<Vec<Node>, AppError>;
     async fn get_node(
         &self,
         owner_id: &str,
@@ -264,6 +270,15 @@ pub trait DriveStore: Send + Sync {
         node_id: &str,
         name: Option<&str>,
         parent_id: Option<Option<&str>>,
+        now: DateTime<Utc>,
+    ) -> Result<Node, AppError>;
+
+    async fn copy_node(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        parent_id: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<Node, AppError>;
 

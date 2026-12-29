@@ -9,6 +9,7 @@ import {
 } from '@/components/FileExplorer'
 import {
   Copy,
+  DownloadSimple,
   FolderOpen,
   FolderPlus,
   ListBullets,
@@ -57,6 +58,18 @@ interface FilesViewProps {
 }
 
 type FilesSort = 'name' | 'updated_at' | 'size'
+type TransferKind = 'copy' | 'move'
+
+interface BatchNodeResult {
+  source_id: string
+  success: boolean
+}
+
+interface WritableFileHandle {
+  createWritable: () => Promise<WritableStream<Uint8Array>>
+}
+
+type SaveFilePicker = (options: { suggestedName?: string }) => Promise<WritableFileHandle>
 
 const rootCrumb: Crumb = { id: null, name: 'files.mySpace' }
 
@@ -78,9 +91,13 @@ export function FilesView({ ownerId, folderId, onNavigateFolder, notify }: Files
   const [previewContent, setPreviewContent] = useState('')
   const [previewLoading, setPreviewLoading] = useState(false)
   const [previewError, setPreviewError] = useState('')
+  const [transferKind, setTransferKind] = useState<TransferKind | null>(null)
+  const [transferIds, setTransferIds] = useState<string[]>([])
+  const [destinationTrail, setDestinationTrail] = useState<Crumb[]>([rootCrumb])
   const [busy, setBusy] = useState(false)
   const [reload, setReload] = useState(0)
   const previewRequest = useRef(0)
+  const folderInputRef = useRef<HTMLInputElement>(null)
   const current = crumbs[crumbs.length - 1]
 
   useServerEvents(['node'], () => {
@@ -122,8 +139,20 @@ export function FilesView({ ownerId, folderId, onNavigateFolder, notify }: Files
     return () => { cancelled = true }
   }, [folderId, current.id, crumbs, notify, onNavigateFolder])
 
+  useEffect(() => {
+    folderInputRef.current?.setAttribute('webkitdirectory', '')
+  }, [])
+
   const directory = useDirectory(current.id === folderId ? '/nodes' : null, current.id, search, reload,
     (cause) => notify(errorMessage(cause), 'error'), sort)
+  const destination = destinationTrail[destinationTrail.length - 1]
+  const destinationDirectory = useDirectory(
+    transferKind ? '/nodes' : null,
+    destination.id,
+    '',
+    0,
+    (cause) => notify(errorMessage(cause), 'error'),
+  )
   const { items, loading } = directory
   const selection = useFileSelection(items)
   const uploader = useFileUploader({
@@ -231,6 +260,154 @@ export function FilesView({ ownerId, folderId, onNavigateFolder, notify }: Files
     }
   }
 
+  function beginTransfer(kind: TransferKind) {
+    if (!selection.selected.size) return
+    setTransferKind(kind)
+    setTransferIds([...selection.selected])
+    setDestinationTrail([rootCrumb])
+  }
+
+  function closeTransfer() {
+    if (busy) return
+    setTransferKind(null)
+    setTransferIds([])
+    setDestinationTrail([rootCrumb])
+  }
+
+  async function completeTransfer() {
+    if (!transferKind || !transferIds.length) return
+    setBusy(true)
+    try {
+      const response = await api.post<{ items: BatchNodeResult[] }>(
+        `/nodes/batch/${transferKind}`,
+        { ids: transferIds, parent_id: destination.id },
+      )
+      const succeeded = response.items.filter((item) => item.success).length
+      const failed = response.items.length - succeeded
+      selection.clear()
+      setReload((value) => value + 1)
+      setTransferKind(null)
+      setTransferIds([])
+      setDestinationTrail([rootCrumb])
+      if (failed) {
+        notify(t('files.batchTransferPartial', [succeeded, failed]), 'error')
+      } else {
+        notify(t(
+          transferKind === 'copy' ? 'files.itemsCopied' : 'files.itemsMoved',
+          [succeeded],
+        ))
+      }
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function uploadDirectory(files: File[]) {
+    if (!files.length) return
+    setBusy(true)
+    try {
+      const children = new Map<string, Node[]>()
+      const folders = new Map<string, string>()
+      const listChildren = async (parentId: string | null) => {
+        const key = parentId ?? ''
+        const cached = children.get(key)
+        if (cached) return cached
+        const query = parentId ? `?parent_id=${encodeURIComponent(parentId)}` : ''
+        const result = await api.get<{ items: Node[] }>(`/nodes${query}`)
+        children.set(key, result.items)
+        return result.items
+      }
+      const ensureFolder = async (parentId: string | null, name: string): Promise<string> => {
+        const key = `${parentId ?? ''}\u0000${name.toLocaleLowerCase()}`
+        const cached = folders.get(key)
+        if (cached) return cached
+        let node = (await listChildren(parentId)).find(
+          (item) => item.kind === 'folder' && item.name.toLocaleLowerCase() === name.toLocaleLowerCase(),
+        )
+        if (!node) {
+          node = await api.post<Node>('/nodes/folders', { parent_id: parentId, name })
+          children.delete(parentId ?? '')
+        }
+        folders.set(key, node.id)
+        return node.id
+      }
+      const groups = new Map<string | null, File[]>()
+      for (const file of files) {
+        const relative = (file.webkitRelativePath || file.name).split('/').filter(Boolean)
+        let parentId = current.id
+        for (const folder of relative.slice(0, -1)) {
+          parentId = await ensureFolder(parentId, folder)
+        }
+        const group = groups.get(parentId) ?? []
+        group.push(file)
+        groups.set(parentId, group)
+      }
+      for (const [parentId, group] of groups) {
+        await uploader.uploadFiles(group, { parentId })
+      }
+      notify(t('files.folderUploadFinished', [files.length]))
+      setReload((value) => value + 1)
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function downloadSelected() {
+    if (!selection.selected.size) return
+    const ids = [...selection.selected]
+    const selectedNodes = items.filter((node) => selection.selected.has(node.id))
+    const suggestedName = selectedNodes.length === 1
+      ? `${selectedNodes[0].name}.zip`
+      : 'RDrive-archive.zip'
+    const picker = (window as typeof window & { showSaveFilePicker?: SaveFilePicker })
+      .showSaveFilePicker
+    let handle: WritableFileHandle | null = null
+    if (picker) {
+      try {
+        handle = await picker({ suggestedName })
+      } catch (cause) {
+        if (cause instanceof DOMException && cause.name === 'AbortError') return
+        notify(errorMessage(cause), 'error')
+        return
+      }
+    }
+    setBusy(true)
+    try {
+      const response = await fetch('/api/v1/nodes/archive/download', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids }),
+      })
+      if (!response.ok) {
+        const payload = await response.json().catch(() => null)
+        throw new ApiError(
+          payload?.error?.message ?? t('files.unableToDownloadArchive'),
+          payload?.error?.code,
+          response.status,
+        )
+      }
+      if (handle && response.body) {
+        await response.body.pipeTo(await handle.createWritable())
+      } else {
+        const url = URL.createObjectURL(await response.blob())
+        const anchor = document.createElement('a')
+        anchor.href = url
+        anchor.download = suggestedName
+        anchor.click()
+        setTimeout(() => URL.revokeObjectURL(url), 1000)
+      }
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function rename() {
     if (!renameTarget || !renameValue.trim()) return
     setBusy(true)
@@ -330,15 +507,44 @@ export function FilesView({ ownerId, folderId, onNavigateFolder, notify }: Files
 
         <ToolbarActions>
           {selection.selected.size > 0 && (
-            <Button
-              variant="destructive"
-              size="sm"
-              onClick={() => void removeSelected()}
-              disabled={busy}
-            >
-              <Trash data-icon="inline-start" />
-              <span className="hidden sm:inline">{t('files.deleteSelected', [selection.selected.size])}</span>
-            </Button>
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void downloadSelected()}
+                disabled={busy}
+              >
+                <DownloadSimple data-icon="inline-start" />
+                <span className="hidden sm:inline">{t('files.download')}</span>
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => beginTransfer('copy')}
+                disabled={busy}
+              >
+                <Copy data-icon="inline-start" />
+                <span className="hidden sm:inline">{t('files.copy')}</span>
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => beginTransfer('move')}
+                disabled={busy}
+              >
+                <FolderOpen data-icon="inline-start" />
+                <span className="hidden sm:inline">{t('files.move')}</span>
+              </Button>
+              <Button
+                variant="destructive"
+                size="sm"
+                onClick={() => void removeSelected()}
+                disabled={busy}
+              >
+                <Trash data-icon="inline-start" />
+                <span className="hidden sm:inline">{t('files.deleteSelected', [selection.selected.size])}</span>
+              </Button>
+            </>
           )}
           <div className="relative flex items-center">
             <MagnifyingGlass
@@ -389,6 +595,18 @@ export function FilesView({ ownerId, folderId, onNavigateFolder, notify }: Files
             <FolderPlus data-icon="inline-start" />
             <span className="hidden md:inline">{t('files.newFolder')}</span>
           </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={busy}
+            onClick={() => {
+              if (folderInputRef.current) folderInputRef.current.value = ''
+              folderInputRef.current?.click()
+            }}
+          >
+            <FolderOpen data-icon="inline-start" />
+            <span className="hidden lg:inline">{t('files.uploadFolder')}</span>
+          </Button>
           <Button size="sm" onClick={() => uploader.openPicker()} {...uploadDrop}>
             <UploadSimple data-icon="inline-start" />
             <span className="hidden sm:inline">{t('files.uploadFiles')}</span>
@@ -433,6 +651,68 @@ export function FilesView({ ownerId, folderId, onNavigateFolder, notify }: Files
           />
         )}
       />
+
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(event) => {
+          const files = event.target.files ? Array.from(event.target.files) : []
+          void uploadDirectory(files)
+        }}
+      />
+
+      <Modal
+        open={Boolean(transferKind)}
+        title={t(transferKind === 'move' ? 'files.moveItems' : 'files.copyItems', [transferIds.length])}
+        description={t('files.chooseDestinationFolder')}
+        onClose={closeTransfer}
+        footer={(
+          <>
+            <Button variant="ghost" onClick={closeTransfer} disabled={busy}>
+              {[' ', t('files.cancel'), ' ']}</Button>
+            <Button onClick={() => void completeTransfer()} disabled={busy}>
+              {busy && <Spinner data-icon="inline-start" />}
+              {[' ', t(transferKind === 'move' ? 'files.moveHere' : 'files.copyHere'), ' ']}</Button>
+          </>
+        )}
+      >
+        <div className="flex min-h-60 flex-col gap-3">
+          <div className="flex items-center gap-2 rounded-lg bg-muted/55 px-3 py-2 text-sm">
+            {destinationTrail.length > 1 && (
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={t('files.parentFolder')}
+                onClick={() => setDestinationTrail((trail) => trail.slice(0, -1))}
+              >
+                <FolderOpen />
+              </Button>
+            )}
+            <span className="truncate">{destination.name}</span>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto rounded-lg border border-border/70">
+            {destinationDirectory.items.filter((node) => node.kind === 'folder').map((node) => (
+              <button
+                key={node.id}
+                type="button"
+                className="flex w-full items-center gap-2.5 border-b border-border/50 px-3 py-2.5 text-left text-sm last:border-b-0 hover:bg-muted/55"
+                onClick={() => setDestinationTrail((trail) => [...trail, { id: node.id, name: node.name }])}
+              >
+                <FolderOpen className="size-4 text-muted-foreground" />
+                <span className="truncate">{node.name}</span>
+              </button>
+            ))}
+            {!destinationDirectory.loading
+              && !destinationDirectory.items.some((node) => node.kind === 'folder') && (
+                <div className="grid min-h-36 place-items-center text-xs text-muted-foreground">
+                  {t('files.noFoldersHere')}
+                </div>
+              )}
+          </div>
+        </div>
+      </Modal>
 
       <Modal
         open={newFolderOpen}

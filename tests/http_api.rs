@@ -876,3 +876,148 @@ async fn upload_parts_requires_auth_and_isolates_spaces() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn batch_copy_endpoint_returns_item_results_and_preserves_names() {
+    let app = app().await;
+    let auth = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/initialize")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username":"batchowner","password":"correct-horse"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let session = json(auth).await;
+    let bearer = format!("Bearer {}", session["token"].as_str().unwrap());
+    let folder_response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/nodes/folders")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"name":"Album"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let folder = json(folder_response).await;
+    let folder_id = folder["id"].as_str().unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/nodes/batch/copy")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"ids":[folder_id], "parent_id":null}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json(response).await;
+    assert_eq!(body["items"][0]["source_id"], folder_id);
+    assert_eq!(body["items"][0]["success"], true);
+    assert_eq!(body["items"][0]["node"]["name"], "Album (copy 1)");
+}
+
+#[tokio::test]
+async fn archive_download_streams_a_valid_zip_with_directory_entries() {
+    let app = app().await;
+    let auth = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/initialize")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username":"archiveowner","password":"correct-horse"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let session = json(auth).await;
+    let bearer = format!("Bearer {}", session["token"].as_str().unwrap());
+    let root_response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/nodes/folders")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"name":"Album"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let root = json(root_response).await;
+    let root_id = root["id"].as_str().unwrap();
+    app.clone()
+        .oneshot(
+            Request::post("/api/v1/nodes/folders")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"name":"Empty","parent_id":root_id}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let document_response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/documents")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"parent_id":root_id, "name":"note.txt", "content":"hello archive"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(document_response.status(), StatusCode::OK);
+    let response = app
+        .oneshot(
+            Request::post("/api/v1/nodes/archive/download")
+                .header(header::AUTHORIZATION, &bearer)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"ids":[root_id]}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/zip");
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    #[allow(deprecated)]
+    let archive = async_zip::base::read::mem::ZipFileReader::new(bytes.to_vec())
+        .await
+        .unwrap();
+    let mut names = archive
+        .file()
+        .entries()
+        .iter()
+        .map(|entry| entry.filename().as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, vec!["Album/", "Album/Empty/", "Album/note.txt.md"]);
+    use futures_util::AsyncReadExt as _;
+    let note_index = archive
+        .file()
+        .entries()
+        .iter()
+        .position(|entry| entry.filename().as_str().unwrap() == "Album/note.txt.md")
+        .unwrap();
+    let mut note = archive.reader_with_entry(note_index).await.unwrap();
+    let mut content = Vec::new();
+    note.read_to_end(&mut content).await.unwrap();
+    assert_eq!(content, b"hello archive");
+}

@@ -1,4 +1,6 @@
 use crate::*;
+use futures_util::AsyncWriteExt as _;
+use tokio::io::AsyncReadExt as _;
 
 pub(crate) async fn list_nodes(
     State(state): State<HttpState>,
@@ -163,6 +165,128 @@ pub(crate) async fn batch_trash(
         .trash_nodes(&owner_id, NodeSpace::Default, &input.ids)
         .await?;
     Ok(Json(Items { items }))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct BatchNodeInput {
+    pub(crate) ids: Vec<String>,
+    pub(crate) parent_id: Option<String>,
+}
+
+pub(crate) async fn batch_copy_nodes(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<BatchNodeInput>,
+) -> ApiResult<Json<Value>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let items = state
+        .service
+        .batch_copy_nodes(
+            &owner_id,
+            NodeSpace::Default,
+            &input.ids,
+            input.parent_id.as_deref(),
+        )
+        .await?;
+    Ok(Json(json!({ "items": items })))
+}
+
+pub(crate) async fn batch_move_nodes(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<BatchNodeInput>,
+) -> ApiResult<Json<Value>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let items = state
+        .service
+        .batch_move_nodes(
+            &owner_id,
+            NodeSpace::Default,
+            &input.ids,
+            input.parent_id.as_deref(),
+        )
+        .await?;
+    Ok(Json(json!({ "items": items })))
+}
+
+pub(crate) async fn download_archive(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<IdsInput>,
+) -> ApiResult<Response> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let manifest = state
+        .service
+        .archive_manifest(&owner_id, NodeSpace::Default, &input.ids)
+        .await?;
+    let (writer, reader) = tokio::io::duplex(64 * 1024);
+    let service = std::sync::Arc::clone(&state.service);
+    let archive_owner = owner_id;
+    tokio::spawn(async move {
+        if let Err(error) = write_archive(service, archive_owner, manifest.entries, writer).await {
+            tracing::warn!(%error, "streaming ZIP download ended early");
+        }
+    });
+    let content_disposition =
+        HeaderValue::from_str(&content_disposition_value(true, &manifest.filename))
+            .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/zip")
+        .header(CACHE_CONTROL, "private, no-store")
+        .header(CONTENT_DISPOSITION, content_disposition)
+        .body(Body::from_stream(ReaderStream::new(reader)))
+        .map_err(|error| AppError::Internal(format!("无法构造压缩包响应: {error}")).into())
+}
+
+async fn write_archive(
+    service: std::sync::Arc<DriveService>,
+    owner_id: String,
+    entries: Vec<rdrive_application::ArchiveEntry>,
+    writer: tokio::io::DuplexStream,
+) -> Result<(), AppError> {
+    let mut archive = async_zip::base::write::ZipFileWriter::with_tokio(writer);
+    for entry in entries {
+        let filename = if entry.kind == NodeKind::Folder {
+            format!("{}/", entry.path)
+        } else {
+            entry.path
+        };
+        let options =
+            async_zip::ZipEntryBuilder::new(filename.into(), async_zip::Compression::Deflate);
+        let mut archived = archive
+            .write_entry_stream(options)
+            .await
+            .map_err(|error| AppError::Internal(format!("写入压缩包失败: {error}")))?;
+        if entry.kind == NodeKind::File {
+            let mut opened = service
+                .open_file(&owner_id, NodeSpace::Default, &entry.node_id, None)
+                .await?;
+            let mut buffer = vec![0u8; 64 * 1024];
+            loop {
+                let read =
+                    opened.reader.read(&mut buffer).await.map_err(|error| {
+                        AppError::Internal(format!("读取文件内容失败: {error}"))
+                    })?;
+                if read == 0 {
+                    break;
+                }
+                archived
+                    .write_all(&buffer[..read])
+                    .await
+                    .map_err(|error| AppError::Internal(format!("写入文件内容失败: {error}")))?;
+            }
+        }
+        archived
+            .close()
+            .await
+            .map_err(|error| AppError::Internal(format!("完成文件压缩失败: {error}")))?;
+    }
+    archive
+        .close()
+        .await
+        .map_err(|error| AppError::Internal(format!("完成压缩包失败: {error}")))?;
+    Ok(())
 }
 
 pub(crate) async fn list_trash(

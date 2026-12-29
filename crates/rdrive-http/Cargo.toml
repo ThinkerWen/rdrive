@@ -6,9 +6,10 @@ rust-version.workspace = true
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }
+async_zip = { version = "0.0.19", features = ["tokio", "deflate"] }
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
-futures-util = "0.3"
+futures-util = { version = "0.3", features = ["io"] }
 hex = "0.4"
 mime_guess = "2"
 rdrive-application = { path = "../rdrive-application" }

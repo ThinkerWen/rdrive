@@ -428,8 +428,8 @@ export function useFileUploader(options: FileUploaderOptions) {
     return 'stop' as const
   }
 
-  async function runNewFile(file: File, token: number) {
-    const { parentId, basePath: base = basePath, space: targetSpace = space } = optionsRef.current
+  async function runNewFile(file: File, token: number, parentId: string | null) {
+    const { basePath: base = basePath, space: targetSpace = space } = optionsRef.current
     const controller = new AbortController()
     try {
       setActive({ name: file.name, progress: 0 })
@@ -513,7 +513,10 @@ export function useFileUploader(options: FileUploaderOptions) {
     }
   }
 
-  async function uploadFiles(filesInput: FileList | File[] | null) {
+  async function uploadFiles(
+    filesInput: FileList | File[] | null,
+    batch?: { parentId: string | null },
+  ) {
     if (!filesInput?.length || !enabled || !ownerId) return
     const token = ++generation.current
     let changed = false
@@ -525,7 +528,11 @@ export function useFileUploader(options: FileUploaderOptions) {
           optionsRef.current.onError(file, new Error(invalid))
           continue
         }
-        const outcome = await runNewFile(file, token)
+        const outcome = await runNewFile(
+          file,
+          token,
+          batch ? batch.parentId : optionsRef.current.parentId,
+        )
         if (outcome === 'changed') changed = true
         if (outcome === 'stop' || outcome === 'failed') break
       }

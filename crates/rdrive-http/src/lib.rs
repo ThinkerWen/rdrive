@@ -65,6 +65,9 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
         .route("/auth/avatar", get(get_avatar).delete(delete_avatar))
         .route("/nodes", get(list_nodes).post(create_node))
         .route("/nodes/folders", post(create_folder))
+        .route("/nodes/archive/download", post(download_archive))
+        .route("/nodes/batch/copy", post(batch_copy_nodes))
+        .route("/nodes/batch/move", post(batch_move_nodes))
         .route("/nodes/batch/trash", post(batch_trash))
         .route(
             "/nodes/{id}",

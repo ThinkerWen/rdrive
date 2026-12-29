@@ -126,6 +126,39 @@ impl SqliteStore {
             .map_err(database_error)
     }
 
+    pub(crate) async fn list_subtree_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+    ) -> Result<Vec<Node>, AppError> {
+        let rows = sqlx::query(
+            "WITH RECURSIVE subtree(id, depth) AS (
+                SELECT id, 0 FROM nodes
+                WHERE id = ?1 AND owner_id = ?2 AND space = ?3 AND in_trash = 0
+                  AND substr(name, 1, 1) <> '.'
+                UNION ALL
+                SELECT n.id, s.depth + 1 FROM nodes n
+                JOIN subtree s ON n.parent_id = s.id
+                WHERE n.owner_id = ?2 AND n.space = ?3 AND n.in_trash = 0
+                  AND substr(n.name, 1, 1) <> '.'
+             )
+             SELECT n.* FROM nodes n JOIN subtree s ON n.id = s.id
+             ORDER BY s.depth, CASE n.kind WHEN 'folder' THEN 0 ELSE 1 END, n.name_key, n.id
+             LIMIT 10001",
+        )
+        .bind(node_id)
+        .bind(owner_id)
+        .bind(space.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(database_error)?;
+        rows.iter()
+            .map(row_to_node)
+            .collect::<Result<_, _>>()
+            .map_err(database_error)
+    }
+
     pub(crate) async fn get_node(
         &self,
         owner_id: &str,
@@ -194,6 +227,189 @@ impl SqliteStore {
         let updated = applied_node(result)?;
         tx.commit().await.map_err(database_error)?;
         Ok(updated)
+    }
+
+    pub(crate) async fn copy_node(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        parent_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Node, AppError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(database_error)?;
+        let source = node_in_tx(&mut tx, owner_id, node_id, false)
+            .await?
+            .ok_or_else(|| AppError::NotFound("节点不存在".to_string()))?;
+        if source.space != space {
+            return Err(AppError::NotFound("节点不存在".to_string()));
+        }
+        validate_parent(&mut tx, owner_id, parent_id, space).await?;
+        if source.kind == NodeKind::Folder
+            && let Some(parent_id) = parent_id
+        {
+            let nested: Option<i64> = sqlx::query_scalar(
+                "WITH RECURSIVE ancestors(id) AS (
+                    SELECT ?1
+                    UNION ALL
+                    SELECT n.parent_id FROM nodes n JOIN ancestors a ON n.id = a.id
+                    WHERE n.parent_id IS NOT NULL
+                 )
+                 SELECT 1 FROM ancestors WHERE id = ?2 LIMIT 1",
+            )
+            .bind(parent_id)
+            .bind(&source.id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(database_error)?;
+            if nested.is_some() {
+                return Err(AppError::BadRequest("不能复制到自身或子目录".to_string()));
+            }
+        }
+
+        let subtree: Vec<(String, i64)> = sqlx::query_as(
+            "WITH RECURSIVE subtree(id, depth) AS (
+                SELECT id, 0 FROM nodes
+                WHERE id = ?1 AND owner_id = ?2 AND space = ?3 AND in_trash = 0
+                UNION ALL
+                SELECT n.id, s.depth + 1 FROM nodes n
+                JOIN subtree s ON n.parent_id = s.id
+                WHERE n.owner_id = ?2 AND n.space = ?3 AND n.in_trash = 0
+             )
+             SELECT id, depth FROM subtree ORDER BY depth, id",
+        )
+        .bind(&source.id)
+        .bind(owner_id)
+        .bind(space.as_str())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(database_error)?;
+
+        let mut ids = std::collections::HashMap::new();
+        let mut new_root = None;
+        for (depth, (original_id, _)) in subtree.iter().enumerate() {
+            let original = node_in_tx(&mut tx, owner_id, original_id, false)
+                .await?
+                .ok_or_else(|| AppError::NotFound("节点不存在".to_string()))?;
+            let id = uuid::Uuid::now_v7().to_string();
+            ids.insert(original.id.clone(), id.clone());
+            let copied_parent = if depth == 0 {
+                parent_id.map(ToOwned::to_owned)
+            } else {
+                original
+                    .parent_id
+                    .as_deref()
+                    .and_then(|parent| ids.get(parent))
+                    .cloned()
+            };
+            let name = if depth == 0 {
+                next_copy_name(
+                    &mut tx,
+                    owner_id,
+                    space,
+                    parent_id,
+                    &original.name,
+                    original.kind == NodeKind::File,
+                )
+                .await?
+            } else {
+                original.name.clone()
+            };
+            let seq = next_seq(&mut tx, owner_id, now).await?;
+            let version_id = if original.kind == NodeKind::File {
+                let current_version = original
+                    .current_version_id
+                    .as_deref()
+                    .ok_or_else(|| AppError::Internal("文件缺少当前版本，无法复制".to_string()))?;
+                let blob_id: String = sqlx::query_scalar(
+                    "SELECT blob_id FROM node_versions WHERE id = ? AND node_id = ?",
+                )
+                .bind(current_version)
+                .bind(original_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(database_error)?
+                .ok_or_else(|| AppError::Internal("文件当前版本不存在，无法复制".to_string()))?;
+                let version_id = uuid::Uuid::now_v7().to_string();
+                sqlx::query("UPDATE blobs SET ref_count = ref_count + 1 WHERE id = ?")
+                    .bind(&blob_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(database_error)?;
+                Some((version_id, blob_id))
+            } else {
+                None
+            };
+            let node = Node {
+                id: id.clone(),
+                owner_id: owner_id.to_string(),
+                parent_id: copied_parent,
+                space,
+                name,
+                kind: original.kind,
+                size_bytes: original.size_bytes,
+                mime_type: original.mime_type,
+                current_version_id: version_id.as_ref().map(|(id, _)| id.clone()),
+                version: 1,
+                change_seq: seq,
+                in_trash: false,
+                created_at: now,
+                updated_at: now,
+            };
+            insert_node(&mut tx, &node, &name_key(&node.name)).await?;
+            if let Some((version_id, blob_id)) = version_id {
+                let file_id: Option<String> =
+                    sqlx::query_scalar("SELECT file_id FROM nodes WHERE id = ?")
+                        .bind(original_id)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(database_error)?;
+                let file_id = file_id
+                    .ok_or_else(|| AppError::Internal("文件缺少内容引用，无法复制".to_string()))?;
+                sqlx::query("UPDATE nodes SET file_id = ? WHERE id = ?")
+                    .bind(&file_id)
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(database_error)?;
+                sqlx::query(
+                    "INSERT INTO node_versions(id, node_id, version, blob_id, created_at)
+                     VALUES (?, ?, 1, ?, ?)",
+                )
+                .bind(&version_id)
+                .bind(&id)
+                .bind(&blob_id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(database_error)?;
+            }
+            record_change(
+                &mut tx,
+                owner_id,
+                seq,
+                node_entity_type(space),
+                &id,
+                "create",
+                1,
+                Some(&node),
+                now,
+            )
+            .await?;
+            if depth == 0 {
+                new_root = Some(id);
+            }
+        }
+        let root_id = new_root.ok_or_else(|| AppError::NotFound("节点不存在".to_string()))?;
+        let result = node_in_tx(&mut tx, owner_id, &root_id, false)
+            .await?
+            .ok_or_else(|| AppError::Internal("复制后的节点不存在".to_string()))?;
+        tx.commit().await.map_err(database_error)?;
+        Ok(result)
     }
 
     pub(crate) async fn trash_nodes(
@@ -649,4 +865,52 @@ impl SqliteStore {
         tx.commit().await.map_err(database_error)?;
         Ok(node)
     }
+}
+
+async fn next_copy_name(
+    tx: &mut Transaction<'_, Sqlite>,
+    owner_id: &str,
+    space: NodeSpace,
+    parent_id: Option<&str>,
+    original_name: &str,
+    is_file: bool,
+) -> Result<String, AppError> {
+    for copy_number in 1..=10_000 {
+        let candidate = copy_candidate(original_name, copy_number, is_file);
+        let exists: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM nodes
+             WHERE owner_id = ? AND space = ? AND parent_id IS ? AND name_key = ?
+               AND in_trash = 0 LIMIT 1",
+        )
+        .bind(owner_id)
+        .bind(space.as_str())
+        .bind(parent_id)
+        .bind(name_key(&candidate))
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(database_error)?;
+        if exists.is_none() {
+            return Ok(candidate);
+        }
+    }
+    Err(AppError::Conflict("无法生成可用的副本名称".to_string()))
+}
+
+fn copy_candidate(original_name: &str, copy_number: usize, is_file: bool) -> String {
+    let (stem, extension) = if is_file {
+        original_name
+            .rsplit_once('.')
+            .filter(|(stem, extension)| !stem.is_empty() && !extension.is_empty())
+            .map_or((original_name, None), |(stem, extension)| {
+                (stem, Some(extension))
+            })
+    } else {
+        (original_name, None)
+    };
+    let marker = format!(" (copy {copy_number})");
+    let extension_text = extension.map_or(String::new(), |value| format!(".{value}"));
+    let available =
+        255usize.saturating_sub(marker.chars().count() + extension_text.chars().count());
+    let trimmed_stem: String = stem.chars().take(available).collect();
+    format!("{trimmed_stem}{marker}{extension_text}")
 }

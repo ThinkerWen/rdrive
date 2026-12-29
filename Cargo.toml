@@ -29,9 +29,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
+async_zip = "0.0.19"
 bytes = "1"
 chrono = "0.4"
-futures-util = "0.3"
+futures-util = { version = "0.3", features = ["io"] }
 hex = "0.4"
 rdrive-domain = { path = "crates/rdrive-domain" }
 sha2 = "0.10"

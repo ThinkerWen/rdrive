@@ -361,6 +361,65 @@ paths:
             schema: { $ref: "#/components/schemas/Ids" }
       responses:
         "200": { description: 已处理 }
+  /nodes/batch/copy:
+    post:
+      tags: [files]
+      summary: 批量复制节点并复用已有内容
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BatchDestination" }
+      responses:
+        "200":
+          description: 按输入顺序逐项返回结果
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/BatchNodeResult" }
+  /nodes/archive/download:
+    post:
+      tags: [files]
+      summary: 将文件或目录树流式打包为 ZIP
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Ids" }
+      responses:
+        "200":
+          description: ZIP 压缩流，保留目录层级并排除隐藏文件
+          content:
+            application/zip:
+              schema: { type: string, format: binary }
+        "400": { description: 选择无效或超过 10000 项 }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /nodes/batch/move:
+    post:
+      tags: [files]
+      summary: 批量移动节点
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BatchDestination" }
+      responses:
+        "200":
+          description: 按输入顺序逐项返回结果
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/BatchNodeResult" }
   /trash:
     get:
       tags: [files]
@@ -2318,6 +2377,32 @@ components:
           type: array
           minItems: 1
           items: { type: string }
+    BatchDestination:
+      type: object
+      required: [ids]
+      properties:
+        ids:
+          type: array
+          minItems: 1
+          maxItems: 200
+          uniqueItems: true
+          items: { type: string }
+        parent_id: { type: [string, "null"], description: 目标文件夹；为空表示根目录 }
+    BatchNodeResult:
+      type: object
+      required: [source_id, success]
+      properties:
+        source_id: { type: string }
+        success: { type: boolean }
+        node: { oneOf: [{ $ref: "#/components/schemas/Node" }, { type: "null" }] }
+        error:
+          oneOf:
+            - type: object
+              required: [code, message]
+              properties:
+                code: { type: string }
+                message: { type: string }
+            - type: "null"
     UploadSession:
       type: object
       required: [id, owner_id, space, name, size_bytes, mime_type, chunk_size, part_count, state, reserved_bytes, expires_at]

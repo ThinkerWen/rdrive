@@ -1796,3 +1796,193 @@ async fn dedup_never_crosses_private_and_default_spaces() {
         Some(public.id.as_str())
     );
 }
+
+#[tokio::test]
+async fn batch_copy_reuses_content_and_move_reports_item_conflicts() {
+    let (service, directory) = test_service(10_000).await;
+    let auth = service
+        .initialize_owner(InitializeOwner {
+            username: "owner".to_string(),
+            password: "correct-horse".to_string(),
+        })
+        .await
+        .unwrap();
+    let owner = auth.user.id.as_str();
+    let source = service
+        .create_folder(owner, NodeSpace::Default, None, "Photos")
+        .await
+        .unwrap();
+    let nested = service
+        .create_folder(owner, NodeSpace::Default, Some(&source.id), "Summer")
+        .await
+        .unwrap();
+    let original = upload(
+        &service,
+        owner,
+        Some(&nested.id),
+        "cover.jpg",
+        "image/jpeg",
+        b"same-image-bytes",
+    )
+    .await;
+
+    let first = service
+        .batch_copy_nodes(
+            owner,
+            NodeSpace::Default,
+            std::slice::from_ref(&source.id),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(first[0].success);
+    let first_copy = first[0].node.as_ref().unwrap();
+    assert_eq!(first_copy.name, "Photos (copy 1)");
+    assert_ne!(first_copy.id, source.id);
+    let copied_nested = service
+        .list_nodes(owner, NodeSpace::Default, Some(&first_copy.id), None, None)
+        .await
+        .unwrap();
+    assert_eq!(copied_nested.len(), 1);
+    assert_ne!(copied_nested[0].id, nested.id);
+    let copied_file = service
+        .list_nodes(
+            owner,
+            NodeSpace::Default,
+            Some(&copied_nested[0].id),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(copied_file.len(), 1);
+    assert_ne!(copied_file[0].id, original.id);
+    assert_eq!(blob_file_count(&directory), 1);
+    let mut opened = service
+        .open_file(owner, NodeSpace::Default, &copied_file[0].id, None)
+        .await
+        .unwrap();
+    let mut copied_bytes = Vec::new();
+    opened.reader.read_to_end(&mut copied_bytes).await.unwrap();
+    assert_eq!(copied_bytes, b"same-image-bytes");
+
+    let second = service
+        .batch_copy_nodes(
+            owner,
+            NodeSpace::Default,
+            std::slice::from_ref(&source.id),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second[0].node.as_ref().unwrap().name, "Photos (copy 2)");
+
+    let destination = service
+        .create_folder(owner, NodeSpace::Default, None, "Archive")
+        .await
+        .unwrap();
+    let moved = service
+        .batch_move_nodes(
+            owner,
+            NodeSpace::Default,
+            std::slice::from_ref(&nested.id),
+            Some(&destination.id),
+        )
+        .await
+        .unwrap();
+    assert!(moved[0].success);
+    assert_eq!(
+        moved[0].node.as_ref().unwrap().parent_id.as_deref(),
+        Some(destination.id.as_str())
+    );
+
+    let rejected = service
+        .batch_copy_nodes(
+            owner,
+            NodeSpace::Default,
+            std::slice::from_ref(&source.id),
+            Some(&source.id),
+        )
+        .await
+        .unwrap();
+    assert!(!rejected[0].success);
+    assert_eq!(rejected[0].error.as_ref().unwrap().code, "bad_request");
+}
+
+#[tokio::test]
+async fn archive_manifest_keeps_tree_paths_and_excludes_hidden_subtrees() {
+    let (service, _directory) = test_service(10_000).await;
+    let auth = service
+        .initialize_owner(InitializeOwner {
+            username: "owner".to_string(),
+            password: "correct-horse".to_string(),
+        })
+        .await
+        .unwrap();
+    let owner = auth.user.id.as_str();
+    let root = service
+        .create_folder(owner, NodeSpace::Default, None, "Trip")
+        .await
+        .unwrap();
+    let empty = service
+        .create_folder(owner, NodeSpace::Default, Some(&root.id), "Empty")
+        .await
+        .unwrap();
+    let nested = service
+        .create_folder(owner, NodeSpace::Default, Some(&root.id), "Photos")
+        .await
+        .unwrap();
+    let file = upload(
+        &service,
+        owner,
+        Some(&nested.id),
+        "cover.jpg",
+        "image/jpeg",
+        b"cover",
+    )
+    .await;
+    let hidden = service
+        .create_folder(owner, NodeSpace::Default, Some(&root.id), ".图床")
+        .await
+        .unwrap();
+    upload(
+        &service,
+        owner,
+        Some(&hidden.id),
+        "private.jpg",
+        "image/jpeg",
+        b"private",
+    )
+    .await;
+
+    let archive = service
+        .archive_manifest(owner, NodeSpace::Default, std::slice::from_ref(&root.id))
+        .await
+        .unwrap();
+    assert_eq!(archive.filename, "Trip.zip");
+    let paths = archive
+        .entries
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect::<Vec<_>>();
+    assert!(paths.contains(&"Trip"));
+    assert!(paths.contains(&"Trip/Empty"));
+    assert!(paths.contains(&"Trip/Photos/cover.jpg"));
+    assert!(!paths.iter().any(|path| path.contains(".图床")));
+    assert!(
+        archive
+            .entries
+            .iter()
+            .any(|entry| entry.node_id == empty.id)
+    );
+    assert!(archive.entries.iter().any(|entry| entry.node_id == file.id));
+
+    let nested_archive = service
+        .archive_manifest(
+            owner,
+            NodeSpace::Default,
+            &[root.id.clone(), nested.id.clone()],
+        )
+        .await;
+    assert!(matches!(nested_archive, Err(AppError::BadRequest(_))));
+}

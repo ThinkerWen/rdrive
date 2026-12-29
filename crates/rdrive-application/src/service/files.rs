@@ -173,6 +173,129 @@ impl DriveService {
             .await
     }
 
+    pub async fn copy_node(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        parent_id: Option<&str>,
+    ) -> Result<Node, AppError> {
+        self.store
+            .copy_node(owner_id, space, node_id, parent_id, self.clock.now())
+            .await
+    }
+
+    pub async fn batch_move_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_ids: &[String],
+        parent_id: Option<&str>,
+    ) -> Result<Vec<crate::BatchNodeResult>, AppError> {
+        validate_batch_node_ids(node_ids)?;
+        let mut results = Vec::with_capacity(node_ids.len());
+        for node_id in node_ids {
+            let outcome = self.move_node(owner_id, space, node_id, parent_id).await;
+            results.push(batch_node_result(node_id, outcome));
+        }
+        Ok(results)
+    }
+
+    pub async fn batch_copy_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_ids: &[String],
+        parent_id: Option<&str>,
+    ) -> Result<Vec<crate::BatchNodeResult>, AppError> {
+        validate_batch_node_ids(node_ids)?;
+        let mut results = Vec::with_capacity(node_ids.len());
+        for node_id in node_ids {
+            let outcome = self.copy_node(owner_id, space, node_id, parent_id).await;
+            results.push(batch_node_result(node_id, outcome));
+        }
+        Ok(results)
+    }
+
+    pub async fn archive_manifest(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_ids: &[String],
+    ) -> Result<crate::ArchiveManifest, AppError> {
+        validate_batch_node_ids(node_ids)?;
+        let selected = node_ids.iter().collect::<std::collections::HashSet<_>>();
+        let mut plans = Vec::with_capacity(node_ids.len());
+        let mut total_nodes = 0usize;
+        for node_id in node_ids {
+            let root = self.get_node(owner_id, space, node_id).await?;
+            if root.name.starts_with('.') {
+                return Err(AppError::NotFound("节点不存在".to_string()));
+            }
+            let subtree = self
+                .store
+                .list_subtree_nodes(owner_id, space, node_id)
+                .await?;
+            total_nodes = total_nodes.saturating_add(subtree.len());
+            if total_nodes > 10_000 {
+                return Err(AppError::BadRequest(
+                    "单个压缩包最多包含 10000 个项目".to_string(),
+                ));
+            }
+            if subtree
+                .iter()
+                .any(|node| node.id != root.id && selected.contains(&node.id))
+            {
+                return Err(AppError::BadRequest(
+                    "打包列表不能同时包含父目录和其中的项目".to_string(),
+                ));
+            }
+            plans.push((root.id, subtree));
+        }
+
+        let mut used_paths = std::collections::HashSet::new();
+        let mut entries = Vec::new();
+        let mut first_path = None;
+        for (root_id, subtree) in plans {
+            let mut node_paths = std::collections::HashMap::new();
+            for node in subtree {
+                let candidate = if node.id == root_id {
+                    archive_segment(&node.name)
+                } else {
+                    let parent = node
+                        .parent_id
+                        .as_deref()
+                        .and_then(|parent| node_paths.get(parent))
+                        .ok_or_else(|| {
+                            AppError::Internal("目录树缺少父节点，无法生成压缩包".to_string())
+                        })?;
+                    format!("{parent}/{}", archive_segment(&node.name))
+                };
+                let path =
+                    unique_archive_path(&mut used_paths, &candidate, node.kind == NodeKind::File);
+                if first_path.is_none() {
+                    first_path = Some(path.clone());
+                }
+                node_paths.insert(node.id.clone(), path.clone());
+                entries.push(crate::ArchiveEntry {
+                    node_id: node.id,
+                    path,
+                    kind: node.kind,
+                });
+            }
+        }
+        let filename = if node_ids.len() == 1 {
+            let root = first_path
+                .as_deref()
+                .and_then(|path| path.split('/').next())
+                .unwrap_or("archive");
+            format!("{root}.zip")
+        } else {
+            "RDrive-archive.zip".to_string()
+        };
+        Ok(crate::ArchiveManifest { filename, entries })
+    }
+
     pub async fn trash_nodes(
         &self,
         owner_id: &str,
@@ -306,4 +429,94 @@ impl DriveService {
             reader,
         })
     }
+}
+
+fn validate_batch_node_ids(node_ids: &[String]) -> Result<(), AppError> {
+    if node_ids.is_empty() {
+        return Err(AppError::BadRequest("至少选择一个节点".to_string()));
+    }
+    if node_ids.len() > 200 {
+        return Err(AppError::BadRequest("单次最多操作 200 个节点".to_string()));
+    }
+    let unique = node_ids.iter().collect::<std::collections::HashSet<_>>();
+    if unique.len() != node_ids.len() {
+        return Err(AppError::BadRequest("节点 ID 不能重复".to_string()));
+    }
+    Ok(())
+}
+
+fn batch_node_result(source_id: &str, outcome: Result<Node, AppError>) -> crate::BatchNodeResult {
+    match outcome {
+        Ok(node) => crate::BatchNodeResult {
+            source_id: source_id.to_string(),
+            success: true,
+            node: Some(node),
+            error: None,
+        },
+        Err(error) => crate::BatchNodeResult {
+            source_id: source_id.to_string(),
+            success: false,
+            node: None,
+            error: Some(crate::BatchNodeError {
+                code: error.code().to_string(),
+                message: error.to_string(),
+            }),
+        },
+    }
+}
+
+fn archive_segment(name: &str) -> String {
+    if name == "." || name == ".." {
+        return "_".to_string();
+    }
+    let cleaned = name
+        .chars()
+        .map(|character| {
+            if character == '/' || character == '\\' || character.is_control() {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    if cleaned.is_empty() {
+        "_".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn unique_archive_path(
+    used: &mut std::collections::HashSet<String>,
+    candidate: &str,
+    is_file: bool,
+) -> String {
+    if used.insert(candidate.to_lowercase()) {
+        return candidate.to_string();
+    }
+    for number in 2..=10_000 {
+        let (directory, name) = candidate
+            .rsplit_once('/')
+            .map_or((None, candidate), |(directory, name)| {
+                (Some(directory), name)
+            });
+        let (stem, extension) = if is_file {
+            name.rsplit_once('.')
+                .filter(|(stem, extension)| !stem.is_empty() && !extension.is_empty())
+                .map_or((name, None), |(stem, extension)| (stem, Some(extension)))
+        } else {
+            (name, None)
+        };
+        let renamed = format!(
+            "{stem} ({number}){}",
+            extension.map_or(String::new(), |value| format!(".{value}"))
+        );
+        let path = directory.map_or(renamed.clone(), |directory| {
+            format!("{directory}/{renamed}")
+        });
+        if used.insert(path.to_lowercase()) {
+            return path;
+        }
+    }
+    format!("{candidate}-{}", uuid::Uuid::now_v7())
 }

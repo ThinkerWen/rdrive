@@ -941,6 +941,35 @@ pub struct DirectoryResult {
     pub next_cursor: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchNodeResult {
+    pub source_id: String,
+    pub success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<Node>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<BatchNodeError>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchNodeError {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArchiveEntry {
+    pub node_id: String,
+    pub path: String,
+    pub kind: rdrive_domain::NodeKind,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArchiveManifest {
+    pub filename: String,
+    pub entries: Vec<ArchiveEntry>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssetReference {
     pub node_id: String,

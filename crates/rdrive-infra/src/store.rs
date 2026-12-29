@@ -479,6 +479,15 @@ impl DriveStore for SqliteStore {
         SqliteStore::list_all_nodes(self, owner_id).await
     }
 
+    async fn list_subtree_nodes(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+    ) -> Result<Vec<Node>, AppError> {
+        SqliteStore::list_subtree_nodes(self, owner_id, space, node_id).await
+    }
+
     async fn get_node(
         &self,
         owner_id: &str,
@@ -510,6 +519,17 @@ impl DriveStore for SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<Node, AppError> {
         SqliteStore::update_node(self, owner_id, space, node_id, name, parent_id, now).await
+    }
+
+    async fn copy_node(
+        &self,
+        owner_id: &str,
+        space: NodeSpace,
+        node_id: &str,
+        parent_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Node, AppError> {
+        SqliteStore::copy_node(self, owner_id, space, node_id, parent_id, now).await
     }
 
     async fn trash_nodes(
