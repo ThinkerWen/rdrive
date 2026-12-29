@@ -172,6 +172,7 @@ export function PlyrMedia({
       ref={containerRef}
       className={cn(
         'rdrive-plyr',
+        kind === 'video' && 'rdrive-plyr--video',
         kind === 'audio' && 'rdrive-plyr--audio',
         className,
       )}

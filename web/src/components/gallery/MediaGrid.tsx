@@ -1,11 +1,10 @@
 import { t } from '@/i18n'
-import type { CSSProperties, RefObject } from 'react'
+import type { RefObject } from 'react'
 import {
   Archive,
   CheckSquare,
   DownloadSimple,
   Eye,
-  FilmStrip,
   ImageSquare,
   PencilSimple,
   Play,
@@ -32,20 +31,14 @@ import { cn } from '@/lib/utils'
 import type { MediaAsset } from '@/types'
 import { formatBytes, formatDate } from '@/utils'
 
-export interface MediaGridWindow {
-  rows: RefObject<HTMLDivElement | null>
-  style: CSSProperties
-  start: number
-  end: number
-}
+import { useMasonry } from '@/lib/use-masonry'
 
 interface MediaGridProps {
-  media: MediaAsset[]
   kind: MediaKind
   showAside: boolean
   activeCollection: string | null
   selected: Set<string>
-  virtual: MediaGridWindow
+  media: MediaAsset[]
   moreButton: RefObject<HTMLButtonElement | null>
   hasMore: boolean
   loadingMore: boolean
@@ -61,12 +54,11 @@ interface MediaGridProps {
 }
 
 export function MediaGrid({
-  media,
   kind,
   showAside,
   activeCollection,
   selected,
-  virtual,
+  media,
   moreButton,
   hasMore,
   loadingMore,
@@ -80,61 +72,51 @@ export function MediaGrid({
   onSetCover,
   onLoadMore,
 }: MediaGridProps) {
+  const virtual = useMasonry(media)
   return (
     <>
       <div
         ref={virtual.rows}
-        style={virtual.style}
-        className={cn(
-          'grid gap-3',
-          kind === 'video'
-            ? 'grid-cols-1 sm:grid-cols-2 xl:grid-cols-3'
-            : 'grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5',
-        )}
+        style={{ height: virtual.height }}
+        className="relative"
       >
-        {media.slice(virtual.start, virtual.end).map((asset) => {
+        {virtual.visible.map(({ asset, ...position }) => {
         const isSelected = selected.has(asset.id)
         return (
           <ContextMenu key={asset.id}>
             <ContextMenuTrigger asChild>
               <article
                 data-asset-id={asset.id}
-                className={cn(
-                  'group overflow-hidden rounded-xl border bg-card transition-all',
-                  isSelected
-                    ? 'border-primary ring-2 ring-primary/25'
-                    : 'border-border hover:border-border hover:shadow-sm',
-                )}
+                style={position}
+                className={cn('group absolute overflow-hidden bg-muted', isSelected && 'ring-2 ring-primary')}
               >
-                <div
-                  className={cn(
-                    'relative overflow-hidden bg-muted',
-                    kind === 'video' ? 'aspect-video' : 'aspect-square',
-                  )}
-                >
+                <div className="relative size-full">
                   {kind === 'video' ? (
                     <>
                       <video
                         src={`/api/v1/nodes/${asset.primary_file_id}/content`}
-                        className="size-full cursor-pointer object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+                        className="size-full cursor-pointer object-contain"
+                        playsInline
+                        onLoadedMetadata={({ currentTarget }) => virtual.measure(asset.id, currentTarget.videoWidth, currentTarget.videoHeight)}
                         preload="metadata"
                         muted
                         onClick={() => onPreview(asset)}
                       />
-                      <span className="pointer-events-none absolute inset-0 grid place-items-center">
-                        <span className="grid size-11 place-items-center rounded-full bg-background/85 text-foreground shadow-sm backdrop-blur-sm">
-                          <Play weight="fill" size={18} />
+                      <span className="pointer-events-none absolute bottom-2 left-2">
+                        <span className="grid size-7 place-items-center rounded-full bg-background/85 text-foreground shadow-sm backdrop-blur-sm">
+                          <Play weight="fill" size={13} />
                         </span>
                       </span>
                     </>
                   ) : (
                     <PhotoCardMedia
                       asset={asset}
+                      onSize={(width, height) => virtual.measure(asset.id, width, height)}
                       onOpen={() => onPreview(asset)}
                     />
                   )}
                   {showAside && (
-                    <div className="absolute left-2 top-2">
+                    <div className={cn('absolute left-2 top-2 transition-opacity', !isSelected && 'opacity-0 [@media(hover:none)]:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100')}>
                       <Checkbox
                         checked={isSelected}
                         onCheckedChange={(checked) => onToggleSelected(asset.id, checked === true)}
@@ -142,11 +124,6 @@ export function MediaGrid({
                         className="rounded-full border-border bg-background/85 shadow-sm data-checked:border-primary"
                       />
                     </div>
-                  )}
-                  {kind === 'video' && (
-                    <span className="pointer-events-none absolute bottom-2 left-2 grid size-7 place-items-center rounded-full bg-background/85 text-foreground shadow-sm">
-                      <FilmStrip weight="fill" size={14} />
-                    </span>
                   )}
                   {showAside && activeCollection && (
                     <IconAction
@@ -163,21 +140,16 @@ export function MediaGrid({
                     </span>
                   )}
                 </div>
-                <div className="flex items-center gap-2 p-2.5">
-                  <div className="min-w-0 flex-1">
+                <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 to-transparent px-3 pb-2 pt-6 text-white opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+                  <div className="min-w-0 pl-7 pr-6">
                     <p className="truncate text-xs font-medium" title={asset.name}>
                       {asset.name}
                     </p>
-                    <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                    <p className="mt-0.5 truncate text-[11px] text-white/80">
                       {formatBytes(asset.size_bytes)} ·{' '}
                       {formatDate(asset.capture_time ?? asset.created_at).split(' ')[0]}
                     </p>
                   </div>
-                  {kind === 'video' && (
-                    <IconAction label={t('gallery.playVideo')} onClick={() => onPreview(asset)}>
-                      <Play weight="fill" />
-                    </IconAction>
-                  )}
                 </div>
               </article>
             </ContextMenuTrigger>

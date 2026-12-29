@@ -78,7 +78,7 @@ import { errorMessage, formatBytes, formatDate, uploadSuccessMessage } from '@/u
 
 import { derivativeUrl, hasLiveMotion, hasProfile, imageSource, isBrowserImage, isPendingMedia } from '@/lib/gallery/media'
 
-export function PhotoCardMedia({ asset, onOpen }: { asset: MediaAsset; onOpen: () => void }) {
+export function PhotoCardMedia({ asset, onOpen, onSize }: { onSize: (width: number, height: number) => void; asset: MediaAsset; onOpen: () => void }) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const pressTimer = useRef<number | null>(null)
   const hoverTimer = useRef<number | null>(null)
@@ -215,11 +215,12 @@ export function PhotoCardMedia({ asset, onOpen }: { asset: MediaAsset; onOpen: (
     >
       {showImage ? (
         <img
+          onLoad={({ currentTarget }) => onSize(currentTarget.naturalWidth, currentTarget.naturalHeight)}
           src={imageSource(asset, 'thumb')}
           alt={asset.name}
           loading="lazy"
           draggable={false}
-          className="size-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+          className="size-full object-contain"
           onError={() => setImageFailed(true)}
         />
       ) : (
@@ -247,7 +248,7 @@ export function PhotoCardMedia({ asset, onOpen }: { asset: MediaAsset; onOpen: (
           loop
           playsInline
           preload="none"
-          className="pointer-events-none absolute inset-0 size-full object-cover"
+          className="pointer-events-none absolute inset-0 size-full object-contain"
           style={{
             opacity: motionVisible ? 1 : 0,
             transform: motionVisible ? 'scale(1)' : 'scale(1.02)',

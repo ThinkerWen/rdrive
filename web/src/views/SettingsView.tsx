@@ -16,6 +16,7 @@ import {
   WarningCircle,
 } from '@phosphor-icons/react'
 import { useEffect, useRef, useState } from 'react'
+import type { Icon } from '@phosphor-icons/react'
 import { api, uploadAvatar } from '@/api'
 import { UserAvatar } from '@/components/UserAvatar'
 import { useTranslation } from '@/i18n/react'
@@ -85,6 +86,20 @@ const SOURCE_LABEL: Record<StorageSettingsView['source'], MessageKey> = {
   default: 'settings.defaults',
 }
 
+type SettingsSection = 'account' | 'site' | 'storage' | 'imagebed'
+
+const SETTINGS_SECTIONS: { id: SettingsSection; label: MessageKey; icon: Icon }[] = [
+  { id: 'account', label: 'settings.accountSecurity', icon: UserCircle },
+  { id: 'site', label: 'settings.siteUploads', icon: GearSix },
+  { id: 'storage', label: 'settings.storageBackup', icon: HardDrives },
+  { id: 'imagebed', label: 'settings.imageBed', icon: ImageSquare },
+]
+
+function settingsSectionFromHash(): SettingsSection {
+  const id = window.location.hash.slice(1)
+  return SETTINGS_SECTIONS.some((item) => item.id === id) ? id as SettingsSection : 'account'
+}
+
 export function SettingsView({
   user,
   onUserUpdated,
@@ -112,6 +127,28 @@ export function SettingsView({
     useState<IssuedImagebedAuthorization | null>(null)
   const [avatarBusy, setAvatarBusy] = useState(false)
   const avatarInputRef = useRef<HTMLInputElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
+  const [section, setSection] = useState<SettingsSection>(settingsSectionFromHash)
+
+  useEffect(() => {
+    const syncSection = () => setSection(settingsSectionFromHash())
+    window.addEventListener('popstate', syncSection)
+    window.addEventListener('hashchange', syncSection)
+    return () => {
+      window.removeEventListener('popstate', syncSection)
+      window.removeEventListener('hashchange', syncSection)
+    }
+  }, [])
+
+  useEffect(() => {
+    contentRef.current?.scrollTo({ top: 0 })
+  }, [section])
+
+  function selectSection(next: SettingsSection) {
+    if (next === section) return
+    setSection(next)
+    window.history.pushState(null, '', `${window.location.pathname}${window.location.search}#${next}`)
+  }
 
   function applySettings(result: StorageSettingsView) {
     setSettings(result)
@@ -323,7 +360,6 @@ export function SettingsView({
             <GearSix weight="fill" size={18} />
           </span>
           <h1 className="shrink-0 text-sm font-semibold">{t('settings.settings')}</h1>
-          <span className="truncate text-xs text-muted-foreground">{t('settings.accountSiteAndStorage')}</span>
         </ToolbarCard>
         <ToolbarActions>
           <Button
@@ -342,9 +378,34 @@ export function SettingsView({
         </ToolbarActions>
       </ToolbarRow>
 
-      <Surface>
-        <div className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex w-full max-w-4xl flex-col gap-4 p-3 sm:p-4 lg:p-6">
+      <Surface className="bg-muted/20">
+        <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+          <nav aria-label={t('settings.settings')} className="shrink-0 border-b border-border/70 md:w-52 md:border-r md:border-b-0">
+            <div className="flex gap-1 overflow-x-auto p-2 md:flex-col md:p-3">
+              {SETTINGS_SECTIONS.map(({ id, label, icon: SectionIcon }) => {
+                const active = section === id
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    aria-current={active ? 'page' : undefined}
+                    onClick={() => selectSection(id)}
+                    className={cn(
+                      'flex h-9 shrink-0 items-center gap-2.5 rounded-lg px-3 text-left text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                      active
+                        ? 'bg-card text-foreground shadow-xs ring-1 ring-border/70'
+                        : 'text-muted-foreground hover:bg-card/60 hover:text-foreground',
+                    )}
+                  >
+                    <SectionIcon weight={active ? 'fill' : 'regular'} size={16} />
+                    {t(label)}
+                  </button>
+                )
+              })}
+            </div>
+          </nav>
+          <div ref={contentRef} className="scrollbar-subtle min-h-0 min-w-0 flex-1 overflow-y-auto">
+            <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 px-3 py-4 sm:px-6 sm:py-6 lg:px-8 lg:py-7">
             {loading || !settings ? (
               <>
                 <Card>
@@ -364,6 +425,8 @@ export function SettingsView({
               </>
             ) : (
               <>
+                {section === 'account' && (
+                  <>
                 <Card>
                   <CardHeader>
                     <CardTitle className="flex items-center gap-2">
@@ -424,8 +487,10 @@ export function SettingsView({
                   notify={notify}
                   onCredentialsChanged={() => void loadImagebed()}
                 />
+                  </>
+                )}
 
-                {site && (
+                {section === 'site' && site && (
                   <SiteSettingsCard
                     settings={site}
                     saving={savingSite}
@@ -435,6 +500,8 @@ export function SettingsView({
                   />
                 )}
 
+                {section === 'storage' && (
+                  <>
                 <Card>
                   <CardHeader>
                     <div className="flex flex-wrap items-start justify-between gap-3">
@@ -607,8 +674,10 @@ export function SettingsView({
                 />
 
                 <BackupCard notify={notify} />
+                  </>
+                )}
 
-                {imagebed && (
+                {section === 'imagebed' && imagebed && (
                   <Card>
                     <CardHeader>
                       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -839,6 +908,7 @@ export function SettingsView({
                   </Card>
                 )}
 
+                {section === 'storage' && (
                 <div className="grid gap-4 md:grid-cols-2">
                   <Card>
                     <CardHeader>
@@ -904,9 +974,11 @@ export function SettingsView({
                     </CardContent>
                   </Card>
                 </div>
+                )}
               </>
             )}
           </div>
+        </div>
         </div>
       </Surface>
     </ViewShell>

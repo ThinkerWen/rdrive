@@ -20,7 +20,7 @@ import {
   CardHeader,
   CardTitle,
 } from '@/components/ui/card'
-import { Field, FieldDescription, FieldGroup, FieldLabel } from '@/components/ui/field'
+import { Field, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Separator } from '@/components/ui/separator'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -200,8 +200,8 @@ export function AccountSecurityCard({
           </CardTitle>
           <CardDescription>{t('security.passwordsAreHashedWithArgon2id')}</CardDescription>
         </CardHeader>
-        <CardContent className="grid gap-6 lg:grid-cols-2">
-          <form className="flex flex-col gap-4" onSubmit={(event) => void changeLoginPassword(event)}>
+        <CardContent className="flex flex-col gap-4">
+          <form className="rounded-lg border border-border/70 bg-muted/20 p-4 sm:p-5" onSubmit={(event) => void changeLoginPassword(event)}>
             <div className="flex items-start gap-3">
               <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-accent text-accent-foreground">
                 <Key weight="fill" />
@@ -213,7 +213,7 @@ export function AccountSecurityCard({
                 </p>
               </div>
             </div>
-            <FieldGroup className="gap-3">
+            <FieldGroup className="mt-4 grid gap-3 sm:grid-cols-3">
               <Field>
                 <FieldLabel htmlFor="security-current-password">
                   {t('settings.currentPassword')}
@@ -222,6 +222,7 @@ export function AccountSecurityCard({
                   id="security-current-password"
                   type="password"
                   autoComplete="current-password"
+                  placeholder={t('security.enterCurrentLoginPassword')}
                   value={loginPassword.current}
                   onChange={(event) =>
                     setLoginPassword((draft) => ({ ...draft, current: event.target.value }))
@@ -236,12 +237,13 @@ export function AccountSecurityCard({
                   id="security-new-password"
                   type="password"
                   autoComplete="new-password"
+                  minLength={8}
+                  placeholder={t('auth.atLeast8Characters')}
                   value={loginPassword.next}
                   onChange={(event) =>
                     setLoginPassword((draft) => ({ ...draft, next: event.target.value }))
                   }
                 />
-                <FieldDescription>{t('auth.atLeast8Characters')}</FieldDescription>
               </Field>
               <Field>
                 <FieldLabel htmlFor="security-confirm-password">
@@ -251,6 +253,8 @@ export function AccountSecurityCard({
                   id="security-confirm-password"
                   type="password"
                   autoComplete="new-password"
+                  minLength={8}
+                  placeholder={t('auth.enterYourPasswordAgain')}
                   value={loginPassword.confirm}
                   onChange={(event) =>
                     setLoginPassword((draft) => ({ ...draft, confirm: event.target.value }))
@@ -258,15 +262,13 @@ export function AccountSecurityCard({
                 />
               </Field>
             </FieldGroup>
-            <Button type="submit" size="sm" disabled={!loginReady || busy !== null}>
+            <Button type="submit" size="sm" className="mt-4" disabled={!loginReady || busy !== null}>
               {busy === 'login-password' && <Spinner data-icon="inline-start" />}
               {t('security.updateLoginPassword')}
             </Button>
           </form>
 
-          <Separator className="lg:hidden" />
-
-          <form className="flex flex-col gap-4" onSubmit={(event) => void changeVaultPassword(event)}>
+          <form className="rounded-lg border border-border/70 bg-muted/20 p-4 sm:p-5" onSubmit={(event) => void changeVaultPassword(event)}>
             <div className="flex items-start gap-3">
               <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-accent text-accent-foreground">
                 <LockKey weight="fill" />
@@ -285,7 +287,7 @@ export function AccountSecurityCard({
                 </p>
               </div>
             </div>
-            <FieldGroup className="gap-3">
+            <FieldGroup className="mt-4 grid gap-3 sm:grid-cols-3">
               {vault?.configured && (
                 <Field>
                   <FieldLabel htmlFor="vault-current-password">
@@ -295,6 +297,7 @@ export function AccountSecurityCard({
                     id="vault-current-password"
                     type="password"
                     autoComplete="current-password"
+                    placeholder={t('security.enterCurrentVaultPassword')}
                     value={vaultPassword.current}
                     onChange={(event) =>
                       setVaultPassword((draft) => ({ ...draft, current: event.target.value }))
@@ -308,6 +311,8 @@ export function AccountSecurityCard({
                   id="vault-new-password"
                   type="password"
                   autoComplete="new-password"
+                  minLength={8}
+                  placeholder={t('auth.atLeast8Characters')}
                   value={vaultPassword.next}
                   onChange={(event) =>
                     setVaultPassword((draft) => ({ ...draft, next: event.target.value }))
@@ -322,6 +327,8 @@ export function AccountSecurityCard({
                   id="vault-confirm-password"
                   type="password"
                   autoComplete="new-password"
+                  minLength={8}
+                  placeholder={t('auth.enterYourPasswordAgain')}
                   value={vaultPassword.confirm}
                   onChange={(event) =>
                     setVaultPassword((draft) => ({ ...draft, confirm: event.target.value }))
@@ -329,7 +336,7 @@ export function AccountSecurityCard({
                 />
               </Field>
             </FieldGroup>
-            <Button type="submit" size="sm" variant="outline" disabled={!vaultReady || busy !== null}>
+            <Button type="submit" size="sm" variant="outline" className="mt-4" disabled={!vaultReady || busy !== null}>
               {busy === 'vault-password' && <Spinner data-icon="inline-start" />}
               {t(vault?.configured ? 'security.updateVaultPassword' : 'security.setVaultPassword')}
             </Button>

@@ -51,7 +51,6 @@ import { isAcceptedMediaFile } from '@/lib/gallery/media'
 import { useServerEvents } from '@/lib/server-events'
 import { uploadDropHandlers } from '@/lib/upload-drop'
 import { useFileUploader } from '@/lib/use-file-uploader'
-import { useMediaGrid } from '@/lib/use-media-grid'
 import { cn } from '@/lib/utils'
 import type { AccessLink, AssetReferences, Collection, MediaAsset } from '@/types'
 import { errorMessage, uploadSuccessMessage } from '@/utils'
@@ -133,7 +132,6 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
     : mediaFilter === 'favorite'
       ? { favorite: true }
       : undefined
-  const virtual = useMediaGrid(grid, loading || kind === 'music' ? 0 : media.length, scope)
   const moreButton = useRef<HTMLButtonElement>(null)
   const loadNext = useRef(loadMore)
   loadNext.current = loadMore
@@ -776,7 +774,7 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
                 </div>
               </div>
 
-              <div ref={grid} className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto p-3 sm:p-4 [overflow-anchor:none]">
+              <div ref={grid} className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto p-[3px] [overflow-anchor:none]">
                 {media.length === 0 ? (
                   <EmptyState
                     icon={showAside && activeCollection ? FolderOpen : KindIcon}
@@ -810,12 +808,11 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
                   />
                 ) : (
                   <MediaGrid
-                    media={media}
                     kind={kind}
                     showAside={showAside}
                     activeCollection={activeCollection}
                     selected={selected}
-                    virtual={virtual}
+                    media={media}
                     moreButton={moreButton}
                     hasMore={!activeCollection && hasMore}
                     loadingMore={loadingMore}
