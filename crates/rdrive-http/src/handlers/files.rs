@@ -440,6 +440,23 @@ pub(crate) async fn empty_trash(
     Ok(Json(json!({ "purged": ids.len() })))
 }
 
+pub(crate) async fn original_info(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let owner_id = authenticate_owner(&state, &headers).await?.owner_id;
+    let file = state.service.original_info(&owner_id, &id).await?;
+    Ok(Json(json!({
+        "node_id": file.node.id,
+        "version_id": file.node.current_version_id,
+        "name": file.node.name,
+        "mime_type": file.node.mime_type,
+        "size_bytes": file.blob.size_bytes,
+        "checksum_sha256": file.blob.checksum_sha256,
+    })))
+}
+
 pub(crate) async fn node_content(
     State(state): State<HttpState>,
     headers: HeaderMap,

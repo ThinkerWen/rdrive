@@ -2854,7 +2854,19 @@ async fn resolve_visible_asset_by_content(
     size_bytes: i64,
 ) -> Result<Option<ResolvedAsset>, AppError> {
     let row = sqlx::query(
-        "SELECT m.id, m.file_id, m.motion_file_id
+        "SELECT m.id, m.file_id,
+                COALESCE(m.motion_file_id, (
+                    SELECT clip.file_id
+                    FROM ordinary_nodes cover
+                    JOIN live_photo_groups pair ON pair.image_node_id = cover.id
+                      AND pair.owner_id = cover.owner_id
+                    JOIN ordinary_nodes clip ON clip.id = pair.motion_node_id
+                      AND clip.owner_id = pair.owner_id
+                    WHERE cover.owner_id = m.owner_id AND cover.file_id = m.file_id
+                      AND cover.kind = 'file' AND clip.kind = 'file'
+                    ORDER BY pair.updated_at DESC, clip.id
+                    LIMIT 1
+                )) AS motion_file_id
          FROM media_assets m
          JOIN files f ON f.id = m.file_id AND f.space = 'default'
          JOIN blobs b ON b.id = f.blob_id

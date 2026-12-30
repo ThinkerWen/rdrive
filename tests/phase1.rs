@@ -642,6 +642,43 @@ async fn sync_snapshot_is_frozen_paginated_and_expires() {
 }
 
 #[tokio::test]
+async fn restore_original_info_matches_current_bytes_and_excludes_trash() {
+    let ctx = context().await;
+    let owner_id = owner(&ctx.service).await;
+    let bytes = b"restore-photo";
+    let node = upload(
+        &ctx.service,
+        &owner_id,
+        None,
+        "restore.jpg",
+        "image/jpeg",
+        bytes,
+        UploadConflictPolicy::Strict,
+    )
+    .await;
+    let original = ctx
+        .service
+        .original_info(&owner_id, &node.id)
+        .await
+        .unwrap();
+    assert_eq!(original.blob.size_bytes, bytes.len() as i64);
+    assert_eq!(
+        original.blob.checksum_sha256,
+        hex::encode(Sha256::digest(bytes))
+    );
+    assert!(ctx
+        .service
+        .original_info("another-owner", &node.id)
+        .await
+        .is_err());
+    ctx.service
+        .trash_nodes(&owner_id, NodeSpace::Default, std::slice::from_ref(&node.id))
+        .await
+        .unwrap();
+    assert!(ctx.service.original_info(&owner_id, &node.id).await.is_err());
+}
+
+#[tokio::test]
 async fn device_assets_are_deduplicated_by_content_and_report_cloud_missing() {
     let ctx = context().await;
     let owner_id = owner(&ctx.service).await;

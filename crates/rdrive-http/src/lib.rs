@@ -86,6 +86,7 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
             put(favorite_node).delete(unfavorite_node),
         )
         .route("/nodes/{id}/content", get(node_content))
+        .route("/nodes/{id}/original-info", get(original_info))
         .route("/nodes/{id}/versions", get(list_node_versions))
         .route(
             "/nodes/{id}/versions/{version_id}/content",

@@ -525,6 +525,21 @@ impl DriveService {
             .await
     }
 
+    pub async fn original_info(
+        &self,
+        owner_id: &str,
+        node_id: &str,
+    ) -> Result<rdrive_domain::FileInfo, AppError> {
+        if !self.store.node_visible(owner_id, node_id).await? {
+            return Err(AppError::NotFound("文件不存在".to_string()));
+        }
+        self.store
+            .get_file_info(owner_id, node_id, false)
+            .await?
+            .filter(|file| file.node.space == NodeSpace::Default)
+            .ok_or_else(|| AppError::NotFound("文件不存在".to_string()))
+    }
+
     pub async fn open_file(
         &self,
         owner_id: &str,
