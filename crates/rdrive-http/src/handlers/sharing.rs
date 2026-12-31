@@ -145,6 +145,101 @@ pub(crate) struct PublicContentQuery {
     download: Option<bool>,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct MotionQuery {
+    #[serde(default)]
+    animated: bool,
+}
+
+pub(crate) async fn public_motion(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path((token, node_id)): Path<(String, String)>,
+    Query(query): Query<MotionQuery>,
+) -> ApiResult<Response> {
+    let grant = public_grant(&headers, &token);
+    let range = if query.animated {
+        None
+    } else {
+        parse_range(headers.get(RANGE))?
+    };
+    let opened = state
+        .service
+        .open_public_motion(&token, grant.as_deref(), &node_id, range)
+        .await?;
+    if query.animated {
+        return motion_animation(opened).await;
+    }
+    Ok(file_response(opened, false))
+}
+
+async fn motion_animation(mut opened: rdrive_application::OpenedFile) -> ApiResult<Response> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _permit = SLOTS
+        .try_acquire()
+        .map_err(|_| AppError::Conflict("动态预览繁忙".into()))?;
+    let tool = std::env::var_os("RDRIVE_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+    // APNG needs seekable output so the encoder can write the final frame count.
+    let directory =
+        tempfile::tempdir().map_err(|_| AppError::Internal("无法暂存动态预览".into()))?;
+    let path = directory.path().join("motion.apng");
+    let mut child = tokio::process::Command::new(tool)
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-protocol_whitelist",
+            "pipe",
+            "-f",
+            "mov",
+            "-i",
+            "pipe:0",
+            "-an",
+            "-t",
+            "6",
+            "-vf",
+            "fps=12,scale=480:480:force_original_aspect_ratio=decrease",
+            "-threads",
+            "1",
+            "-plays",
+            "1",
+            "-f",
+            "apng",
+        ])
+        .arg(&path)
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| AppError::Internal("无法启动动态预览".into()))?;
+    let mut input = child.stdin.take().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        let send = async {
+            let _ = tokio::io::copy(&mut opened.reader, &mut input).await;
+            drop(input);
+        };
+        let (_, output) = tokio::join!(send, child.wait());
+        output
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .filter(|status| status.success())
+    .ok_or_else(|| AppError::Internal("动态预览转换失败".into()))?;
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|_| AppError::Internal("无法读取动态预览".into()))?;
+    Ok((
+        [
+            (CONTENT_TYPE, "image/apng"),
+            (CACHE_CONTROL, "private, no-store"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 pub(crate) async fn public_item_content(
     State(state): State<HttpState>,
     headers: HeaderMap,

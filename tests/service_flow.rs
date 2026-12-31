@@ -106,6 +106,13 @@ async fn folder_multi_collection_and_collect_shares_enforce_live_scope() {
     let mut bytes = Vec::new();
     preview.reader.read_to_end(&mut bytes).await.unwrap();
     assert_eq!(bytes, b"inside");
+    assert!(!folder_info.items[0].has_motion);
+    assert!(matches!(
+        service
+            .open_public_motion(&folder_link.token, None, &outside.id, None)
+            .await,
+        Err(AppError::NotFound(_))
+    ));
     assert!(matches!(
         service
             .open_public_node_preview(&folder_link.token, None, &outside.id, None)

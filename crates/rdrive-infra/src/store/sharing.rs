@@ -1,5 +1,18 @@
 use super::*;
 
+fn share_items_query(columns: &str, source: &str) -> String {
+    format!(
+        "SELECT n.id, n.name, n.kind, n.size_bytes, n.mime_type, {columns} AS asset_id,
+         EXISTS (SELECT 1 FROM media_assets a JOIN media_derivatives d ON d.asset_id = a.id
+           WHERE a.file_id = n.file_id AND a.owner_id = n.owner_id
+             AND d.profile = 'motion_preview' AND d.status = 'ready'
+             AND (a.motion_source = 'embedded' OR EXISTS (
+               SELECT 1 FROM ordinary_nodes clip WHERE clip.file_id = a.motion_file_id
+                 AND clip.owner_id = n.owner_id AND clip.in_trash = 0
+             ))) AS has_motion {source}"
+    )
+}
+
 fn share_item_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<PublicShareItem, sqlx::Error> {
     Ok(PublicShareItem {
         id: row.try_get("id")?,
@@ -8,6 +21,7 @@ fn share_item_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<PublicShareItem,
         size_bytes: row.try_get("size_bytes")?,
         mime_type: row.try_get("mime_type")?,
         asset_id: row.try_get("asset_id").ok(),
+        has_motion: row.try_get("has_motion")?,
     })
 }
 
@@ -80,13 +94,13 @@ impl SqliteStore {
         &self,
         link_id: &str,
     ) -> Result<Vec<PublicShareItem>, AppError> {
-        let rows = sqlx::query(
-            "SELECT n.id, n.name, n.kind, n.size_bytes, n.mime_type, NULL AS asset_id
-             FROM share_link_targets t
+        let rows = sqlx::query(&share_items_query(
+            "NULL",
+            "FROM share_link_targets t
              JOIN ordinary_nodes n ON n.id = t.node_id
              WHERE t.link_id = ?
              ORDER BY t.added_at, LOWER(n.name), n.id",
-        )
+        ))
         .bind(link_id)
         .fetch_all(&self.pool)
         .await
@@ -115,12 +129,12 @@ impl SqliteStore {
         owner_id: &str,
         folder_id: &str,
     ) -> Result<Vec<PublicShareItem>, AppError> {
-        let rows = sqlx::query(
-            "SELECT id, name, kind, size_bytes, mime_type, NULL AS asset_id
-             FROM ordinary_nodes
+        let rows = sqlx::query(&share_items_query(
+            "NULL",
+            "FROM ordinary_nodes n
              WHERE owner_id = ? AND parent_id = ? AND kind IN ('file', 'folder')
              ORDER BY CASE kind WHEN 'folder' THEN 0 ELSE 1 END, LOWER(name), id",
-        )
+        ))
         .bind(owner_id)
         .bind(folder_id)
         .fetch_all(&self.pool)
@@ -137,9 +151,9 @@ impl SqliteStore {
         owner_id: &str,
         collection_id: &str,
     ) -> Result<Vec<PublicShareItem>, AppError> {
-        let rows = sqlx::query(
-            "SELECT n.id, n.name, n.kind, n.size_bytes, n.mime_type, m.id AS asset_id
-             FROM visible_collection_assets ci
+        let rows = sqlx::query(&share_items_query(
+            "m.id",
+            "FROM visible_collection_assets ci
              JOIN media_assets m ON m.id = ci.asset_id AND m.owner_id = ?
              JOIN ordinary_nodes n ON n.file_id = m.file_id AND n.owner_id = m.owner_id
              WHERE ci.collection_id = ? AND n.kind = 'file'
@@ -150,7 +164,7 @@ impl SqliteStore {
                    ORDER BY n2.created_at, n2.id LIMIT 1
                )
              ORDER BY ci.added_at DESC, m.id",
-        )
+        ))
         .bind(owner_id)
         .bind(collection_id)
         .fetch_all(&self.pool)

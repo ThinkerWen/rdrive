@@ -203,6 +203,10 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
             "/public/links/{token}/items/{node_id}/content",
             get(public_item_content),
         )
+        .route(
+            "/public/links/{token}/items/{node_id}/motion",
+            get(public_motion),
+        )
         .route("/public/links/{token}/content", get(public_content))
         .route(
             "/admin/settings/storage",

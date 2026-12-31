@@ -290,6 +290,7 @@ export interface PublicLinkInfo {
 }
 
 export interface PublicShareItem {
+  has_motion?: boolean
   id: string
   name: string
   kind: 'file' | 'folder'

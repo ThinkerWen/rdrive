@@ -262,7 +262,10 @@ impl DriveService {
                     .await?;
                 view.size_bytes = file.blob.size_bytes;
                 view.mime_type = file.node.mime_type.clone();
-                vec![share_item_from_node(&file.node, file.blob.size_bytes)]
+                vec![
+                    self.public_file_item(&file.node, file.blob.size_bytes)
+                        .await?,
+                ]
             }
             "folder" => {
                 let folder_id = link
@@ -336,7 +339,10 @@ impl DriveService {
                 let file = self
                     .visible_file_info(&link, link.target_node_id.as_deref())
                     .await?;
-                Ok(vec![share_item_from_node(&file.node, file.blob.size_bytes)])
+                Ok(vec![
+                    self.public_file_item(&file.node, file.blob.size_bytes)
+                        .await?,
+                ])
             }
             "folder" => {
                 let folder_id = link
@@ -565,6 +571,63 @@ impl DriveService {
             .await
     }
 
+    async fn public_file_item(&self, node: &Node, size: i64) -> Result<PublicShareItem, AppError> {
+        let mut item = share_item_from_node(node, size);
+        if node.mime_type.starts_with("image/") {
+            item.has_motion = self
+                .store
+                .get_derivative(
+                    &node.owner_id,
+                    NodeSpace::Default,
+                    &node.id,
+                    "motion_preview",
+                )
+                .await?
+                .is_some();
+        }
+        Ok(item)
+    }
+
+    pub async fn open_public_motion(
+        &self,
+        token: &str,
+        grant: Option<&str>,
+        node_id: &str,
+        range: Option<(u64, Option<u64>)>,
+    ) -> Result<OpenedFile, AppError> {
+        let access = self
+            .resolve_public_link(token, grant, self.clock.now())
+            .await?;
+        let link = &access.link;
+        if link.password_hash.is_some() && !access.unlocked {
+            return Err(AppError::Unauthorized);
+        }
+        self.authorize_public_node(link, node_id, "preview").await?;
+        self.open_derivative(
+            &link.owner_id,
+            NodeSpace::Default,
+            node_id,
+            "motion_preview",
+            range,
+        )
+        .await
+    }
+
+    async fn authorize_public_node(
+        &self,
+        link: &AccessLink,
+        node_id: &str,
+        capability: &str,
+    ) -> Result<(), AppError> {
+        if !has_capability(link, capability) {
+            return Err(AppError::Forbidden("该链接未授予访问权限".to_string()));
+        }
+        if !self.public_node_accessible(link, node_id).await? {
+            return Err(AppError::NotFound("分享的文件不存在".to_string()));
+        }
+        Ok(())
+    }
+
     async fn open_public_node_with_link(
         &self,
         link: &AccessLink,
@@ -577,12 +640,8 @@ impl DriveService {
         } else {
             "preview"
         };
-        if !has_capability(link, capability) {
-            return Err(AppError::Forbidden("该链接未授予访问权限".to_string()));
-        }
-        if !self.public_node_accessible(link, node_id).await? {
-            return Err(AppError::NotFound("分享的文件不存在".to_string()));
-        }
+        self.authorize_public_node(link, node_id, capability)
+            .await?;
         let file = self
             .visible_file_info(link, Some(node_id))
             .await
@@ -799,6 +858,7 @@ fn share_item_from_node(node: &Node, size_bytes: i64) -> PublicShareItem {
         size_bytes,
         mime_type: node.mime_type.clone(),
         asset_id: None,
+        has_motion: false,
     }
 }
 

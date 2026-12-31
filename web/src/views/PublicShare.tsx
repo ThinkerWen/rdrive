@@ -11,7 +11,7 @@ import {
   UploadSimple,
   WarningCircle,
 } from '@phosphor-icons/react'
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { ApiError, request } from '@/api'
 import { DocumentPreview } from '@/components/DocumentPreview'
 import { FileTypeIcon } from '@/components/FileIcon'
@@ -397,6 +397,7 @@ export function PublicShare({ token }: { token: string }) {
                 />
               ) : info.kind === 'file' && singleItem ? (
                 <SingleFileShare
+                  token={token}
                   info={info}
                   item={singleItem}
                   previewUrl={previewUrl}
@@ -525,6 +526,7 @@ export function PublicShare({ token }: { token: string }) {
       >
         {previewItem && (
           <PreviewBody
+            token={token}
             item={previewItem}
             url={previewUrl}
             text={textPreview}
@@ -546,6 +548,7 @@ export function PublicShare({ token }: { token: string }) {
 }
 
 function SingleFileShare({
+  token,
   info,
   item,
   previewUrl,
@@ -555,6 +558,7 @@ function SingleFileShare({
   canDownload,
   onDownload,
 }: {
+  token: string
   info: PublicLinkInfo
   item: PublicShareItem
   previewUrl: string
@@ -577,6 +581,7 @@ function SingleFileShare({
         </div>
       ) : (
         <PreviewBody
+          token={token}
           item={item}
           url={previewUrl}
           text={textPreview}
@@ -612,7 +617,115 @@ function SingleFileShare({
   )
 }
 
+function SharedMotionPhoto({ item, cover, token }: { item: PublicShareItem; cover: string; token: string }) {
+  const video = useRef<HTMLVideoElement>(null)
+  const [playing, setPlaying] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const active = useRef(false)
+  const motionUrl = `/api/v1/public/links/${encodeURIComponent(token)}/items/${encodeURIComponent(item.id)}/motion`
+  const animated = /Android/i.test(navigator.userAgent)
+  const [animation, setAnimation] = useState('')
+
+  function stop() {
+    active.current = false
+    video.current?.pause()
+    setPlaying(false)
+  }
+
+  useEffect(() => {
+    window.addEventListener('blur', stop)
+    document.addEventListener('visibilitychange', stop)
+    return () => {
+      window.removeEventListener('blur', stop)
+      document.removeEventListener('visibilitychange', stop)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!animated || !playing || animation) return
+    const abort = new AbortController()
+    void fetch(motionUrl + '?animated=true', { signal: abort.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error()
+        const data = await response.blob()
+        if (!abort.signal.aborted) setAnimation(URL.createObjectURL(data))
+      })
+      .catch(() => { if (!abort.signal.aborted) setFailed(true) })
+    return () => abort.abort()
+  }, [animated, animation, motionUrl, playing])
+
+  useEffect(() => () => { if (animation) URL.revokeObjectURL(animation) }, [animation])
+
+  function start() {
+    if (active.current) return
+    active.current = true
+    if (animated) {
+      setPlaying(true)
+      return
+    }
+    const clip = video.current
+    if (!clip) return
+    clip.currentTime = 0
+    void clip.play().catch((error) => {
+      if (error.name !== 'AbortError' && active.current) stop()
+    })
+  }
+
+  return (
+    <div className="flex max-h-[65vh] justify-center overflow-hidden rounded-xl border border-border bg-muted">
+      <div className="relative max-w-full">
+        <img className="block max-h-[65vh] w-auto max-w-full object-contain" src={cover} alt={item.name} draggable={false} />
+        {!failed && (
+          <button
+            type="button"
+            className="absolute inset-0 touch-none select-none overflow-hidden"
+            style={{ WebkitTouchCallout: 'none' }}
+            aria-label={t('gallery.holdToPlayLivePhoto', [item.name])}
+            onContextMenu={(event) => event.preventDefault()}
+            onPointerDown={(event) => {
+              if (!event.isPrimary || event.button !== 0) return
+              event.currentTarget.setPointerCapture(event.pointerId)
+              start()
+            }}
+            onPointerUp={stop}
+            onPointerCancel={stop}
+            onLostPointerCapture={stop}
+            onKeyDown={(event) => {
+              if (event.key === ' ' || event.key === 'Enter') {
+                event.preventDefault()
+                if (!event.repeat) start()
+              }
+            }}
+            onKeyUp={stop}
+            onBlur={stop}
+            onClick={(event) => { if (event.detail === 0) start() }}
+          >
+            {animated ? (
+              playing && animation && <img src={animation} alt="" draggable={false} className="pointer-events-none absolute inset-0 h-full w-full object-cover" />
+            ) : (
+              <video
+                ref={video}
+                muted
+                playsInline
+                preload="metadata"
+                disablePictureInPicture
+                className={`pointer-events-none absolute inset-0 h-full w-full object-cover transition-opacity duration-150 ${playing ? 'opacity-100' : 'opacity-0'}`}
+                src={motionUrl}
+                onPlaying={() => setPlaying(active.current)}
+                onEnded={stop}
+                onError={() => { stop(); setFailed(true) }}
+              />
+            )}
+            <span className="pointer-events-none absolute left-3 top-3 rounded-full bg-black/45 px-2.5 py-1 text-xs font-semibold tracking-wide text-white backdrop-blur">◎ LIVE</span>
+          </button>
+        )}
+      </div>
+    </div>
+  )
+}
+
 function PreviewBody({
+  token,
   item,
   url,
   text,
@@ -623,6 +736,7 @@ function PreviewBody({
   isAudio,
   isText,
 }: {
+  token: string
   item: PublicShareItem
   url: string
   text: string | null
@@ -642,6 +756,9 @@ function PreviewBody({
     )
   }
   if (error) return null
+  if (isImage && url && item.has_motion) {
+    return <SharedMotionPhoto key={url} item={item} cover={url} token={token} />
+  }
   if (isImage && url) {
     return (
       <div className="flex max-h-[65vh] items-center justify-center overflow-hidden rounded-xl border border-border bg-muted">

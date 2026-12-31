@@ -638,6 +638,8 @@ pub struct PublicShareItem {
     pub mime_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset_id: Option<String>,
+    #[serde(default)]
+    pub has_motion: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
