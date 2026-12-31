@@ -1,11 +1,15 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::{
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode, header},
 };
-use rdrive_application::{AppConfig, DriveService};
-use rdrive_domain::LOCAL_STORAGE_ID;
+use rdrive_application::{
+    AppConfig, DriveService, MediaCompressionInput, MediaCompressionOutput, MediaProcessInput,
+    MediaProcessOutput, MediaProcessor,
+};
+use rdrive_domain::{AppError, LOCAL_STORAGE_ID};
 use rdrive_http::{HttpOptions, build_router};
 use rdrive_infra::{
     Argon2PasswordHasher, LocalBlobStore, LocalMediaProcessor, SqliteStore, StorageRouter,
@@ -15,6 +19,10 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 async fn app() -> axum::Router {
+    app_with_media(Arc::new(LocalMediaProcessor::new())).await
+}
+
+async fn app_with_media(media: Arc<dyn MediaProcessor>) -> axum::Router {
     let directory = tempfile::tempdir().unwrap().keep();
     let store = SqliteStore::connect(directory.join("rdrive.db"))
         .await
@@ -30,7 +38,7 @@ async fn app() -> axum::Router {
         Arc::new(blobs),
         Arc::new(Argon2PasswordHasher),
         Arc::new(SystemClock),
-        Arc::new(LocalMediaProcessor::new()),
+        media,
         AppConfig::default(),
     ));
     build_router(
@@ -97,7 +105,9 @@ async fn imagebed_token_upload_idempotency_and_public_short_link() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(json(response).await["enabled"], false);
+    let initial = json(response).await;
+    assert_eq!(initial["enabled"], false);
+    assert_eq!(initial["compression_enabled"], true);
 
     let response = app
         .clone()
@@ -114,6 +124,24 @@ async fn imagebed_token_upload_idempotency_and_public_short_link() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(json(response).await["enabled"], true);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/admin/settings/imagebed/compression")
+                .header(header::AUTHORIZATION, format!("Bearer {session}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"enabled": false}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let settings = json(response).await;
+    assert_eq!(settings["enabled"], true);
+    assert_eq!(settings["compression_enabled"], false);
 
     let response = app
         .clone()
@@ -372,7 +400,9 @@ async fn imagebed_feature_toggle_defaults_off_and_gates_upload_and_public_links(
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(json(response).await["enabled"], false);
+    let initial = json(response).await;
+    assert_eq!(initial["enabled"], false);
+    assert_eq!(initial["compression_enabled"], true);
 
     let png = png_fixture();
     let (content_type, body) = multipart("file", "off.png", &png);
@@ -421,6 +451,22 @@ async fn imagebed_feature_toggle_defaults_off_and_gates_upload_and_public_links(
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(json(response).await["enabled"], true);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/admin/settings/imagebed/compression")
+                .header(header::AUTHORIZATION, format!("Bearer {session}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"enabled": false}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json(response).await["compression_enabled"], false);
 
     let response = app
         .clone()
@@ -624,4 +670,244 @@ async fn imagebed_feature_toggle_defaults_off_and_gates_upload_and_public_links(
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(json(response).await["items"].as_array().unwrap().len(), 0);
+}
+
+struct FakeWebpMedia {
+    webp: Vec<u8>,
+    calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl MediaProcessor for FakeWebpMedia {
+    async fn process(&self, _input: MediaProcessInput) -> Result<MediaProcessOutput, AppError> {
+        Ok(MediaProcessOutput::ready())
+    }
+
+    async fn compress_image(
+        &self,
+        input: MediaCompressionInput,
+    ) -> Result<MediaCompressionOutput, AppError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let path = input.work_dir.join("fake-compressed.webp");
+        tokio::fs::write(&path, &self.webp)
+            .await
+            .map_err(|error| AppError::Internal(format!("写入测试 WebP 失败: {error}")))?;
+        Ok(MediaCompressionOutput {
+            path,
+            mime_type: "image/webp".to_string(),
+            extension: "webp".to_string(),
+        })
+    }
+}
+
+fn webp_fixture() -> Vec<u8> {
+    hex::decode(
+        "52494646240000005745425056503820180000003001009d012a0100010003003425a400037000fefb940000",
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn imagebed_compression_switch_applies_only_to_new_uploads() {
+    let webp = webp_fixture();
+    let media = Arc::new(FakeWebpMedia {
+        webp: webp.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let app = app_with_media(media.clone()).await;
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/initialize")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username": "compressowner", "password": "correct-horse"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let session = json(response).await["token"].as_str().unwrap().to_string();
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/admin/settings/imagebed")
+                .header(header::AUTHORIZATION, format!("Bearer {session}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"enabled": true}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json(response).await["compression_enabled"], true);
+
+    let png = png_fixture();
+    let (content_type, body) = multipart("file", "photo.png", &png);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/imagebed/images")
+                .header(header::AUTHORIZATION, format!("Bearer {session}"))
+                .header(header::CONTENT_TYPE, &content_type)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let compressed = json(response).await;
+    assert_eq!(compressed["extension"], "webp");
+    assert_eq!(compressed["content_type"], "image/webp");
+    assert_eq!(compressed["name"], "photo.webp");
+    assert_eq!(compressed["size_bytes"], webp.len() as i64);
+    let compressed_slug = compressed["slug"].as_str().unwrap().to_string();
+    assert!(
+        compressed["url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/i/{compressed_slug}.webp"))
+    );
+    assert_eq!(media.calls.load(Ordering::SeqCst), 1);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/i/{compressed_slug}.webp"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/webp");
+    assert_eq!(
+        &to_bytes(response.into_body(), 1024 * 1024).await.unwrap()[..],
+        &webp[..]
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/i/{compressed_slug}.png"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/admin/settings/imagebed/compression")
+                .header(header::AUTHORIZATION, format!("Bearer {session}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"enabled": false}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let settings = json(response).await;
+    assert_eq!(settings["enabled"], true);
+    assert_eq!(settings["compression_enabled"], false);
+
+    let (content_type, body) = multipart("file", "plain.png", &png);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/imagebed/images")
+                .header(header::AUTHORIZATION, format!("Bearer {session}"))
+                .header(header::CONTENT_TYPE, &content_type)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let original = json(response).await;
+    assert_eq!(original["extension"], "png");
+    assert_eq!(original["content_type"], "image/png");
+    assert_eq!(original["size_bytes"], png.len() as i64);
+    assert_eq!(media.calls.load(Ordering::SeqCst), 1);
+    let original_slug = original["slug"].as_str().unwrap().to_string();
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/i/{original_slug}.png"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(
+        &to_bytes(response.into_body(), 1024 * 1024).await.unwrap()[..],
+        &png[..]
+    );
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/v1/admin/settings/imagebed/compression")
+                .header(header::AUTHORIZATION, format!("Bearer {session}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"enabled": true}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/i/{original_slug}.png"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        &to_bytes(response.into_body(), 1024 * 1024).await.unwrap()[..],
+        &png[..]
+    );
+
+    let (content_type, body) = multipart("file", "again.png", &png);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/imagebed/images")
+                .header(header::AUTHORIZATION, format!("Bearer {session}"))
+                .header(header::CONTENT_TYPE, &content_type)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(json(response).await["extension"], "webp");
+    assert_eq!(media.calls.load(Ordering::SeqCst), 2);
 }

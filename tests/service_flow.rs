@@ -4,10 +4,10 @@ use bytes::Bytes;
 use futures_util::stream;
 use rdrive_application::{
     AppConfig, ChunkStream, CollectionInput, CollectionUpdateInput, CreateLink, DocumentInput,
-    DriveService, DriveStore, ImagebedSettingsUpdate, ImagebedUploadInput, InitializeOwner,
-    LoginRequest, MediaUpdateInput, NewUpload, PairDeviceInput, S3StorageSettingsUpdate,
-    StorageBackend, StorageSettingsUpdate, SyncApplyResult, SyncMutation, UploadLookupInput,
-    UploadPolicyInput,
+    DriveService, DriveStore, ImagebedCompressionUpdate, ImagebedSettingsUpdate,
+    ImagebedUploadInput, InitializeOwner, LoginRequest, MediaUpdateInput, NewUpload,
+    PairDeviceInput, S3StorageSettingsUpdate, StorageBackend, StorageSettingsUpdate,
+    SyncApplyResult, SyncMutation, UploadLookupInput, UploadPolicyInput,
 };
 use rdrive_domain::{
     AppError, LOCAL_STORAGE_ID, MediaSearchFilter, NodeKind, NodeSpace, UploadConflictPolicy,
@@ -1986,6 +1986,10 @@ async fn imagebed_published_version_is_locked_after_overwrite() {
         .update_imagebed_settings(owner, ImagebedSettingsUpdate { enabled: true })
         .await
         .unwrap();
+    service
+        .update_imagebed_compression(owner, ImagebedCompressionUpdate { enabled: false })
+        .await
+        .unwrap();
     let bytes = b"published-image-v1".to_vec();
     let source = directory.path().join("published.png");
     std::fs::write(&source, &bytes).unwrap();
@@ -2080,6 +2084,10 @@ async fn imagebed_uploads_stay_in_hidden_folder_and_out_of_media_album() {
     let owner = &auth.user.id;
     service
         .update_imagebed_settings(owner, ImagebedSettingsUpdate { enabled: true })
+        .await
+        .unwrap();
+    service
+        .update_imagebed_compression(owner, ImagebedCompressionUpdate { enabled: false })
         .await
         .unwrap();
     let imagebed_bytes = b"imagebed-png-content".to_vec();

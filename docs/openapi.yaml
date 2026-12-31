@@ -2682,6 +2682,25 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
 
+  /admin/settings/imagebed/compression:
+    put:
+      tags: [imagebed]
+      summary: 设置新上传图床图片是否自动压缩为 WebP
+      description: 默认开启。开关只影响之后的上传；关闭不会还原已压缩图片。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ImagebedCompressionUpdate" }
+      responses:
+        "200":
+          description: 更新后的图床设置
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ImagebedSettingsView" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
   /admin/settings/imagebed/authorization:
     post:
       tags: [imagebed]
@@ -3708,9 +3727,10 @@ components:
         max_imagebed_bytes: { type: [integer, "null"], minimum: 1 }
     ImagebedSettingsView:
       type: object
-      required: [enabled, public_base_url, max_upload_bytes, defaults, overrides, upload_scope, authorization]
+      required: [enabled, compression_enabled, public_base_url, max_upload_bytes, defaults, overrides, upload_scope, authorization]
       properties:
         enabled: { type: boolean }
+        compression_enabled: { type: boolean }
         public_base_url: { type: [string, "null"] }
         max_upload_bytes: { type: integer, minimum: 1 }
         defaults: { $ref: "#/components/schemas/ImagebedOverrides" }
@@ -3719,6 +3739,12 @@ components:
         authorization: { $ref: "#/components/schemas/ImagebedAuthorizationView" }
     ImagebedSettingsUpdate:
       type: object
+      required: [enabled]
+      properties:
+        enabled: { type: boolean }
+    ImagebedCompressionUpdate:
+      type: object
+      additionalProperties: false
       required: [enabled]
       properties:
         enabled: { type: boolean }

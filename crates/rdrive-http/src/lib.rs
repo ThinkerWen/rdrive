@@ -221,6 +221,10 @@ pub fn build_router(service: Arc<DriveService>, options: HttpOptions) -> Router 
             put(imagebed::update_imagebed_overrides),
         )
         .route(
+            "/admin/settings/imagebed/compression",
+            put(imagebed::update_imagebed_compression),
+        )
+        .route(
             "/admin/settings/imagebed/authorization",
             post(imagebed::reset_imagebed_authorization),
         )

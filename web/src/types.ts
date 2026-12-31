@@ -372,6 +372,7 @@ export interface ImagebedAuthorizationView {
 
 export interface ImagebedSettingsView {
   enabled: boolean
+  compression_enabled: boolean
   public_base_url: string | null
   max_upload_bytes: number
   defaults: ImagebedOverrides

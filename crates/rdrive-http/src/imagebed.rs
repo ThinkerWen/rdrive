@@ -13,8 +13,9 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use rdrive_application::{
-    ImagebedImageView, ImagebedSettingsUpdate, ImagebedSettingsView, ImagebedUploadInput,
-    ImagebedUploadView, IssuedImagebedAuthorization, ResetImagebedAuthorization,
+    ImagebedCompressionUpdate, ImagebedImageView, ImagebedSettingsUpdate, ImagebedSettingsView,
+    ImagebedUploadInput, ImagebedUploadView, IssuedImagebedAuthorization,
+    ResetImagebedAuthorization,
 };
 use rdrive_domain::AppError;
 use serde::Serialize;
@@ -91,6 +92,20 @@ pub(super) async fn update_imagebed_overrides(
         state
             .service
             .update_imagebed_overrides(&user.id, input)
+            .await?,
+    ))
+}
+
+pub(super) async fn update_imagebed_compression(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<ImagebedCompressionUpdate>,
+) -> ApiResult<Json<ImagebedSettingsView>> {
+    let user = authenticate_user(&state, &headers).await?;
+    Ok(Json(
+        state
+            .service
+            .update_imagebed_compression(&user.id, input)
             .await?,
     ))
 }

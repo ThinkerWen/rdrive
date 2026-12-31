@@ -43,14 +43,17 @@ impl DriveService {
         owner_id: &str,
     ) -> Result<ImagebedSettingsView, AppError> {
         let enabled = self.store.imagebed_enabled().await?;
+        let compression_enabled = self.store.imagebed_compression_enabled().await?;
+        let now = self.clock.now();
         let token = self
             .store
-            .active_api_token(owner_id, IMAGEBED_PURPOSE, self.clock.now())
+            .active_api_token(owner_id, IMAGEBED_PURPOSE, now)
             .await?;
         let overrides = self.site_overrides().await?;
         let site = overrides.resolve(&self.config);
         Ok(ImagebedSettingsView {
             enabled,
+            compression_enabled,
             public_base_url: site.public_base_url,
             max_upload_bytes: site.max_imagebed_bytes,
             defaults: crate::ImagebedOverrides {
@@ -88,6 +91,17 @@ impl DriveService {
         input.validate()?;
         self.store
             .patch_site_overrides(serde_json::json!(input), self.clock.now())
+            .await?;
+        self.imagebed_settings(owner_id).await
+    }
+
+    pub async fn update_imagebed_compression(
+        &self,
+        owner_id: &str,
+        input: ImagebedCompressionUpdate,
+    ) -> Result<ImagebedSettingsView, AppError> {
+        self.store
+            .save_imagebed_compression_enabled(input.enabled, self.clock.now())
             .await?;
         self.imagebed_settings(owner_id).await
     }
@@ -153,7 +167,8 @@ impl DriveService {
         if input.size_bytes <= 0 {
             return Err(AppError::BadRequest("图片文件不能为空".to_string()));
         }
-        if input.size_bytes > self.site_settings().await?.max_imagebed_bytes {
+        let max_upload_bytes = self.site_settings().await?.max_imagebed_bytes;
+        if input.size_bytes > max_upload_bytes {
             return Err(AppError::PayloadTooLarge("图片超过图床上传大小限制".into()));
         }
         let now = self.clock.now();
@@ -189,6 +204,45 @@ impl DriveService {
         if source_size != input.size_bytes as u64 {
             return Err(AppError::BadRequest("图片暂存大小不一致".to_string()));
         }
+        let mut upload_name = input.name.clone();
+        let mut upload_mime_type = input.mime_type.clone();
+        let mut upload_extension = extension.clone();
+        let mut upload_size_bytes = input.size_bytes;
+        let mut upload_source_path = input.source_path.clone();
+        let compression_enabled = self.store.imagebed_compression_enabled().await?;
+        let representation = if compression_enabled {
+            "compressed"
+        } else {
+            "original"
+        };
+        let mut compression_workspace = None;
+        if compression_enabled && extension != "webp" {
+            let workspace = tempfile::tempdir()
+                .map_err(|error| AppError::Internal(format!("创建图片压缩目录失败: {error}")))?;
+            let compressed = self
+                .media
+                .compress_image(MediaCompressionInput {
+                    work_dir: workspace.path().to_path_buf(),
+                    source_path: input.source_path.clone(),
+                    name: input.name.clone(),
+                    mime_type: input.mime_type.clone(),
+                })
+                .await?;
+            let (size_bytes, _) = super::operations::checksum_file(&compressed.path).await?;
+            if size_bytes > u64::try_from(max_upload_bytes).unwrap_or(0) {
+                return Err(AppError::PayloadTooLarge(
+                    "压缩后的图片超过图床上传大小限制".into(),
+                ));
+            }
+            upload_name = compressed_name(&input.name, &compressed.extension);
+            upload_mime_type = compressed.mime_type;
+            upload_extension = compressed.extension;
+            upload_size_bytes = i64::try_from(size_bytes)
+                .map_err(|_| AppError::Internal("压缩图片大小无效".to_string()))?;
+            upload_source_path = compressed.path;
+            compression_workspace = Some(workspace);
+        }
+        let _compression_workspace = compression_workspace;
         let folder = self.ensure_imagebed_folder(owner_id, now).await?;
         let session = self
             .create_upload_session(
@@ -196,9 +250,9 @@ impl DriveService {
                 NodeSpace::Default,
                 NewUpload {
                     parent_id: Some(folder.id),
-                    name: input.name,
-                    size_bytes: input.size_bytes,
-                    mime_type: input.mime_type,
+                    name: upload_name,
+                    size_bytes: upload_size_bytes,
+                    mime_type: upload_mime_type,
                     chunk_size: None,
                 },
                 false,
@@ -207,9 +261,9 @@ impl DriveService {
         let upload_result = async {
             for part_no in 1..=session.part_count {
                 let offset = (part_no - 1) * session.chunk_size;
-                let part_len = (input.size_bytes - offset).min(session.chunk_size);
+                let part_len = (upload_size_bytes - offset).min(session.chunk_size);
                 let mut file =
-                    tokio::fs::File::open(&input.source_path)
+                    tokio::fs::File::open(&upload_source_path)
                         .await
                         .map_err(|error| {
                             AppError::Internal(format!("打开图片暂存文件失败: {error}"))
@@ -262,8 +316,8 @@ impl DriveService {
                 node_id: completed.node.id.clone(),
                 node_version_id: version_id.clone(),
                 slug: slug.clone(),
-                extension: extension.clone(),
-                representation: "original".to_string(),
+                extension: upload_extension.clone(),
+                representation: representation.to_string(),
                 mime_type: completed.node.mime_type.clone(),
                 size_bytes: completed.node.size_bytes,
                 checksum_sha256: checksum_sha256.clone(),
@@ -279,7 +333,7 @@ impl DriveService {
                     width: None,
                     height: None,
                     slug,
-                    extension,
+                    extension: upload_extension.clone(),
                     expires_at: input.expires_at,
                     deduplicated: completed.blob_reused,
                 };
@@ -451,4 +505,13 @@ impl DriveService {
         .await?;
         Ok(())
     }
+}
+
+fn compressed_name(name: &str, extension: &str) -> String {
+    let stem = name
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .filter(|stem| !stem.trim().is_empty())
+        .unwrap_or(name);
+    format!("{stem}.{extension}")
 }

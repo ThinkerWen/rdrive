@@ -33,7 +33,7 @@ RDrive is built with Rust, Axum, SQLite, and React. The server handles files, me
 | Document preview | Markdown, CSV, syntax highlighting, text editing, ETag concurrency protection, and version history |
 | Sharing | Short links, passwords, expiry, view and download limits, album sharing, per-share management, and automatic cleanup after expiration |
 | Private vault | Unlocked with a separate password and isolated from media, search, sharing, trash, and sync data |
-| Image hosting | Optional image-host module with short links, access tokens, and a PicGo-compatible upload endpoint |
+| Image hosting | Optional image-host module with short links, access tokens, a PicGo-compatible upload endpoint, and a default-on WebP compression switch |
 | Deduplication and sync | Global content deduplication, references, device pairing, incremental changes, tombstones, and offline operations |
 | Storage and backup | Local disk, a single S3-compatible backend, online migration, integrity checks, scheduled snapshots, and restore |
 | Accounts and security | Argon2id, session management, HttpOnly cookies, Bearer tokens, avatars, and basic security settings |
@@ -100,6 +100,8 @@ Each package contains `rdrive`, `rdrive-worker`, `rdrive-migrate`, `rdrive-admin
 
 RDrive reads `.env` from the working directory and falls back to process environment variables. Native packages do not bundle FFmpeg, HEIC decoders, or other external tools. Missing tools do not block uploads, but the related thumbnails or video previews cannot be generated. Thumbnails and previews are encoded as WebP when `cwebp` is available and automatically fall back to JPEG otherwise. The Docker image includes FFmpeg, `heif-convert`, `cwebp` (from the `webp` package), `tini`, and the tools needed by its health check.
 
+Image hosting compresses new uploads to WebP by default (longest edge up to 2560 px) and stores only the compressed file. The switch in the image-host settings only affects future uploads: turning it off stores new images as-is, and existing images are never rewritten. Image conversion requires `ffmpeg` and `cwebp`, while GIF conversion requires `gif2webp` from the `webp` package.
+
 ## Mobile App
 
 [RDrive App](https://github.com/ThinkerWen/rdrive-app) is the companion Flutter client, currently Android-first. It connects to the same RDrive server and provides:
@@ -145,7 +147,8 @@ Requirements:
 - Node.js 22+ and pnpm 10+
 - Optional: `ffmpeg` and `ffprobe`
 - Optional: `heif-convert` on Linux; `sips` is available through macOS
-- Optional: `cwebp` (libwebp) for WebP thumbnails and previews; JPEG is used when it is unavailable
+- Optional: `cwebp` (libwebp) for WebP thumbnails, previews, and image-host compression; JPEG is used when it is unavailable
+- Optional: `gif2webp` (libwebp) for converting animated GIF uploads in the image host
 
 ```bash
 cp .env.example .env

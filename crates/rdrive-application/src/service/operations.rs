@@ -1044,10 +1044,10 @@ async fn download_remote_bundle(
     Ok(())
 }
 
-async fn checksum_file(path: &Path) -> Result<(u64, String), AppError> {
+pub(super) async fn checksum_file(path: &Path) -> Result<(u64, String), AppError> {
     let mut file = tokio::fs::File::open(path)
         .await
-        .map_err(|error| AppError::NotFound(format!("备份文件不可读: {error}")))?;
+        .map_err(|error| AppError::NotFound(format!("文件不可读: {error}")))?;
     let mut hasher = Sha256::new();
     let mut total = 0_u64;
     let mut buffer = vec![0_u8; 256 * 1024];
@@ -1055,7 +1055,7 @@ async fn checksum_file(path: &Path) -> Result<(u64, String), AppError> {
         let count = file
             .read(&mut buffer)
             .await
-            .map_err(|error| AppError::Internal(format!("读取备份文件失败: {error}")))?;
+            .map_err(|error| AppError::Internal(format!("读取文件失败: {error}")))?;
         if count == 0 {
             break;
         }

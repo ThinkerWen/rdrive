@@ -123,6 +123,7 @@ export function SettingsView({
   const [resetImagebed, setResetImagebed] = useState(false)
   const [resettingImagebed, setResettingImagebed] = useState(false)
   const [togglingImagebed, setTogglingImagebed] = useState(false)
+  const [togglingImagebedCompression, setTogglingImagebedCompression] = useState(false)
   const [issuedAuthorization, setIssuedAuthorization] =
     useState<IssuedImagebedAuthorization | null>(null)
   const [avatarBusy, setAvatarBusy] = useState(false)
@@ -297,6 +298,27 @@ export function SettingsView({
       notify(errorMessage(cause), 'error')
     } finally {
       setTogglingImagebed(false)
+    }
+  }
+
+  async function toggleImagebedCompression(enabled: boolean) {
+    if (togglingImagebedCompression) return
+    setTogglingImagebedCompression(true)
+    try {
+      const result = await api.put<ImagebedSettingsView>(
+        '/admin/settings/imagebed/compression',
+        { enabled },
+      )
+      setImagebed(result)
+      notify(
+        result.compression_enabled
+          ? t('settings.imagebedCompressionEnabled')
+          : t('settings.imagebedCompressionDisabled'),
+      )
+    } catch (cause) {
+      notify(errorMessage(cause), 'error')
+    } finally {
+      setTogglingImagebedCompression(false)
     }
   }
 
@@ -723,6 +745,31 @@ export function SettingsView({
                             {[' ', t('settings.saveImageBedSettings'), ' ']}</Button>
                         </div>
                       </form>
+                    </CardContent>
+                    <CardContent className="border-t pt-5">
+                      <div className="flex flex-col gap-4">
+                        <div className="flex items-start justify-between gap-4">
+                          <div>
+                            <div className="text-sm font-medium">
+                              {t('settings.compressImageBedImages')}
+                            </div>
+                            <p className="mt-1 text-xs leading-5 text-muted-foreground">
+                              {t('settings.compressImageBedImagesDescription')}
+                            </p>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2">
+                            {togglingImagebedCompression && <Spinner />}
+                            <Switch
+                              checked={imagebed.compression_enabled}
+                              disabled={togglingImagebedCompression}
+                              aria-label={t('settings.compressImageBedImages')}
+                              onCheckedChange={(checked) =>
+                                void toggleImagebedCompression(checked)
+                              }
+                            />
+                          </div>
+                        </div>
+                      </div>
                     </CardContent>
                     {imagebed.enabled && (
                       <CardContent className="flex flex-col gap-5">

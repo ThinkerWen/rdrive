@@ -8,7 +8,8 @@ use std::{
 
 use async_trait::async_trait;
 use rdrive_application::{
-    MediaProcessInput, MediaProcessOutput, MediaProcessor, ProcessedDerivative,
+    MediaCompressionInput, MediaCompressionOutput, MediaProcessInput, MediaProcessOutput,
+    MediaProcessor, ProcessedDerivative,
 };
 use rdrive_domain::{AppError, MediaMetadata};
 use serde_json::{Map, Value};
@@ -31,6 +32,7 @@ const TOOL_OUTPUT_LIMIT: usize = 64 * 1024;
 const IMAGE_DERIVATIVES: &[(&str, u32)] =
     &[("preview_web", 2048), ("thumb_md", 1024), ("thumb_sm", 512)];
 const WEBP_QUALITY: &str = "82";
+const IMAGEBED_WEBP_MAX_EDGE: u32 = 2560;
 
 pub struct LocalMediaProcessor {
     permit: Arc<Semaphore>,
@@ -39,6 +41,7 @@ pub struct LocalMediaProcessor {
     heif_convert: Option<PathBuf>,
     sips: Option<PathBuf>,
     cwebp: Option<PathBuf>,
+    gif2webp: Option<PathBuf>,
     command_timeout: Duration,
 }
 
@@ -55,6 +58,7 @@ impl LocalMediaProcessor {
             heif_convert: find_tool("RDRIVE_HEIF_CONVERT", "heif-convert"),
             sips: find_tool("RDRIVE_SIPS", "sips"),
             cwebp: find_tool("RDRIVE_CWEBP", "cwebp"),
+            gif2webp: find_tool("RDRIVE_GIF2WEBP", "gif2webp"),
             command_timeout: Duration::from_secs(90),
         }
     }
@@ -296,6 +300,94 @@ impl LocalMediaProcessor {
                 (raster.to_path_buf(), "image/jpeg")
             }
         }
+    }
+
+    async fn compress_to_webp(
+        &self,
+        input: &MediaCompressionInput,
+    ) -> Result<MediaCompressionOutput, AppError> {
+        let target = input.work_dir.join("imagebed-compressed.webp");
+        if input.mime_type.eq_ignore_ascii_case("image/gif") {
+            let tool = self.gif2webp.as_ref().ok_or_else(|| {
+                AppError::Internal("当前主机缺少 gif2webp，无法压缩 GIF 图片".to_string())
+            })?;
+            let args = vec![
+                OsString::from("-quiet"),
+                OsString::from("-lossy"),
+                OsString::from("-q"),
+                OsString::from(WEBP_QUALITY),
+                OsString::from("-m"),
+                OsString::from("4"),
+                OsString::from("-metadata"),
+                OsString::from("none"),
+                input.source_path.as_os_str().to_os_string(),
+                OsString::from("-o"),
+                target.as_os_str().to_os_string(),
+            ];
+            self.run_capture(tool, &args).await?;
+        } else {
+            if input.mime_type.eq_ignore_ascii_case("image/png")
+                && is_apng(&input.source_path).await
+            {
+                return Err(AppError::BadRequest(
+                    "暂不支持压缩动态 PNG 图片".to_string(),
+                ));
+            }
+            let ffmpeg = self.ffmpeg.as_ref().ok_or_else(|| {
+                AppError::Internal("当前主机缺少 ffmpeg，无法解码待压缩图片".to_string())
+            })?;
+            let cwebp = self.cwebp.as_ref().ok_or_else(|| {
+                AppError::Internal("当前主机缺少 cwebp，无法生成 WebP 图片".to_string())
+            })?;
+            let raster = input.work_dir.join("imagebed-raster.png");
+            let filter = format!(
+                "scale='min({IMAGEBED_WEBP_MAX_EDGE},iw)':'min({IMAGEBED_WEBP_MAX_EDGE},ih)':force_original_aspect_ratio=decrease"
+            );
+            let decode_args = vec![
+                OsString::from("-hide_banner"),
+                OsString::from("-loglevel"),
+                OsString::from("error"),
+                OsString::from("-nostdin"),
+                OsString::from("-y"),
+                OsString::from("-i"),
+                input.source_path.as_os_str().to_os_string(),
+                OsString::from("-map_metadata"),
+                OsString::from("-1"),
+                OsString::from("-vf"),
+                OsString::from(filter),
+                OsString::from("-frames:v"),
+                OsString::from("1"),
+                OsString::from("-f"),
+                OsString::from("image2"),
+                OsString::from("-update"),
+                OsString::from("1"),
+                raster.as_os_str().to_os_string(),
+            ];
+            self.run_capture(ffmpeg, &decode_args).await?;
+            let encode_args = vec![
+                OsString::from("-quiet"),
+                OsString::from("-q"),
+                OsString::from(WEBP_QUALITY),
+                OsString::from("-m"),
+                OsString::from("4"),
+                OsString::from("-metadata"),
+                OsString::from("none"),
+                raster.as_os_str().to_os_string(),
+                OsString::from("-o"),
+                target.as_os_str().to_os_string(),
+            ];
+            self.run_capture(cwebp, &encode_args).await?;
+        }
+        if !file_exists(&target).await {
+            return Err(AppError::Internal(
+                "WebP 压缩工具未生成输出文件".to_string(),
+            ));
+        }
+        Ok(MediaCompressionOutput {
+            path: target,
+            mime_type: "image/webp".to_string(),
+            extension: "webp".to_string(),
+        })
     }
 
     async fn decode_heic(&self, source: &Path, work_dir: &Path) -> Result<PathBuf, DecodeError> {
@@ -770,6 +862,45 @@ impl MediaProcessor for LocalMediaProcessor {
                 .await;
             attach_metadata(&mut output, extraction);
             Ok(output)
+        }
+    }
+
+    async fn compress_image(
+        &self,
+        input: MediaCompressionInput,
+    ) -> Result<MediaCompressionOutput, AppError> {
+        let _permit = self
+            .permit
+            .acquire()
+            .await
+            .map_err(|_| AppError::Internal("媒体处理器已关闭".to_string()))?;
+        self.compress_to_webp(&input).await
+    }
+}
+
+async fn is_apng(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path).await else {
+        return false;
+    };
+    let mut signature = [0_u8; 8];
+    if file.read_exact(&mut signature).await.is_err() || signature != *b"\x89PNG\r\n\x1a\n" {
+        return false;
+    }
+    loop {
+        let mut header = [0_u8; 8];
+        if file.read_exact(&mut header).await.is_err() {
+            return false;
+        }
+        let length = u32::from_be_bytes(header[..4].try_into().unwrap_or([0; 4])) as i64;
+        if &header[4..] == b"acTL" {
+            return true;
+        }
+        if &header[4..] == b"IDAT" {
+            return false;
+        }
+        let next = length.saturating_add(4);
+        if file.seek(std::io::SeekFrom::Current(next)).await.is_err() {
+            return false;
         }
     }
 }

@@ -448,6 +448,18 @@ impl DriveStore for SqliteStore {
         SqliteStore::save_imagebed_enabled(self, enabled, now).await
     }
 
+    async fn imagebed_compression_enabled(&self) -> Result<bool, AppError> {
+        SqliteStore::imagebed_compression_enabled(self).await
+    }
+
+    async fn save_imagebed_compression_enabled(
+        &self,
+        enabled: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        SqliteStore::save_imagebed_compression_enabled(self, enabled, now).await
+    }
+
     async fn instance_id(&self) -> Result<Option<String>, AppError> {
         SqliteStore::instance_id(self).await
     }

@@ -210,6 +210,7 @@ pub struct ImagebedAuthorizationView {
 #[derive(Debug, Clone, Serialize)]
 pub struct ImagebedSettingsView {
     pub enabled: bool,
+    pub compression_enabled: bool,
     pub public_base_url: Option<String>,
     pub max_upload_bytes: i64,
     pub defaults: ImagebedOverrides,
@@ -220,6 +221,11 @@ pub struct ImagebedSettingsView {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ImagebedSettingsUpdate {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ImagebedCompressionUpdate {
     pub enabled: bool,
 }
 
@@ -1204,6 +1210,21 @@ pub struct MediaProcessInput {
     pub name: String,
     pub mime_type: String,
     pub motion_source: Option<MotionSourceInput>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaCompressionInput {
+    pub work_dir: PathBuf,
+    pub source_path: PathBuf,
+    pub name: String,
+    pub mime_type: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaCompressionOutput {
+    pub path: PathBuf,
+    pub mime_type: String,
+    pub extension: String,
 }
 
 #[derive(Debug, Clone)]

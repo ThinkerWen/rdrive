@@ -33,7 +33,7 @@ RDrive 使用 Rust、Axum、SQLite 与 React 构建。服务端负责文件、�
 | 文档预览 | Markdown、CSV、代码高亮、文本编辑、ETag 并发保护与版本记录 |
 | 分享与协作 | 短链、密码、有效期、访问与下载限制、相册分享、独立分享管理与失效回收 |
 | 私密空间 | 独立密码解锁，与媒体、搜索、分享、回收站及同步数据隔离 |
-| 图床 | 可独立开关图床模块，提供短链、访问令牌和 PicGo 兼容上传接口 |
+| 图床 | 可独立开关图床模块，提供短链、访问令牌、PicGo 兼容上传接口以及默认开启的 WebP 压缩开关 |
 | 去重与同步 | 全局内容去重、引用保存、设备配对、增量变更、墓碑与离线操作 |
 | 存储与备份 | 本地磁盘与单个 S3 兼容后端、在线迁移、完整性校验、定时快照与恢复 |
 | 账号与安全 | Argon2id、会话管理、HttpOnly Cookie、Bearer Token、头像与基础安全设置 |
@@ -100,6 +100,8 @@ docker compose down
 
 RDrive 会优先读取当前目录的 `.env` 或进程环境变量。原生运行不内置 FFmpeg、HEIC 解码器等外部工具；缺少这些工具不会阻止上传，但无法生成对应缩略图或视频预览。缩略图与预览图在系统存在 `cwebp` 时输出 WebP，否则自动回退为 JPEG。Docker 镜像已包含 FFmpeg、`heif-convert`、`cwebp`（`webp` 包）、`tini` 与健康检查所需工具。
 
+图床默认将新上传的图片压缩为 WebP（最长边不超过 2560 px），并且只保存压缩后的文件。图床设置中的开关只影响之后的上传：关闭后新图片按原样保存，已有图片不会被改写。图片转换需要 `ffmpeg` 与 `cwebp`，GIF 转换需要 `webp` 包提供的 `gif2webp`。
+
 ## 移动端
 
 [RDrive App](https://github.com/ThinkerWen/rdrive-app) 是配套的 Flutter 客户端，当前以 Android 为主。它连接同一个 RDrive 服务，主要提供：
@@ -145,7 +147,8 @@ chown -R 10001:10001 ./rdrive-data
 - Node.js 22+ 与 pnpm 10+
 - 可选：`ffmpeg`、`ffprobe`
 - 可选：Linux 使用 `heif-convert`，macOS 可使用系统 `sips`
-- 可选：`cwebp`（libwebp），用于生成 WebP 缩略图与预览图；不可用时自动回退 JPEG
+- 可选：`cwebp`（libwebp），用于生成 WebP 缩略图、预览图与图床压缩；不可用时自动回退 JPEG
+- 可选：`gif2webp`（libwebp），用于转换图床中上传的动态 GIF
 
 ```bash
 cp .env.example .env

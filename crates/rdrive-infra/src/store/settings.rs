@@ -95,30 +95,40 @@ impl SqliteStore {
         Ok(exists > 0)
     }
 
-    pub(crate) async fn imagebed_enabled(&self) -> Result<bool, AppError> {
+    async fn imagebed_config_values(&self) -> Result<(bool, bool), AppError> {
         let value: Option<String> =
             sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'imagebed'")
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(database_error)?;
         let Some(value) = value else {
-            return Ok(false);
+            return Ok((false, true));
         };
         let value = serde_json::from_str::<serde_json::Value>(&value)
             .map_err(|error| AppError::Internal(format!("解析图床设置失败: {error}")))?;
-        Ok(value
+        let enabled = value
             .get("enabled")
             .and_then(serde_json::Value::as_bool)
             .or_else(|| value.as_bool())
-            .unwrap_or(false))
+            .unwrap_or(false);
+        let compression_enabled = value
+            .get("compress_images")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        Ok((enabled, compression_enabled))
     }
 
-    pub(crate) async fn save_imagebed_enabled(
+    async fn save_imagebed_config_values(
         &self,
         enabled: bool,
+        compression_enabled: bool,
         now: DateTime<Utc>,
     ) -> Result<(), AppError> {
-        let value = serde_json::json!({ "enabled": enabled }).to_string();
+        let value = serde_json::json!({
+            "enabled": enabled,
+            "compress_images": compression_enabled,
+        })
+        .to_string();
         sqlx::query(
             "INSERT INTO schema_meta(key, value, updated_at)
              VALUES ('setting/imagebed', ?, ?)
@@ -132,6 +142,34 @@ impl SqliteStore {
         .await
         .map_err(database_error)?;
         Ok(())
+    }
+
+    pub(crate) async fn imagebed_enabled(&self) -> Result<bool, AppError> {
+        Ok(self.imagebed_config_values().await?.0)
+    }
+
+    pub(crate) async fn imagebed_compression_enabled(&self) -> Result<bool, AppError> {
+        Ok(self.imagebed_config_values().await?.1)
+    }
+
+    pub(crate) async fn save_imagebed_enabled(
+        &self,
+        enabled: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let compression_enabled = self.imagebed_compression_enabled().await?;
+        self.save_imagebed_config_values(enabled, compression_enabled, now)
+            .await
+    }
+
+    pub(crate) async fn save_imagebed_compression_enabled(
+        &self,
+        enabled: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
+        let imagebed_enabled = self.imagebed_enabled().await?;
+        self.save_imagebed_config_values(imagebed_enabled, enabled, now)
+            .await
     }
 
     pub(crate) async fn instance_id(&self) -> Result<Option<String>, AppError> {

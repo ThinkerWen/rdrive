@@ -13,13 +13,13 @@ use rdrive_domain::{
 use crate::models::{
     ApiTokenRecord, AssetReferences, AssetTrash, BackupRuntimeState, BackupSettings, ClaimedJob,
     CleanupReport, CompletedMediaProcessing, DatabaseBackupSnapshot, DeviceAssetInput,
-    DeviceAssetStatus, JobRecord, MediaJobFailure, MediaProcessInput, MediaProcessOutput,
-    MediaProcessingJob, MediaRebuildReport, NewBlob, NewImagePublication, NewJob, ServerEvent,
-    SnapshotPage, StorageBackend, StorageMigrationItem, StorageMigrationJob, StorageObjectKind,
-    StorageObjectRecord, StorageSettings, StorageUsageView, StoredDerivative,
-    StoredImagePublication, StoredImagebedRequest, StoredObject, StoredStorageSettings,
-    StoredUserAvatar, SyncApplyResult, SyncMutation, UploadCheck, UploadFinalizeResult,
-    VersionFileInfo,
+    DeviceAssetStatus, JobRecord, MediaCompressionInput, MediaCompressionOutput, MediaJobFailure,
+    MediaProcessInput, MediaProcessOutput, MediaProcessingJob, MediaRebuildReport, NewBlob,
+    NewImagePublication, NewJob, ServerEvent, SnapshotPage, StorageBackend, StorageMigrationItem,
+    StorageMigrationJob, StorageObjectKind, StorageObjectRecord, StorageSettings, StorageUsageView,
+    StoredDerivative, StoredImagePublication, StoredImagebedRequest, StoredObject,
+    StoredStorageSettings, StoredUserAvatar, SyncApplyResult, SyncMutation, UploadCheck,
+    UploadFinalizeResult, VersionFileInfo,
 };
 
 pub type ChunkStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static>>;
@@ -118,6 +118,10 @@ pub trait BlobStore: Send + Sync {
 #[async_trait]
 pub trait MediaProcessor: Send + Sync {
     async fn process(&self, input: MediaProcessInput) -> Result<MediaProcessOutput, AppError>;
+    async fn compress_image(
+        &self,
+        input: MediaCompressionInput,
+    ) -> Result<MediaCompressionOutput, AppError>;
 }
 
 #[async_trait]
@@ -232,6 +236,12 @@ pub trait DriveStore: Send + Sync {
 
     async fn imagebed_enabled(&self) -> Result<bool, AppError>;
     async fn save_imagebed_enabled(
+        &self,
+        enabled: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn imagebed_compression_enabled(&self) -> Result<bool, AppError>;
+    async fn save_imagebed_compression_enabled(
         &self,
         enabled: bool,
         now: DateTime<Utc>,
