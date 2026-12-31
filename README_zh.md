@@ -98,7 +98,7 @@ docker compose down
 .\rdrive.exe
 ```
 
-RDrive 会优先读取当前目录的 `.env` 或进程环境变量。原生运行不内置 FFmpeg、HEIC 解码器等外部工具；缺少这些工具不会阻止上传，但无法生成对应缩略图或视频预览。Docker 镜像已包含 FFmpeg、`heif-convert`、`tini` 与健康检查所需工具。
+RDrive 会优先读取当前目录的 `.env` 或进程环境变量。原生运行不内置 FFmpeg、HEIC 解码器等外部工具；缺少这些工具不会阻止上传，但无法生成对应缩略图或视频预览。缩略图与预览图在系统存在 `cwebp` 时输出 WebP，否则自动回退为 JPEG。Docker 镜像已包含 FFmpeg、`heif-convert`、`cwebp`（`webp` 包）、`tini` 与健康检查所需工具。
 
 ## 移动端
 
@@ -145,6 +145,7 @@ chown -R 10001:10001 ./rdrive-data
 - Node.js 22+ 与 pnpm 10+
 - 可选：`ffmpeg`、`ffprobe`
 - 可选：Linux 使用 `heif-convert`，macOS 可使用系统 `sips`
+- 可选：`cwebp`（libwebp），用于生成 WebP 缩略图与预览图；不可用时自动回退 JPEG
 
 ```bash
 cp .env.example .env

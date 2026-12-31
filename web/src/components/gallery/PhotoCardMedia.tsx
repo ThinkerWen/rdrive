@@ -75,7 +75,7 @@ import type {
 } from '@/types'
 import { errorMessage, formatBytes, formatDate, uploadSuccessMessage } from '@/utils'
 
-import { derivativeUrl, hasLiveMotion, hasProfile, imageSource, isBrowserImage, isPendingMedia } from '@/lib/gallery/media'
+import { derivativeUrl, hasLiveMotion, hasThumbnail, imageSource, isBrowserImage, isPendingMedia, thumbnailSrcSet } from '@/lib/gallery/media'
 
 export function PhotoCardMedia({ asset, onOpen, onSize }: { onSize: (width: number, height: number) => void; asset: MediaAsset; onOpen: () => void }) {
   const videoRef = useRef<HTMLVideoElement>(null)
@@ -87,7 +87,7 @@ export function PhotoCardMedia({ asset, onOpen, onSize }: { onSize: (width: numb
   const [imageFailed, setImageFailed] = useState(false)
   const live = hasLiveMotion(asset)
   const pending = isPendingMedia(asset)
-  const hasDerivative = hasProfile(asset, 'thumb_md') || hasProfile(asset, 'preview_web')
+  const hasDerivative = hasThumbnail(asset)
   const showImage = !imageFailed && (hasDerivative || isBrowserImage(asset))
 
   useEffect(() => {
@@ -217,8 +217,10 @@ export function PhotoCardMedia({ asset, onOpen, onSize }: { onSize: (width: numb
           <img
             onLoad={({ currentTarget }) => onSize(currentTarget.naturalWidth, currentTarget.naturalHeight)}
             src={imageSource(asset, 'thumb')}
+            srcSet={thumbnailSrcSet(asset)}
             alt={asset.name}
             loading="lazy"
+            decoding="async"
             draggable={false}
             className="size-full object-contain"
             onError={() => setImageFailed(true)}

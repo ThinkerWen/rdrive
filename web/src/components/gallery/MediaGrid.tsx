@@ -28,6 +28,7 @@ import {
   ContextMenuTrigger,
 } from '@/components/ui/context-menu'
 import type { MediaKind } from '@/lib/gallery/config'
+import { hasThumbnail, imageSource, thumbnailSrcSet } from '@/lib/gallery/media'
 import { cn } from '@/lib/utils'
 import type { MediaAsset } from '@/types'
 import { formatBytes, formatDate } from '@/utils'
@@ -99,15 +100,29 @@ export function MediaGrid({
                 <div className="relative size-full">
                   {kind === 'video' ? (
                     <>
-                      <video
-                        src={`/api/v1/nodes/${asset.primary_file_id}/content`}
-                        className="size-full cursor-pointer object-contain transition-transform duration-500 ease-out group-hover:scale-[1.04]"
-                        playsInline
-                        onLoadedMetadata={({ currentTarget }) => virtual.measure(asset.id, currentTarget.videoWidth, currentTarget.videoHeight)}
-                        preload="metadata"
-                        muted
-                        onClick={() => onPreview(asset)}
-                      />
+                      {hasThumbnail(asset) ? (
+                        <img
+                          src={imageSource(asset, 'thumb')}
+                          srcSet={thumbnailSrcSet(asset)}
+                          alt={asset.name}
+                          loading="lazy"
+                          decoding="async"
+                          draggable={false}
+                          className="size-full cursor-pointer object-contain transition-transform duration-500 ease-out group-hover:scale-[1.04]"
+                          onLoad={({ currentTarget }) => virtual.measure(asset.id, currentTarget.naturalWidth, currentTarget.naturalHeight)}
+                          onClick={() => onPreview(asset)}
+                        />
+                      ) : (
+                        <video
+                          src={`/api/v1/nodes/${asset.primary_file_id}/content`}
+                          className="size-full cursor-pointer object-contain transition-transform duration-500 ease-out group-hover:scale-[1.04]"
+                          playsInline
+                          onLoadedMetadata={({ currentTarget }) => virtual.measure(asset.id, currentTarget.videoWidth, currentTarget.videoHeight)}
+                          preload="metadata"
+                          muted
+                          onClick={() => onPreview(asset)}
+                        />
+                      )}
                       <span className="pointer-events-none absolute bottom-2 left-2">
                         <span className="grid size-7 place-items-center rounded-full bg-background/85 text-foreground shadow-sm backdrop-blur-sm">
                           <Play weight="fill" size={13} />

@@ -523,8 +523,10 @@ paths:
           schema: { type: string, example: bytes=0-1023 }
       responses:
         "200":
-          description: 完整派生资源；按 profile 返回 JPEG 或 MP4
+          description: 完整派生资源；按 profile 返回 WebP、JPEG（缺少 WebP 编码工具时的回退）或 MP4
           content:
+            image/webp:
+              schema: { type: string, format: binary }
             image/jpeg:
               schema: { type: string, format: binary }
             video/mp4:

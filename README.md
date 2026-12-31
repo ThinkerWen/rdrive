@@ -98,7 +98,7 @@ Each package contains `rdrive`, `rdrive-worker`, `rdrive-migrate`, `rdrive-admin
 .\rdrive.exe
 ```
 
-RDrive reads `.env` from the working directory and falls back to process environment variables. Native packages do not bundle FFmpeg, HEIC decoders, or other external tools. Missing tools do not block uploads, but the related thumbnails or video previews cannot be generated. The Docker image includes FFmpeg, `heif-convert`, `tini`, and the tools needed by its health check.
+RDrive reads `.env` from the working directory and falls back to process environment variables. Native packages do not bundle FFmpeg, HEIC decoders, or other external tools. Missing tools do not block uploads, but the related thumbnails or video previews cannot be generated. Thumbnails and previews are encoded as WebP when `cwebp` is available and automatically fall back to JPEG otherwise. The Docker image includes FFmpeg, `heif-convert`, `cwebp` (from the `webp` package), `tini`, and the tools needed by its health check.
 
 ## Mobile App
 
@@ -145,6 +145,7 @@ Requirements:
 - Node.js 22+ and pnpm 10+
 - Optional: `ffmpeg` and `ffprobe`
 - Optional: `heif-convert` on Linux; `sips` is available through macOS
+- Optional: `cwebp` (libwebp) for WebP thumbnails and previews; JPEG is used when it is unavailable
 
 ```bash
 cp .env.example .env

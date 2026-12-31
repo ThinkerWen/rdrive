@@ -615,7 +615,7 @@ impl SqliteStore {
         profile: &str,
     ) -> Result<Option<StoredDerivative>, AppError> {
         let row = sqlx::query(
-            "SELECT d.storage_id, d.storage_key, d.mime_type, d.size_bytes
+            "SELECT d.id, d.storage_id, d.storage_key, d.mime_type, d.size_bytes
              FROM nodes n
              JOIN files f ON f.id = n.file_id
              JOIN media_assets m ON m.file_id = f.id
@@ -641,6 +641,7 @@ impl SqliteStore {
         row.as_ref()
             .map(|row| {
                 Ok(StoredDerivative {
+                    id: row.try_get("id")?,
                     storage_id: row.try_get("storage_id")?,
                     storage_key: row.try_get("storage_key")?,
                     mime_type: row.try_get("mime_type")?,

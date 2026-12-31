@@ -749,18 +749,18 @@ fn file_response(opened: rdrive_application::OpenedFile, attachment: bool) -> Re
             .unwrap_or_else(|_| {
                 HeaderValue::from_static(if attachment { "attachment" } else { "inline" })
             });
-    let etag = opened
-        .node
-        .current_version_id
-        .as_deref()
-        .unwrap_or(&opened.node.id);
+    let cache_control = if opened.cacheable {
+        "private, max-age=3600"
+    } else {
+        "private, no-store"
+    };
     let mut response = Response::builder()
         .status(status)
         .header(CONTENT_TYPE, content_type)
         .header(CONTENT_LENGTH, opened.range_len.to_string())
         .header(ACCEPT_RANGES, "bytes")
-        .header(CACHE_CONTROL, "private, no-store")
-        .header("etag", format!("\"{etag}\""));
+        .header(CACHE_CONTROL, cache_control)
+        .header("etag", format!("\"{}\"", opened.etag));
     if partial {
         response = response.header(
             CONTENT_RANGE,

@@ -48,6 +48,7 @@ RUN apt-get update \
       ffmpeg \
       libheif-examples \
       tzdata \
+      webp \
       tini \
     && rm -rf /var/lib/apt/lists/*
 

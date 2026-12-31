@@ -27,15 +27,16 @@ interface CollectionSidebarProps {
 }
 
 function CollectionCover({ collection }: { collection: Collection }) {
-  const [failed, setFailed] = useState(false)
-  if (collection.cover_node_id && !failed) {
+  const [profile, setProfile] = useState<'thumb_sm' | 'thumb_md' | null>('thumb_sm')
+  if (collection.cover_node_id && profile) {
     return (
       <img
-        src={`/api/v1/nodes/${collection.cover_node_id}/derivatives/thumb_md`}
+        key={profile}
+        src={`/api/v1/nodes/${collection.cover_node_id}/derivatives/${profile}`}
         alt=""
         loading="lazy"
         className="size-8 shrink-0 rounded-lg object-cover"
-        onError={() => setFailed(true)}
+        onError={() => setProfile(profile === 'thumb_sm' ? 'thumb_md' : null)}
       />
     )
   }

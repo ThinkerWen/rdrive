@@ -50,11 +50,25 @@ export function isBrowserImage(asset: MediaAsset) {
 export function imageSource(asset: MediaAsset, variant: 'thumb' | 'preview') {
   if (variant === 'thumb') {
     if (hasProfile(asset, 'thumb_md')) return derivativeUrl(asset, 'thumb_md')
+    if (hasProfile(asset, 'thumb_sm')) return derivativeUrl(asset, 'thumb_sm')
     if (hasProfile(asset, 'preview_web')) return derivativeUrl(asset, 'preview_web')
   } else if (hasProfile(asset, 'preview_web')) {
     return derivativeUrl(asset, 'preview_web')
   }
   return `/api/v1/nodes/${asset.primary_file_id}/content`
+}
+
+export function hasThumbnail(asset: MediaAsset) {
+  return hasProfile(asset, 'thumb_md')
+    || hasProfile(asset, 'thumb_sm')
+    || hasProfile(asset, 'preview_web')
+}
+
+export function thumbnailSrcSet(asset: MediaAsset) {
+  const candidates: string[] = []
+  if (hasProfile(asset, 'thumb_sm')) candidates.push(`${derivativeUrl(asset, 'thumb_sm')} 1x`)
+  if (hasProfile(asset, 'thumb_md')) candidates.push(`${derivativeUrl(asset, 'thumb_md')} 2x`)
+  return candidates.length > 1 ? candidates.join(', ') : undefined
 }
 
 export function mediaDescription(asset: MediaAsset) {

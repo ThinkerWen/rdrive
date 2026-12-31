@@ -635,12 +635,19 @@ impl DriveService {
         let (start, end) = resolve_range(range, size)?;
         let len = end.saturating_sub(start);
         let reader = self.blobs.open(&file.blob.locator(), start, len).await?;
+        let etag = file
+            .node
+            .current_version_id
+            .clone()
+            .unwrap_or_else(|| file.node.id.clone());
         Ok(OpenedFile {
             content_type: file.node.mime_type.clone(),
             node: file.node,
             range_start: start,
             range_len: len,
             total_size: size,
+            etag,
+            cacheable: false,
             reader,
         })
     }
@@ -676,6 +683,7 @@ impl DriveService {
             .map_err(|_| AppError::Internal("派生对象大小无效".to_string()))?;
         let (start, end) = resolve_range(range, size)?;
         let len = end.saturating_sub(start);
+        let etag = derivative.id.clone();
         let locator = BlobLocator::new(
             derivative.storage_id.clone(),
             derivative.storage_key.clone(),
@@ -687,6 +695,8 @@ impl DriveService {
             range_start: start,
             range_len: len,
             total_size: size,
+            etag,
+            cacheable: true,
             reader,
         })
     }

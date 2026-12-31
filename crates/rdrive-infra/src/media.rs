@@ -28,6 +28,9 @@ const MAX_IMAGE_DERIVATIVE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MOTION_BYTES: u64 = 256 * 1024 * 1024;
 const MOTION_MAX_SECONDS: u32 = 30;
 const TOOL_OUTPUT_LIMIT: usize = 64 * 1024;
+const IMAGE_DERIVATIVES: &[(&str, u32)] =
+    &[("preview_web", 2048), ("thumb_md", 1024), ("thumb_sm", 512)];
+const WEBP_QUALITY: &str = "82";
 
 pub struct LocalMediaProcessor {
     permit: Arc<Semaphore>,
@@ -35,6 +38,7 @@ pub struct LocalMediaProcessor {
     ffprobe: Option<PathBuf>,
     heif_convert: Option<PathBuf>,
     sips: Option<PathBuf>,
+    cwebp: Option<PathBuf>,
     command_timeout: Duration,
 }
 
@@ -50,6 +54,7 @@ impl LocalMediaProcessor {
             ffprobe: find_tool("RDRIVE_FFPROBE", "ffprobe"),
             heif_convert: find_tool("RDRIVE_HEIF_CONVERT", "heif-convert"),
             sips: find_tool("RDRIVE_SIPS", "sips"),
+            cwebp: find_tool("RDRIVE_CWEBP", "cwebp"),
             command_timeout: Duration::from_secs(90),
         }
     }
@@ -104,9 +109,9 @@ impl LocalMediaProcessor {
             return Ok(output);
         }
 
-        for (profile, max_edge) in [("preview_web", 2048_u32), ("thumb_md", 512_u32)] {
-            let target = input.work_dir.join(format!("{profile}.jpg"));
-            if let Err(error) = self.resize_image(image_path, &target, max_edge).await {
+        for &(profile, max_edge) in IMAGE_DERIVATIVES {
+            let raster = input.work_dir.join(format!("{profile}.jpg"));
+            if let Err(error) = self.resize_image(image_path, &raster, max_edge).await {
                 if heic {
                     output.status = "failed".to_string();
                     output.error = Some(format!("HEIC 预览生成失败: {error}"));
@@ -115,6 +120,9 @@ impl LocalMediaProcessor {
                 tracing::debug!(%error, name = %input.name, "图片预览生成失败");
                 continue;
             }
+            let (target, mime_type) = self
+                .encode_derivative(&raster, &input.work_dir, profile)
+                .await;
             if !file_within_limit(&target, MAX_IMAGE_DERIVATIVE_BYTES).await? {
                 continue;
             }
@@ -132,7 +140,7 @@ impl LocalMediaProcessor {
             output.derivatives.push(ProcessedDerivative {
                 profile: profile.to_string(),
                 path: target,
-                mime_type: "image/jpeg".to_string(),
+                mime_type: mime_type.to_string(),
                 width,
                 height,
                 duration_ms: None,
@@ -213,15 +221,18 @@ impl LocalMediaProcessor {
             let height = u32::try_from(height).ok()?;
             (width > 0 && height > 0).then_some((width, height))
         });
-        for (profile, max_edge) in [("preview_web", 2048_u32), ("thumb_md", 512_u32)] {
-            let target = input.work_dir.join(format!("{profile}.jpg"));
+        for &(profile, max_edge) in IMAGE_DERIVATIVES {
+            let raster = input.work_dir.join(format!("{profile}.jpg"));
             if let Err(error) = self
-                .resize_image(&input.source_path, &target, max_edge)
+                .resize_image(&input.source_path, &raster, max_edge)
                 .await
             {
                 tracing::debug!(%error, name = %input.name, "视频海报生成失败");
                 continue;
             }
+            let (target, mime_type) = self
+                .encode_derivative(&raster, &input.work_dir, profile)
+                .await;
             if !file_within_limit(&target, MAX_IMAGE_DERIVATIVE_BYTES).await? {
                 continue;
             }
@@ -239,7 +250,7 @@ impl LocalMediaProcessor {
             output.derivatives.push(ProcessedDerivative {
                 profile: profile.to_string(),
                 path: target,
-                mime_type: "image/jpeg".to_string(),
+                mime_type: mime_type.to_string(),
                 width,
                 height,
                 duration_ms: None,
@@ -250,6 +261,41 @@ impl LocalMediaProcessor {
 
     fn can_process_images(&self) -> bool {
         self.ffmpeg.is_some() || self.sips.is_some()
+    }
+
+    async fn encode_derivative(
+        &self,
+        raster: &Path,
+        work_dir: &Path,
+        profile: &str,
+    ) -> (PathBuf, &'static str) {
+        let Some(tool) = &self.cwebp else {
+            return (raster.to_path_buf(), "image/jpeg");
+        };
+        let target = work_dir.join(format!("{profile}.webp"));
+        let args = vec![
+            OsString::from("-quiet"),
+            OsString::from("-q"),
+            OsString::from(WEBP_QUALITY),
+            OsString::from("-m"),
+            OsString::from("4"),
+            OsString::from("-metadata"),
+            OsString::from("none"),
+            raster.as_os_str().to_os_string(),
+            OsString::from("-o"),
+            target.as_os_str().to_os_string(),
+        ];
+        match self.run_capture(tool, &args).await {
+            Ok(_) if file_exists(&target).await => (target, "image/webp"),
+            Ok(_) => {
+                tracing::debug!(%profile, "cwebp 未生成输出文件，回退 JPEG");
+                (raster.to_path_buf(), "image/jpeg")
+            }
+            Err(error) => {
+                tracing::debug!(%error, %profile, "WebP 编码失败，回退 JPEG");
+                (raster.to_path_buf(), "image/jpeg")
+            }
+        }
     }
 
     async fn decode_heic(&self, source: &Path, work_dir: &Path) -> Result<PathBuf, DecodeError> {
@@ -1165,6 +1211,14 @@ mod tests {
     fn computes_fitted_dimensions_without_upscaling() {
         assert_eq!(fit_within(4000, 3000, 2048), (2048, 1536));
         assert_eq!(fit_within(320, 240, 512), (320, 240));
+    }
+
+    #[test]
+    fn image_derivatives_define_expected_profiles() {
+        assert_eq!(
+            IMAGE_DERIVATIVES,
+            &[("preview_web", 2048), ("thumb_md", 1024), ("thumb_sm", 512)]
+        );
     }
 
     #[test]

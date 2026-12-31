@@ -664,6 +664,8 @@ pub struct OpenedFile {
     pub range_len: u64,
     pub total_size: u64,
     pub content_type: String,
+    pub etag: String,
+    pub cacheable: bool,
     pub reader: crate::ports::ByteReader,
 }
 
@@ -1313,6 +1315,7 @@ pub struct MediaJobFailure {
 
 #[derive(Debug, Clone)]
 pub struct StoredDerivative {
+    pub id: String,
     pub storage_id: String,
     pub storage_key: String,
     pub mime_type: String,
