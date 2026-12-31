@@ -1,7 +1,30 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { MediaAsset } from '@/types'
 
-const gap = 3
+const gap = 4
+const targetColumnWidth = 240
+const maxColumns = 8
+
+function columnCount(width: number) {
+  if (width < 240) return 1
+  const fit = Math.round((width + gap) / (targetColumnWidth + gap))
+  return Math.max(2, Math.min(maxColumns, fit))
+}
+
+function aspectRatio(asset: MediaAsset, measured: Map<string, number>) {
+  const heightOverWidth = measured.get(asset.id) ?? (asset.width && asset.height
+    ? asset.height / asset.width
+    : asset.asset_kind === 'video' ? 9 / 16 : 1)
+  return Math.min(10, Math.max(0.1, heightOverWidth))
+}
+
+export interface MasonryTile {
+  asset: MediaAsset
+  top: number
+  left: number
+  width: number
+  height: number
+}
 
 export function useMasonry(media: MediaAsset[]) {
   const rows = useRef<HTMLDivElement>(null)
@@ -37,43 +60,38 @@ export function useMasonry(media: MediaAsset[]) {
   }, [])
 
   const layout = useMemo(() => {
-    const target = Math.min(196, Math.max(120, width / 4))
-    const tiles = []
-    let top = 0
-    let start = 0
-    while (start < media.length) {
-      const aspects: number[] = []
-      let sum = 0
-      let height = target
-      for (let index = start; index < media.length; index++) {
-        const asset = media[index]
-        const ratio = ratios.get(asset.id) ?? (asset.width && asset.height
-          ? asset.height / asset.width : asset.asset_kind === 'video' ? 9 / 16 : 1)
-        const aspect = Math.max(0.25, Math.min(5, 1 / ratio))
-        const next = (width - gap * aspects.length) / (sum + aspect)
-        if (sum && height <= target * 1.35 && height - target < target - next) break
-        aspects.push(aspect)
-        sum += aspect
-        height = next
-        if (height <= target) break
+    if (!width) return { tiles: [], height: 0, maxHeight: 0 }
+    const columns = columnCount(width)
+    const tileWidth = (width - gap * (columns - 1)) / columns
+    const columnHeights = Array.from({ length: columns }, () => 0)
+    const tiles = media.map(asset => {
+      let column = 0
+      for (let index = 1; index < columns; index++) {
+        if (columnHeights[index] < columnHeights[column]) column = index
       }
-      if (start + aspects.length === media.length) height = Math.min(height, target)
-      let left = 0
-      for (const aspect of aspects) {
-        const size = aspect * height
-        tiles.push({ asset: media[start++], top, height, left, width: size })
-        left += size + gap
+      const height = Math.round(tileWidth * aspectRatio(asset, ratios))
+      const tile = {
+        asset,
+        top: columnHeights[column],
+        left: column * (tileWidth + gap),
+        width: tileWidth,
+        height,
       }
-      top += height + gap
+      columnHeights[column] += height + gap
+      return tile
+    })
+    return {
+      tiles,
+      height: Math.max(0, Math.max(...columnHeights) - gap),
+      maxHeight: tiles.reduce((highest, tile) => Math.max(highest, tile.height), 0),
     }
-    return { tiles, height: Math.max(0, top - gap) }
   }, [media, width, ratios])
 
   const visible = useMemo(() => {
     if (!width) return []
     let low = 0
     let high = layout.tiles.length
-    const start = range.top - 640 - 196 * 1.35
+    const start = range.top - 640 - layout.maxHeight
     while (low < high) {
       const mid = (low + high) >>> 1
       if (layout.tiles[mid].top < start) low = mid + 1
@@ -88,5 +106,5 @@ export function useMasonry(media: MediaAsset[]) {
     return result
   }, [layout, range, width])
 
-  return { rows, visible, height: layout.height, measure }
+  return { rows, tiles: layout.tiles, visible, height: layout.height, measure }
 }

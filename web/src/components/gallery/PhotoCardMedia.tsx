@@ -32,7 +32,6 @@ import { api } from '@/api'
 import { EmptyState } from '@/components/EmptyState'
 import { IconAction } from '@/components/IconAction'
 import { Modal } from '@/components/Modal'
-import { MediaTimeline, type TimelinePeriod } from '@/components/MediaTimeline'
 import { useMediaGrid } from '@/lib/use-media-grid'
 import { OsmMap } from '@/components/OsmMap'
 import { PlyrMedia } from '@/components/PlyrMedia'
@@ -213,51 +212,53 @@ export function PhotoCardMedia({ asset, onOpen, onSize }: { onSize: (width: numb
       onKeyDown={handleKeyDown}
       onKeyUp={handleKeyUp}
     >
-      {showImage ? (
-        <img
-          onLoad={({ currentTarget }) => onSize(currentTarget.naturalWidth, currentTarget.naturalHeight)}
-          src={imageSource(asset, 'thumb')}
-          alt={asset.name}
-          loading="lazy"
-          draggable={false}
-          className="size-full object-contain"
-          onError={() => setImageFailed(true)}
-        />
-      ) : (
-        <div className="grid size-full place-items-center bg-[radial-gradient(circle_at_30%_20%,var(--accent),transparent_65%)] text-muted-foreground">
-          <div className="flex max-w-[80%] flex-col items-center gap-1.5 text-center">
-            {pending ? <Spinner className="text-primary" /> : <WarningCircle size={24} />}
-            <span className="text-[11px] leading-4">
-              {pending
-                ? t('gallery.generatingPreview')
-                : asset.processing_status === 'unsupported'
-                  ? t('gallery.previewIsNotSupportedForThisFormat')
-                  : asset.processing_status === 'failed'
-                    ? t('gallery.previewProcessingFailed')
-                    : t('gallery.noPreview')}
-            </span>
+      <div className="pointer-events-none absolute inset-0 transition-transform duration-500 ease-out group-hover:scale-[1.04]">
+        {showImage ? (
+          <img
+            onLoad={({ currentTarget }) => onSize(currentTarget.naturalWidth, currentTarget.naturalHeight)}
+            src={imageSource(asset, 'thumb')}
+            alt={asset.name}
+            loading="lazy"
+            draggable={false}
+            className="size-full object-contain"
+            onError={() => setImageFailed(true)}
+          />
+        ) : (
+          <div className="grid size-full place-items-center bg-[radial-gradient(circle_at_30%_20%,var(--accent),transparent_65%)] text-muted-foreground">
+            <div className="flex max-w-[80%] flex-col items-center gap-1.5 text-center">
+              {pending ? <Spinner className="text-primary" /> : <WarningCircle size={24} />}
+              <span className="text-[11px] leading-4">
+                {pending
+                  ? t('gallery.generatingPreview')
+                  : asset.processing_status === 'unsupported'
+                    ? t('gallery.previewIsNotSupportedForThisFormat')
+                    : asset.processing_status === 'failed'
+                      ? t('gallery.previewProcessingFailed')
+                      : t('gallery.noPreview')}
+              </span>
+            </div>
           </div>
-        </div>
-      )}
-      {live && (
-        <video
-          ref={videoRef}
-          src={derivativeUrl(asset, 'motion_preview')}
-          poster={imageSource(asset, 'preview')}
-          muted
-          loop
-          playsInline
-          preload="none"
-          className="pointer-events-none absolute inset-0 size-full object-contain"
-          style={{
-            opacity: motionVisible ? 1 : 0,
-            transform: motionVisible ? 'scale(1)' : 'scale(1.02)',
-            transition: motionVisible
-              ? 'opacity 300ms cubic-bezier(0.23, 1, 0.32, 1) 50ms, transform 300ms cubic-bezier(0.23, 1, 0.32, 1) 50ms'
-              : 'opacity 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94), transform 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94)',
-          }}
-        />
-      )}
+        )}
+        {live && (
+          <video
+            ref={videoRef}
+            src={derivativeUrl(asset, 'motion_preview')}
+            poster={imageSource(asset, 'preview')}
+            muted
+            loop
+            playsInline
+            preload="none"
+            className="pointer-events-none absolute inset-0 size-full object-contain"
+            style={{
+              opacity: motionVisible ? 1 : 0,
+              transform: motionVisible ? 'scale(1)' : 'scale(1.02)',
+              transition: motionVisible
+                ? 'opacity 300ms cubic-bezier(0.23, 1, 0.32, 1) 50ms, transform 300ms cubic-bezier(0.23, 1, 0.32, 1) 50ms'
+                : 'opacity 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94), transform 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94)',
+            }}
+          />
+        )}
+      </div>
       {pending && showImage && (
         <span className="pointer-events-none absolute right-2 top-2 inline-flex items-center gap-1 rounded-full bg-background/90 px-2 py-1 text-[10px] font-medium text-muted-foreground shadow-sm backdrop-blur">
           <Spinner className="size-3 text-primary" />

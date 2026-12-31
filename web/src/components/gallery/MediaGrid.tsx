@@ -15,6 +15,7 @@ import {
 } from '@phosphor-icons/react'
 import { IconAction } from '@/components/IconAction'
 import { PhotoCardMedia } from '@/components/gallery/PhotoCardMedia'
+import { ScrollTimeline } from '@/components/gallery/ScrollTimeline'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
@@ -75,6 +76,11 @@ export function MediaGrid({
   const virtual = useMasonry(media)
   return (
     <>
+      <ScrollTimeline
+        anchor={virtual.rows}
+        tiles={virtual.tiles}
+        contentHeight={virtual.height}
+      />
       <div
         ref={virtual.rows}
         style={{ height: virtual.height }}
@@ -95,7 +101,7 @@ export function MediaGrid({
                     <>
                       <video
                         src={`/api/v1/nodes/${asset.primary_file_id}/content`}
-                        className="size-full cursor-pointer object-contain"
+                        className="size-full cursor-pointer object-contain transition-transform duration-500 ease-out group-hover:scale-[1.04]"
                         playsInline
                         onLoadedMetadata={({ currentTarget }) => virtual.measure(asset.id, currentTarget.videoWidth, currentTarget.videoHeight)}
                         preload="metadata"

@@ -11,7 +11,6 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api } from '@/api'
 import { EmptyState } from '@/components/EmptyState'
 import { Modal } from '@/components/Modal'
-import { MediaTimeline, type TimelinePeriod } from '@/components/MediaTimeline'
 import { UploadStatus } from '@/components/UploadStatus'
 import { Surface, ToolbarActions, ToolbarCard, ToolbarRow, ViewShell } from '@/components/Workspace'
 import { CollectionSidebar } from '@/components/gallery/CollectionSidebar'
@@ -88,7 +87,6 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
   const [media, setMedia] = useState<MediaAsset[]>([])
   const [collections, setCollections] = useState<Collection[]>([])
   const [activeCollection, setActiveCollection] = useState<string | null>(null)
-  const [period, setPeriod] = useState<TimelinePeriod | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [loading, setLoading] = useState(true)
   const [creating, setCreating] = useState(false)
@@ -126,7 +124,7 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
   const refreshing = useRef(false)
   const refreshPending = useRef(false)
   const grid = useRef<HTMLDivElement>(null)
-  const scope = JSON.stringify([kind, activeCollection, period?.from, period?.to, mediaFilter])
+  const scope = JSON.stringify([kind, activeCollection, mediaFilter])
   const pageFilter = mediaFilter === 'archived'
     ? { archived: true }
     : mediaFilter === 'favorite'
@@ -164,7 +162,6 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
   }, [hasMore, loading, loadingMore, activeCollection, nextCursor])
 
   function selectCollection(id: string | null) {
-    setPeriod(null)
     setMediaFilter('all')
     setActiveCollection(id)
   }
@@ -213,18 +210,18 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
       setSelected(new Set())
     }
     async function refreshPages() {
-      let page = await mediaPage(kind, period, undefined, pageFilter)
+      let page = await mediaPage(kind, undefined, pageFilter)
       const items = [...page.items]
       const ids = new Set(items.map((item) => item.id))
       while (active && page.next_cursor && items.length < target) {
-        page = await mediaPage(kind, period, page.next_cursor, pageFilter)
+        page = await mediaPage(kind, page.next_cursor, pageFilter)
         for (const item of page.items) {
           if (!ids.has(item.id)) items.push(item)
           ids.add(item.id)
         }
       }
       if (active && page.next_cursor && lastId && !ids.has(lastId)) {
-        page = await mediaPage(kind, period, page.next_cursor, pageFilter)
+        page = await mediaPage(kind, page.next_cursor, pageFilter)
         items.push(...page.items.filter((item) => !ids.has(item.id)))
       }
       return { ...page, items }
@@ -278,7 +275,7 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
     return () => {
       active = false
     }
-  }, [activeCollection, config.supportsCollections, kind, reload, period, scope])
+  }, [activeCollection, config.supportsCollections, kind, reload, scope])
 
   useEffect(() => {
     if (!preview) return
@@ -492,7 +489,7 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
     const request = ++pageRequest.current
     setLoadingMore(true)
     try {
-      const result = await mediaPage(kind, period, nextCursor, pageFilter)
+      const result = await mediaPage(kind, nextCursor, pageFilter)
       if (request !== pageRequest.current) return
       loadedWindow.current = {
         count: loadedWindow.current.count + result.items.length,
@@ -766,15 +763,12 @@ export function GalleryView({ ownerId, notify, kind }: GalleryViewProps) {
                       <ToggleGroupItem value="archived">{t('gallery.archived')}</ToggleGroupItem>
                     </ToggleGroup>
                   )}
-                  {!activeCollection && mediaFilter === 'all' && (
-                    <MediaTimeline kind={kind} value={period} onChange={setPeriod} revision={reload} />
-                  )}
                   <span className="hidden text-xs tabular-nums text-muted-foreground sm:inline">
                     {t('files.items', [hasMore ? `${media.length}+` : media.length])}</span>
                 </div>
               </div>
 
-              <div ref={grid} className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto p-[3px] [overflow-anchor:none]">
+              <div ref={grid} className="scrollbar-subtle min-h-0 flex-1 overflow-y-auto p-1 [overflow-anchor:none]">
                 {media.length === 0 ? (
                   <EmptyState
                     icon={showAside && activeCollection ? FolderOpen : KindIcon}

@@ -32,7 +32,6 @@ import { api } from '@/api'
 import { EmptyState } from '@/components/EmptyState'
 import { IconAction } from '@/components/IconAction'
 import { Modal } from '@/components/Modal'
-import { MediaTimeline, type TimelinePeriod } from '@/components/MediaTimeline'
 import { useMediaGrid } from '@/lib/use-media-grid'
 import { OsmMap } from '@/components/OsmMap'
 import { PlyrMedia } from '@/components/PlyrMedia'
@@ -271,16 +270,6 @@ export function PhotoPreview({ asset }: { asset: MediaAsset }) {
                 >
                   <Broadcast weight="fill" size={13} />
                   LIVE
-                  {asset.motion_duration_ms && (
-                    <span
-                      className={cn(
-                        'font-normal',
-                        playing ? 'text-yellow-300/80' : 'text-white/75',
-                      )}
-                    >
-                      {(asset.motion_duration_ms / 1000).toFixed(1)}s
-                    </span>
-                  )}
                 </span>
                 <button
                   type="button"
