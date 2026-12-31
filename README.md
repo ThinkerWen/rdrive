@@ -219,18 +219,6 @@ cargo test --workspace --locked
 cd web && pnpm check:i18n && pnpm build
 ```
 
-CI is defined in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and covers Rust checks, tests, OpenAPI response contracts, i18n checks, and the frontend build.
-
-The release workflow is defined in [`.github/workflows/release.yml`](.github/workflows/release.yml):
-
-1. Triggered by a `vX.Y.Z` tag or manually.
-2. Reuses the full CI workflow and builds the web assets.
-3. Builds `linux-amd64`, `mac-arm64`, and `windows-x64` packages.
-4. Builds and pushes the Docker Hub image; stable releases update `latest`.
-5. Creates or updates the matching GitHub Release after all tagged builds succeed.
-
-Configure the `DOCKER_USERNAME` and `DOCKER_PASSWORD` Actions Secrets in the repository. Manual runs from a branch create temporary build artifacts and branch images without creating a formal Release or replacing `latest`. Manual runs from a `v*` tag publish as a formal release.
-
 ## Contributing and License
 
 Issues and pull requests are welcome. When adding functionality, include tests and keep the API, OpenAPI specification, and frontend behavior in sync.

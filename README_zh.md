@@ -219,18 +219,6 @@ cargo test --workspace --locked
 cd web && pnpm check:i18n && pnpm build
 ```
 
-CI 位于 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)，覆盖 Rust 检查、测试、OpenAPI 响应契约、国际化检查与前端构建。
-
-发布流水线位于 [`.github/workflows/release.yml`](.github/workflows/release.yml)：
-
-1. 推送 `vX.Y.Z` 标签或手动触发。
-2. 复用完整 CI，构建 Web 产物。
-3. 构建 `linux-amd64`、`mac-arm64`、`windows-x64` 运行包。
-4. 构建并推送 Docker Hub 镜像；稳定版本更新 `latest`。
-5. 标签构建全部成功后创建或更新对应 GitHub Release。
-
-仓库需要配置 `DOCKER_USERNAME` 与 `DOCKER_PASSWORD` 两个 Actions Secrets。手动选择分支触发只生成临时构建产物与分支镜像，不会创建正式 Release 或覆盖 `latest`；手动选择 `v*` 标签触发时会按正式版本发布。
-
 ## 贡献与许可
 
 欢迎通过 Issue 和 Pull Request 参与改进。提交功能时请同时补充测试，并保持 API、OpenAPI 定义与前端行为一致。
