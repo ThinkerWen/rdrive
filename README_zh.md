@@ -45,6 +45,7 @@ RDrive 使用 Rust、Axum、SQLite 与 React 构建。服务端负责文件、�
 ```bash
 git clone https://github.com/ThinkerWen/rdrive.git
 cd rdrive
+sudo install -d -o 10001 -g 10001 ./rdrive-data
 docker compose up -d
 ```
 
@@ -55,7 +56,7 @@ Compose 默认启动两个服务：
 - `rdrive`：Web、API、媒体预览与实时事件服务
 - `rdrive-worker`：周期清理与维护任务
 
-数据库、对象文件和备份默认保存在 `rdrive-data` 卷的 `/data` 目录。复制 `.env.example` 为 `.env` 可以设置端口、镜像版本、S3、备份与安全参数：
+两个服务都将 Compose 文件旁的宿主机目录 `./rdrive-data` 挂载到容器的 `/data`。可在 `.env` 中设置 `RDRIVE_HOST_DATA_DIR=/srv/rdrive/data` 来指定其他宿主机目录。容器内默认备份路径 `/data/backups` 对应宿主机的 `./rdrive-data/backups`。
 
 ```bash
 cp .env.example .env
@@ -72,7 +73,7 @@ docker compose pull && docker compose up -d
 docker compose down
 ```
 
-`docker compose down` 不会删除数据卷。需要同时删除数据时应显式执行 `docker compose down -v`。
+从旧命名卷 `rdrive-data` 升级时，先停止两个服务，将卷内全部数据复制到空的宿主机目录，再启动 Compose。确认文件正常后再清理旧卷。`docker compose down` 会保留宿主机目录。
 
 ## 下载桌面平台版本
 
@@ -133,7 +134,7 @@ App 与服务端共用账号、配额、去重规则、媒体元数据和分享�
 容器默认以 UID/GID `10001` 运行。挂载宿主机目录时，需要授予该用户读写权限：
 
 ```bash
-chown -R 10001:10001 ./data
+chown -R 10001:10001 ./rdrive-data
 ```
 
 ## 从源码运行

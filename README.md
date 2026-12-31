@@ -45,6 +45,7 @@ Images are published on [Docker Hub](https://hub.docker.com/r/thinkerwen/rdrive)
 ```bash
 git clone https://github.com/ThinkerWen/rdrive.git
 cd rdrive
+sudo install -d -o 10001 -g 10001 ./rdrive-data
 docker compose up -d
 ```
 
@@ -55,7 +56,7 @@ Compose starts two services by default:
 - `rdrive`: web UI, API, media previews, and real-time events
 - `rdrive-worker`: periodic cleanup and maintenance
 
-The database, objects, and backups are stored under `/data` in the `rdrive-data` volume. Copy `.env.example` to `.env` to configure the port, image version, S3, backups, and security options:
+Both services mount the host directory `./rdrive-data` beside the Compose file at `/data`. Set `RDRIVE_HOST_DATA_DIR` in `.env` to use another host path, such as `/srv/rdrive/data`. The default container backup path `/data/backups` maps to `./rdrive-data/backups` on the host.
 
 ```bash
 cp .env.example .env
@@ -72,7 +73,7 @@ docker compose pull && docker compose up -d
 docker compose down
 ```
 
-`docker compose down` preserves data volumes. To remove the data as well, run `docker compose down -v` explicitly.
+When upgrading from the `rdrive-data` named volume, stop both services and copy the entire volume into an empty host directory before starting Compose. Keep the old volume until you verify your files. `docker compose down` preserves the host directory.
 
 ## Desktop Downloads
 
@@ -133,7 +134,7 @@ See [`.env.example`](.env.example) for the complete local setup example. S3 cred
 The container runs as UID/GID `10001`. When bind-mounting a host directory, grant that user read and write access:
 
 ```bash
-chown -R 10001:10001 ./data
+chown -R 10001:10001 ./rdrive-data
 ```
 
 ## Run from Source

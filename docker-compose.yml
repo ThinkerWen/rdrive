@@ -21,6 +21,8 @@ x-rdrive-environment: &rdrive-environment
   RDRIVE_MAINTENANCE_INTERVAL_SECONDS: ${RDRIVE_MAINTENANCE_INTERVAL_SECONDS:-3600}
 
 x-rdrive-image: &rdrive-image docker.io/thinkerwen/rdrive:${RDRIVE_VERSION:-0.4.0}
+x-rdrive-volumes: &rdrive-volumes
+  - "${RDRIVE_HOST_DATA_DIR:-./rdrive-data}:/data"
 
 services:
   rdrive:
@@ -31,8 +33,7 @@ services:
     environment:
       <<: *rdrive-environment
       RDRIVE_EXTERNAL_MAINTENANCE: "true"
-    volumes:
-      - rdrive-data:/data
+    volumes: *rdrive-volumes
     stop_grace_period: 30s
 
   rdrive-worker:
@@ -45,9 +46,5 @@ services:
       rdrive:
         condition: service_healthy
     environment: *rdrive-environment
-    volumes:
-      - rdrive-data:/data
+    volumes: *rdrive-volumes
     stop_grace_period: 30s
-
-volumes:
-  rdrive-data:
