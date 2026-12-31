@@ -401,6 +401,20 @@ paths:
           content:
             application/octet-stream:
               schema: { type: string, format: binary }
+  /nodes/{id}/original-info:
+    get:
+      tags: [files]
+      summary: 获取文件当前版本的原始内容信息
+      description: 仅返回默认空间中当前用户可见且未删除的文件，不包含存储位置或存储凭据。
+      parameters:
+        - { $ref: "#/components/parameters/NodeId" }
+      responses:
+        "200":
+          description: 当前版本的原始内容信息
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OriginalFileInfo" }
+        "404": { $ref: "#/components/responses/NotFound" }
   /nodes/{id}/versions:
     get:
       tags: [files]
@@ -1052,6 +1066,43 @@ paths:
         "206": { description: 部分文件流 }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "410": { description: 链接或次数已失效 }
+  /public/links/{token}/items/{node_id}/motion:
+    get:
+      tags: [sharing]
+      summary: 获取公开分享中 Live Photo 的动态内容
+      description: animated 为 false 时返回可流式读取的 MP4，并支持单段 Range；animated 为 true 时转码为 APNG 动态图。
+      security: []
+      parameters:
+        - { $ref: "#/components/parameters/ShareToken" }
+        - in: path
+          name: node_id
+          required: true
+          schema: { type: string }
+        - in: header
+          name: X-RDrive-Grant
+          schema: { type: string }
+        - in: header
+          name: Range
+          schema: { type: string }
+        - in: query
+          name: animated
+          schema: { type: boolean, default: false }
+          description: true 时返回 APNG 动态图；false 时返回动态预览视频
+      responses:
+        "200":
+          description: 动态预览视频或 APNG 动态图
+          content:
+            video/mp4:
+              schema: { type: string, format: binary }
+            image/apng:
+              schema: { type: string, format: binary }
+        "206":
+          description: 动态预览视频的部分内容
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { description: 动态图转换任务繁忙 }
         "410": { description: 链接或次数已失效 }
   /public/links/{token}/upload:
     post:
@@ -3005,6 +3056,16 @@ components:
         created_at: { type: string, format: date-time }
         current: { type: boolean }
         published: { type: boolean }
+    OriginalFileInfo:
+      type: object
+      required: [node_id, version_id, name, mime_type, size_bytes, checksum_sha256]
+      properties:
+        node_id: { type: string }
+        version_id: { type: [string, "null"] }
+        name: { type: string }
+        mime_type: { type: string }
+        size_bytes: { type: integer, format: int64 }
+        checksum_sha256: { type: string, pattern: "^[0-9a-fA-F]{64}$" }
     FolderInput:
       type: object
       required: [name]
