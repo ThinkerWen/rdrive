@@ -5,7 +5,11 @@
 <h1 align="center">RDrive</h1>
 
 <p align="center">
-  面向个人与家庭的自托管文件中心、媒体工作台和同步服务。
+  <strong>English</strong> · <a href="README_zh.md">简体中文</a>
+</p>
+
+<p align="center">
+  A self-hosted file hub, media workspace, and sync service for individuals and families.
 </p>
 
 <p align="center">
@@ -16,27 +20,27 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License"></a>
 </p>
 
-RDrive 使用 Rust、Axum、SQLite 与 React 构建。服务端负责文件、媒体、分享、存储与增量同步，移动端专注于相册自动备份和媒体管理。
+RDrive is built with Rust, Axum, SQLite, and React. The server handles files, media, sharing, storage, and incremental sync. The mobile app focuses on automatic gallery backup and media management.
 
-> 移动端项目：[ThinkerWen/rdrive-app](https://github.com/ThinkerWen/rdrive-app)
+> Mobile app: [ThinkerWen/rdrive-app](https://github.com/ThinkerWen/rdrive-app)
 
-## 核心能力
+## Features
 
-| 模块 | 能力 |
+| Area | Capabilities |
 | --- | --- |
-| 文件空间 | 目录、分片与断点上传、下载、配额、回收站、收藏、最近访问、搜索、历史版本与 ZIP 下载 |
-| 媒体中心 | 图片、视频、音乐、Live Photo、EXIF/GPS、地图聚类、RAW/连拍分组、那年今日、缩略图和在线播放 |
-| 文档预览 | Markdown、CSV、代码高亮、文本编辑、ETag 并发保护与版本记录 |
-| 分享与协作 | 短链、密码、有效期、访问与下载限制、相册分享、独立分享管理与失效回收 |
-| 私密空间 | 独立密码解锁，与媒体、搜索、分享、回收站及同步数据隔离 |
-| 图床 | 可独立开关图床模块，提供短链、访问令牌和 PicGo 兼容上传接口 |
-| 去重与同步 | 全局内容去重、引用保存、设备配对、增量变更、墓碑与离线操作 |
-| 存储与备份 | 本地磁盘与单个 S3 兼容后端、在线迁移、完整性校验、定时快照与恢复 |
-| 账号与安全 | Argon2id、会话管理、HttpOnly Cookie、Bearer Token、头像与基础安全设置 |
+| File space | Directories, chunked and resumable uploads, downloads, quotas, trash, favorites, recent files, search, version history, and ZIP downloads |
+| Media center | Photos, videos, music, Live Photos, EXIF/GPS metadata, map clusters, RAW/burst groups, On This Day memories, thumbnails, and browser playback |
+| Document preview | Markdown, CSV, syntax highlighting, text editing, ETag concurrency protection, and version history |
+| Sharing | Short links, passwords, expiry, view and download limits, album sharing, per-share management, and automatic cleanup after expiration |
+| Private vault | Unlocked with a separate password and isolated from media, search, sharing, trash, and sync data |
+| Image hosting | Optional image-host module with short links, access tokens, and a PicGo-compatible upload endpoint |
+| Deduplication and sync | Global content deduplication, references, device pairing, incremental changes, tombstones, and offline operations |
+| Storage and backup | Local disk, a single S3-compatible backend, online migration, integrity checks, scheduled snapshots, and restore |
+| Accounts and security | Argon2id, session management, HttpOnly cookies, Bearer tokens, avatars, and basic security settings |
 
-## 使用 Docker Compose
+## Run with Docker Compose
 
-镜像发布在 [Docker Hub](https://hub.docker.com/r/thinkerwen/rdrive)，Compose 会直接拉取镜像，无需本地安装 Rust 或 Node.js。
+Images are published on [Docker Hub](https://hub.docker.com/r/thinkerwen/rdrive). Compose pulls the published image directly, so Rust and Node.js are not required on the host.
 
 ```bash
 git clone https://github.com/ThinkerWen/rdrive.git
@@ -44,14 +48,14 @@ cd rdrive
 docker compose up -d
 ```
 
-打开 `http://127.0.0.1:2778`，按页面引导初始化管理员账号。
+Open `http://127.0.0.1:2778` and follow the setup flow to create the administrator account.
 
-Compose 默认启动两个服务：
+Compose starts two services by default:
 
-- `rdrive`：Web、API、媒体预览与实时事件服务
-- `rdrive-worker`：周期清理与维护任务
+- `rdrive`: web UI, API, media previews, and real-time events
+- `rdrive-worker`: periodic cleanup and maintenance
 
-数据库、对象文件和备份默认保存在 `rdrive-data` 卷的 `/data` 目录。复制 `.env.example` 为 `.env` 可以设置端口、镜像版本、S3、备份与安全参数：
+The database, objects, and backups are stored under `/data` in the `rdrive-data` volume. Copy `.env.example` to `.env` to configure the port, image version, S3, backups, and security options:
 
 ```bash
 cp .env.example .env
@@ -59,7 +63,7 @@ docker compose pull
 docker compose up -d
 ```
 
-常用维护命令：
+Common maintenance commands:
 
 ```bash
 docker compose ps
@@ -68,19 +72,19 @@ docker compose pull && docker compose up -d
 docker compose down
 ```
 
-`docker compose down` 不会删除数据卷。需要同时删除数据时应显式执行 `docker compose down -v`。
+`docker compose down` preserves data volumes. To remove the data as well, run `docker compose down -v` explicitly.
 
-## 下载桌面平台版本
+## Desktop Downloads
 
-每次推送 `v*` 标签后，发布流水线会同时生成 Docker 镜像和 GitHub Release。可在 [Releases](https://github.com/ThinkerWen/rdrive/releases) 下载以下完整运行包：
+Each `v*` tag publishes a Docker image and a GitHub Release. The [Releases](https://github.com/ThinkerWen/rdrive/releases) page provides these self-contained packages:
 
-| 平台 | 发布文件 |
+| Platform | Release asset |
 | --- | --- |
 | Linux x64 | `rdrive-vX.Y.Z-linux-amd64.tar.gz` |
 | macOS Apple Silicon | `rdrive-vX.Y.Z-mac-arm64.tar.gz` |
 | Windows x64 | `rdrive-vX.Y.Z-windows-x64.zip` |
 
-每个包都包含 `rdrive`、`rdrive-worker`、`rdrive-migrate`、`rdrive-admin`、`web/dist`、示例环境配置与许可证。解压后进入目录再启动，使 `web/dist` 能被正确找到：
+Each package contains `rdrive`, `rdrive-worker`, `rdrive-migrate`, `rdrive-admin`, `web/dist`, an example environment file, and the license. Extract the archive and start the service from the extracted directory so `web/dist` can be found:
 
 ```bash
 # Linux
@@ -93,53 +97,53 @@ docker compose down
 .\rdrive.exe
 ```
 
-RDrive 会优先读取当前目录的 `.env` 或进程环境变量。原生运行不内置 FFmpeg、HEIC 解码器等外部工具；缺少这些工具不会阻止上传，但无法生成对应缩略图或视频预览。Docker 镜像已包含 FFmpeg、`heif-convert`、`tini` 与健康检查所需工具。
+RDrive reads `.env` from the working directory and falls back to process environment variables. Native packages do not bundle FFmpeg, HEIC decoders, or other external tools. Missing tools do not block uploads, but the related thumbnails or video previews cannot be generated. The Docker image includes FFmpeg, `heif-convert`, `tini`, and the tools needed by its health check.
 
-## 移动端
+## Mobile App
 
-[RDrive App](https://github.com/ThinkerWen/rdrive-app) 是配套的 Flutter 客户端，当前以 Android 为主。它连接同一个 RDrive 服务，主要提供：
+[RDrive App](https://github.com/ThinkerWen/rdrive-app) is the companion Flutter client, currently Android-first. It connects to the same RDrive server and provides:
 
-- 历史媒体扫描与按目录选择同步范围
-- Wi-Fi 环境下自动备份、增量扫描与后台保活指引
-- 云端相册、视频、音乐和私密空间预览
-- 本地资源与云端内容的双向传输
-- 手动上传下载、分享、回收站与设备同步
+- Historical media scanning with per-directory sync selection
+- Automatic backup on Wi-Fi, incremental scans, and background-keepalive guidance
+- Cloud gallery, video, music, and private-vault previews
+- Transfers between local and cloud content
+- Manual uploads and downloads, sharing, trash, and device sync
 
-App 与服务端共用账号、配额、去重规则、媒体元数据和分享接口。
+The app and server share accounts, quotas, deduplication rules, media metadata, and sharing APIs.
 
-## 配置
+## Configuration
 
-核心设置可以直接在 Web 的“设置”页面修改并持久化到 SQLite；环境变量用于首次部署或覆盖运行参数。
+Core settings can be changed in the web UI and persisted in SQLite. Environment variables configure the initial deployment or override runtime options.
 
-| 变量 | 默认值 | 说明 |
+| Variable | Default | Description |
 | --- | --- | --- |
-| `RDRIVE_VERSION` | `0.4.0` | Compose 使用的 Docker 镜像版本 |
-| `RDRIVE_PORT` | `2778` | Compose 映射到宿主机的端口 |
-| `RDRIVE_BIND` | `127.0.0.1:2778` | 服务监听地址；容器内固定为 `0.0.0.0:2778` |
-| `RDRIVE_DATA_DIR` | `data` | 数据库、对象和派生资源的数据根目录 |
-| `RDRIVE_WEB_DIR` | `web/dist` | 前端静态资源目录 |
-| `RDRIVE_STORAGE_BACKEND` | `local` | 初始存储后端：`local` 或 `s3` |
-| `RDRIVE_BACKUP_DIR` | `<data>/backups` | 本地备份包目录 |
-| `RDRIVE_PUBLIC_BASE_URL` | 未设置 | 图床短链与外部访问使用的公网地址 |
-| `RDRIVE_COOKIE_SECURE` | `false` | HTTPS 部署时设置为 `true` |
-| `RDRIVE_MAINTENANCE_INTERVAL_SECONDS` | `3600` | 周期维护间隔 |
+| `RDRIVE_VERSION` | `0.4.0` | Docker image version used by Compose |
+| `RDRIVE_PORT` | `2778` | Host port published by Compose |
+| `RDRIVE_BIND` | `127.0.0.1:2778` | Listen address; fixed to `0.0.0.0:2778` in the container |
+| `RDRIVE_DATA_DIR` | `data` | Root directory for the database, objects, and derived resources |
+| `RDRIVE_WEB_DIR` | `web/dist` | Frontend static assets |
+| `RDRIVE_STORAGE_BACKEND` | `local` | Initial storage backend: `local` or `s3` |
+| `RDRIVE_BACKUP_DIR` | `<data>/backups` | Local backup directory |
+| `RDRIVE_PUBLIC_BASE_URL` | unset | Public base URL used by image-host short links and external access |
+| `RDRIVE_COOKIE_SECURE` | `false` | Set to `true` for HTTPS deployments |
+| `RDRIVE_MAINTENANCE_INTERVAL_SECONDS` | `3600` | Maintenance interval |
 
-完整的本地运行示例见 [`.env.example`](.env.example)。S3 凭据、上传限制、图床开关、站点标题、分享策略、定时备份和会话策略均可在管理界面配置。
+See [`.env.example`](.env.example) for the complete local setup example. S3 credentials, upload limits, image hosting, site title, sharing policies, scheduled backups, and session policies can all be configured in the admin UI.
 
-容器默认以 UID/GID `10001` 运行。挂载宿主机目录时，需要授予该用户读写权限：
+The container runs as UID/GID `10001`. When bind-mounting a host directory, grant that user read and write access:
 
 ```bash
 chown -R 10001:10001 ./data
 ```
 
-## 从源码运行
+## Run from Source
 
-环境要求：
+Requirements:
 
 - Rust 1.89+
-- Node.js 22+ 与 pnpm 10+
-- 可选：`ffmpeg`、`ffprobe`
-- 可选：Linux 使用 `heif-convert`，macOS 可使用系统 `sips`
+- Node.js 22+ and pnpm 10+
+- Optional: `ffmpeg` and `ffprobe`
+- Optional: `heif-convert` on Linux; `sips` is available through macOS
 
 ```bash
 cp .env.example .env
@@ -152,14 +156,14 @@ cd ..
 cargo run --release --bin rdrive
 ```
 
-开发模式可以分别启动后端与 Vite：
+For frontend development, run the backend and Vite separately:
 
 ```bash
 cargo run --bin rdrive
 cd web && pnpm dev
 ```
 
-其他服务入口：
+Other service entry points:
 
 ```bash
 cargo run --bin rdrive-worker
@@ -167,46 +171,46 @@ cargo run --bin rdrive-admin -- verify data/rdrive.db
 cargo run --bin rdrive-migrate -- preflight --legacy-db old.db
 ```
 
-## 存储与备份
+## Storage and Backup
 
-RDrive 支持本地磁盘和单个 S3 兼容后端。切换后端不会自动搬移旧对象，需要在“设置 → 存储运维”中执行复制、校验和原子切换。
+RDrive supports local disk and a single S3-compatible backend. Changing the backend does not move existing objects; use **Settings → Storage Operations** to copy, verify, and atomically switch them.
 
-“设置 → 备份与恢复”支持本地目录与独立远程 S3 两种目标。备份包包含一致性 SQLite 快照、原件、头像和带 SHA-256 的清单；恢复先写入全新目录，避免覆盖在线数据库。完整恢复命令可通过 `rdrive-admin` 查看。
+**Settings → Backup & Restore** supports local directories and an independent remote S3 target. Backup bundles contain a consistent SQLite snapshot, original files, avatars, and a SHA-256 manifest. Restores are written to a new directory first so the live database is never overwritten.
 
-## 安全部署
+## Secure Deployment
 
-- 公网访问应使用 HTTPS 反向代理，并设置 `RDRIVE_COOKIE_SECURE=true` 与 `RDRIVE_PUBLIC_BASE_URL`。
-- 反向代理请求体上限应覆盖分片、图床和媒体上传限制。
-- 正确转发 `Range` 请求和 `206` 响应，避免视频拖动与断点续传失效。
-- 图床短链 `/i/` 需要直接转发并保留 `Content-Type`、`ETag` 与缓存头。
-- 在反向代理或网关层为登录、分享解锁和上传接口配置速率限制。
-- 不要暴露 `.env`、SQLite 数据库、对象目录或备份文件。
+- Use HTTPS behind a reverse proxy and set `RDRIVE_COOKIE_SECURE=true` and `RDRIVE_PUBLIC_BASE_URL`.
+- Configure the proxy request-body limit for chunk uploads, image hosting, and media uploads.
+- Forward `Range` requests and `206` responses correctly so video seeking and resumable downloads work.
+- Proxy image-host links under `/i/` directly and preserve `Content-Type`, `ETag`, and cache headers.
+- Apply rate limits to login, share unlocking, and upload endpoints at the proxy or gateway.
+- Never expose `.env`, the SQLite database, object storage, or backup files.
 
-## API 与项目结构
+## API and Project Layout
 
-HTTP 接口基路径为 `/api/v1`，健康检查为 `GET /api/v1/health`。浏览器使用 HttpOnly Cookie，原生客户端和第三方工具使用 `Authorization: Bearer`。接口定义见 [docs/openapi.yaml](docs/openapi.yaml)。
+The HTTP API is served under `/api/v1`, with `GET /api/v1/health` as its health check. Browsers use HttpOnly cookies; native clients and third-party tools use `Authorization: Bearer`. See [docs/openapi.yaml](docs/openapi.yaml) for the API definition.
 
 ```text
 .
-├── src/                       # HTTP 服务与三个运维入口
+├── src/                       # HTTP server and three operations binaries
 ├── crates/
-│   ├── rdrive-domain/         # 领域实体与规则
-│   ├── rdrive-application/    # 用例、端口与业务编排
-│   ├── rdrive-infra/          # SQLite、存储与备份适配器
-│   ├── rdrive-http/           # Axum 路由、认证与流式响应
-│   ├── rdrive-jobs/           # 后台维护任务
-│   └── rdrive-migration/      # 旧库预检与迁移
+│   ├── rdrive-domain/         # Domain entities and rules
+│   ├── rdrive-application/    # Use cases, ports, and orchestration
+│   ├── rdrive-infra/          # SQLite, storage, and backup adapters
+│   ├── rdrive-http/           # Axum routes, auth, and streaming
+│   ├── rdrive-jobs/           # Background maintenance
+│   └── rdrive-migration/      # Legacy database checks and migration
 ├── migrations/                # SQLite schema
-├── tests/                     # 集成与 HTTP 测试
-├── web/                       # React 管理界面
-├── scripts/                   # 发布与维护脚本
+├── tests/                     # Integration and HTTP tests
+├── web/                       # React admin interface
+├── scripts/                   # Release and maintenance scripts
 ├── Dockerfile
 └── docker-compose.yml
 ```
 
-## 开发与发布
+## Development and Release
 
-提交前运行：
+Run these checks before committing:
 
 ```bash
 cargo fmt --all -- --check
@@ -215,20 +219,20 @@ cargo test --workspace --locked
 cd web && pnpm check:i18n && pnpm build
 ```
 
-CI 位于 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)，覆盖 Rust 检查、测试、OpenAPI 响应契约、国际化检查与前端构建。
+CI is defined in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and covers Rust checks, tests, OpenAPI response contracts, i18n checks, and the frontend build.
 
-发布流水线位于 [`.github/workflows/release.yml`](.github/workflows/release.yml)：
+The release workflow is defined in [`.github/workflows/release.yml`](.github/workflows/release.yml):
 
-1. 推送 `vX.Y.Z` 标签或手动触发。
-2. 复用完整 CI，构建 Web 产物。
-3. 构建 `linux-amd64`、`mac-arm64`、`windows-x64` 运行包。
-4. 构建并推送 Docker Hub 镜像；稳定版本更新 `latest`。
-5. 标签构建全部成功后创建或更新对应 GitHub Release。
+1. Triggered by a `vX.Y.Z` tag or manually.
+2. Reuses the full CI workflow and builds the web assets.
+3. Builds `linux-amd64`, `mac-arm64`, and `windows-x64` packages.
+4. Builds and pushes the Docker Hub image; stable releases update `latest`.
+5. Creates or updates the matching GitHub Release after all tagged builds succeed.
 
-仓库需要配置 `DOCKER_USERNAME` 与 `DOCKER_PASSWORD` 两个 Actions Secrets。手动选择分支触发只生成临时构建产物与分支镜像，不会创建正式 Release 或覆盖 `latest`；手动选择 `v*` 标签触发时会按正式版本发布。
+Configure the `DOCKER_USERNAME` and `DOCKER_PASSWORD` Actions Secrets in the repository. Manual runs from a branch create temporary build artifacts and branch images without creating a formal Release or replacing `latest`. Manual runs from a `v*` tag publish as a formal release.
 
-## 贡献与许可
+## Contributing and License
 
-欢迎通过 Issue 和 Pull Request 参与改进。提交功能时请同时补充测试，并保持 API、OpenAPI 定义与前端行为一致。
+Issues and pull requests are welcome. When adding functionality, include tests and keep the API, OpenAPI specification, and frontend behavior in sync.
 
-项目采用 [AGPL-3.0](LICENSE) 许可证。
+This project is licensed under [AGPL-3.0](LICENSE).

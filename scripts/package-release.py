@@ -80,6 +80,7 @@ def main() -> None:
                 executable=True,
             )
         copy_file(repository / "README.md", staging / "README.md")
+        copy_file(repository / "README_zh.md", staging / "README_zh.md")
         copy_file(repository / "LICENSE", staging / "LICENSE")
         copy_file(repository / ".env.example", staging / ".env.example")
         shutil.copytree(args.web_dir, staging / "web" / "dist")

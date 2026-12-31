@@ -666,16 +666,26 @@ async fn restore_original_info_matches_current_bytes_and_excludes_trash() {
         original.blob.checksum_sha256,
         hex::encode(Sha256::digest(bytes))
     );
-    assert!(ctx
-        .service
-        .original_info("another-owner", &node.id)
-        .await
-        .is_err());
+    assert!(
+        ctx.service
+            .original_info("another-owner", &node.id)
+            .await
+            .is_err()
+    );
     ctx.service
-        .trash_nodes(&owner_id, NodeSpace::Default, std::slice::from_ref(&node.id))
+        .trash_nodes(
+            &owner_id,
+            NodeSpace::Default,
+            std::slice::from_ref(&node.id),
+        )
         .await
         .unwrap();
-    assert!(ctx.service.original_info(&owner_id, &node.id).await.is_err());
+    assert!(
+        ctx.service
+            .original_info(&owner_id, &node.id)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
