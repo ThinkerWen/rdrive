@@ -5,7 +5,7 @@ impl SqliteStore {
         &self,
         owner_id: &str,
     ) -> Result<Option<String>, AppError> {
-        sqlx::query_scalar("SELECT password_hash FROM vault_settings WHERE owner_id = ?")
+        sqlx::query_scalar("SELECT vault_hash FROM users WHERE id = ? AND vault_hash IS NOT NULL")
             .bind(owner_id)
             .fetch_optional(&self.pool)
             .await
@@ -18,9 +18,9 @@ impl SqliteStore {
         password_hash: &str,
         now: DateTime<Utc>,
     ) -> Result<(), AppError> {
-        sqlx::query(
-            "INSERT INTO vault_settings(owner_id, password_hash, created_at, updated_at)
-             VALUES (?, ?, ?, ?)",
+        let created = sqlx::query(
+            "UPDATE users SET vault_hash=?2, vault_created_at=?3, vault_updated_at=?4
+             WHERE id=?1 AND vault_hash IS NULL",
         )
         .bind(owner_id)
         .bind(password_hash)
@@ -29,6 +29,9 @@ impl SqliteStore {
         .execute(&self.pool)
         .await
         .map_err(|error| map_write_error(error, "私密空间已经初始化"))?;
+        if created.rows_affected() == 0 {
+            return Err(AppError::Conflict("私密空间已经初始化".into()));
+        }
         Ok(())
     }
 
@@ -40,7 +43,7 @@ impl SqliteStore {
     ) -> Result<bool, AppError> {
         let mut tx = self.pool.begin().await.map_err(database_error)?;
         let updated = sqlx::query(
-            "UPDATE vault_settings SET password_hash = ?, updated_at = ? WHERE owner_id = ?",
+            "UPDATE users SET vault_hash = ?, vault_updated_at = ? WHERE id = ? AND vault_hash IS NOT NULL",
         )
         .bind(password_hash)
         .bind(now)

@@ -8,10 +8,10 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 
-const BASE: &str = include_str!("../../../migrations/0001_init.sql");
-const UPGRADE: &str = include_str!("../../../migrations/0002_assets_sync.sql");
-const UPGRADE_JOBS: &str = include_str!("../../../migrations/0003_jobs_leases.sql");
-const UPGRADE_EVENTS: &str = include_str!("../../../migrations/0004_events.sql");
+const BASE: &str = include_str!("../../../migrations/history/0001_init.sql");
+const UPGRADE: &str = include_str!("../../../migrations/history/0002_assets_sync.sql");
+const UPGRADE_JOBS: &str = include_str!("../../../migrations/history/0003_jobs_leases.sql");
+const UPGRADE_EVENTS: &str = include_str!("../../../migrations/history/0004_events.sql");
 const MIGRATIONS: &[(i64, &str)] = &[
     (13, BASE),
     (14, UPGRADE),
@@ -19,35 +19,151 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (16, UPGRADE_EVENTS),
     (
         17,
-        include_str!("../../../migrations/0005_media_paging.sql"),
+        include_str!("../../../migrations/history/0005_media_paging.sql"),
     ),
-    (18, include_str!("../../../migrations/0006_node_views.sql")),
+    (
+        18,
+        include_str!("../../../migrations/history/0006_node_views.sql"),
+    ),
     (
         19,
-        include_str!("../../../migrations/0007_version_metadata.sql"),
+        include_str!("../../../migrations/history/0007_version_metadata.sql"),
     ),
     (
         20,
-        include_str!("../../../migrations/0008_account_security.sql"),
+        include_str!("../../../migrations/history/0008_account_security.sql"),
     ),
     (
         21,
-        include_str!("../../../migrations/0009_album_management.sql"),
+        include_str!("../../../migrations/history/0009_album_management.sql"),
     ),
     (
         22,
-        include_str!("../../../migrations/0010_share_enhancements.sql"),
+        include_str!("../../../migrations/history/0010_share_enhancements.sql"),
     ),
     (
         23,
-        include_str!("../../../migrations/0011_storage_operations.sql"),
+        include_str!("../../../migrations/history/0011_storage_operations.sql"),
     ),
     (
         24,
-        include_str!("../../../migrations/0012_operations_hardening.sql"),
+        include_str!("../../../migrations/history/0012_operations_hardening.sql"),
+    ),
+    (
+        25,
+        include_str!("../../../migrations/history/0013_consolidate.sql"),
     ),
 ];
-const CURRENT_VERSION: &str = "24";
+const FINAL_SCHEMA: &[(&str, &str)] = &[
+    (
+        "schema_meta",
+        include_str!("../../../migrations/schema_meta.sql"),
+    ),
+    ("users", include_str!("../../../migrations/users.sql")),
+    ("sessions", include_str!("../../../migrations/sessions.sql")),
+    ("blobs", include_str!("../../../migrations/blobs.sql")),
+    ("files", include_str!("../../../migrations/files.sql")),
+    ("jobs", include_str!("../../../migrations/jobs.sql")),
+    (
+        "outbox_events",
+        include_str!("../../../migrations/outbox_events.sql"),
+    ),
+    ("nodes", include_str!("../../../migrations/nodes.sql")),
+    (
+        "node_versions",
+        include_str!("../../../migrations/node_versions.sql"),
+    ),
+    (
+        "upload_sessions",
+        include_str!("../../../migrations/upload_sessions.sql"),
+    ),
+    (
+        "upload_parts",
+        include_str!("../../../migrations/upload_parts.sql"),
+    ),
+    (
+        "media_assets",
+        include_str!("../../../migrations/media_assets.sql"),
+    ),
+    (
+        "media_derivatives",
+        include_str!("../../../migrations/media_derivatives.sql"),
+    ),
+    (
+        "collections",
+        include_str!("../../../migrations/collections.sql"),
+    ),
+    ("devices", include_str!("../../../migrations/devices.sql")),
+    (
+        "device_credentials",
+        include_str!("../../../migrations/device_credentials.sql"),
+    ),
+    (
+        "device_pairings",
+        include_str!("../../../migrations/device_pairings.sql"),
+    ),
+    (
+        "sync_changes",
+        include_str!("../../../migrations/sync_changes.sql"),
+    ),
+    (
+        "vault_grants",
+        include_str!("../../../migrations/vault_grants.sql"),
+    ),
+    (
+        "api_tokens",
+        include_str!("../../../migrations/api_tokens.sql"),
+    ),
+    (
+        "image_publications",
+        include_str!("../../../migrations/image_publications.sql"),
+    ),
+    (
+        "device_assets",
+        include_str!("../../../migrations/device_assets.sql"),
+    ),
+    (
+        "security_events",
+        include_str!("../../../migrations/security_events.sql"),
+    ),
+    (
+        "share_links",
+        include_str!("../../../migrations/share_links.sql"),
+    ),
+    (
+        "share_grants",
+        include_str!("../../../migrations/share_grants.sql"),
+    ),
+    (
+        "storage_gc_queue",
+        include_str!("../../../migrations/storage_gc_queue.sql"),
+    ),
+    (
+        "backup_object_pins",
+        include_str!("../../../migrations/backup_object_pins.sql"),
+    ),
+    (
+        "storage_migration_jobs",
+        include_str!("../../../migrations/storage_migration_jobs.sql"),
+    ),
+    (
+        "storage_migration_items",
+        include_str!("../../../migrations/storage_migration_items.sql"),
+    ),
+    (
+        "resource_links",
+        include_str!("../../../migrations/resource_links.sql"),
+    ),
+    (
+        "request_results",
+        include_str!("../../../migrations/request_results.sql"),
+    ),
+    (
+        "sync_snapshots",
+        include_str!("../../../migrations/sync_snapshots.sql"),
+    ),
+];
+const CURRENT_VERSION: &str = "25";
 const VERSION: &str = "SELECT value FROM schema_meta WHERE key='schema_version'";
 
 fn failure(error: impl std::fmt::Display) -> AppError {
@@ -96,6 +212,36 @@ async fn check(db: &mut SqliteConnection) -> Result<(), AppError> {
     Ok(())
 }
 
+async fn initialize_final_schema(db: &mut SqliteConnection) -> Result<(), AppError> {
+    for (_, sql) in FINAL_SCHEMA {
+        sqlx::raw_sql(sql)
+            .execute(&mut *db)
+            .await
+            .map_err(failure)?;
+    }
+    sqlx::query("INSERT INTO schema_meta(key,value) VALUES ('schema_version',?1)")
+        .bind(CURRENT_VERSION)
+        .execute(&mut *db)
+        .await
+        .map_err(failure)?;
+    record_migrations(db).await
+}
+
+async fn record_migrations(db: &mut SqliteConnection) -> Result<(), AppError> {
+    for (migration, sql) in MIGRATIONS {
+        sqlx::query(
+            "INSERT OR IGNORE INTO schema_meta(key,version,value,applied_at)
+             VALUES ('migration/' || ?1,?1,?2,CURRENT_TIMESTAMP)",
+        )
+        .bind(migration)
+        .bind(checksum(sql))
+        .execute(&mut *db)
+        .await
+        .map_err(failure)?;
+    }
+    Ok(())
+}
+
 async fn validate_schema(db: &mut SqliteConnection, version: &str) -> Result<(), AppError> {
     let mut expected = SqliteConnection::connect("sqlite::memory:")
         .await
@@ -120,19 +266,22 @@ async fn validate_schema(db: &mut SqliteConnection, version: &str) -> Result<(),
                 .map_err(failure)?;
         }
         for (migration, sql) in migrations {
-            let stored: Option<String> =
-                sqlx::query_scalar("SELECT checksum FROM schema_history WHERE version = ?")
-                    .bind(migration)
-                    .fetch_optional(&mut *db)
-                    .await
-                    .map_err(failure)?;
+            let stored: Option<String> = sqlx::query_scalar(if version_number >= 25 {
+                "SELECT value FROM schema_meta WHERE version = ?"
+            } else {
+                "SELECT checksum FROM schema_history WHERE version = ?"
+            })
+            .bind(migration)
+            .fetch_optional(&mut *db)
+            .await
+            .map_err(failure)?;
             if stored
                 .as_deref()
                 .is_some_and(|stored| stored != checksum(sql).as_str())
             {
                 return Err(failure("迁移记录与程序版本不匹配"));
             }
-            if version == CURRENT_VERSION && stored.is_none() {
+            if version_number >= 24 && stored.is_none() {
                 return Err(failure("迁移记录缺失"));
             }
         }
@@ -269,6 +418,27 @@ pub async fn upgrade_file(path: &Path) -> Result<(), AppError> {
     upgrade(&pool, path).await
 }
 
+async fn check_legacy_media_table(db: &mut SqliteConnection) -> Result<(), AppError> {
+    let legacy: Option<String> = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='media_asset_files'",
+    )
+    .fetch_optional(&mut *db)
+    .await
+    .map_err(failure)?;
+    if let Some(sql) = legacy {
+        let expected = "CREATE TABLE media_asset_files (
+            asset_id TEXT NOT NULL REFERENCES media_assets(id) ON DELETE CASCADE,
+            node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+            role TEXT NOT NULL DEFAULT 'primary',
+            PRIMARY KEY(asset_id, node_id)
+        )";
+        if normalize_schema_sql(&sql) != normalize_schema_sql(expected) {
+            return Err(failure("无法识别旧媒体关联表，已取消升级"));
+        }
+    }
+    Ok(())
+}
+
 pub async fn upgrade(pool: &SqlitePool, path: &Path) -> Result<(), AppError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(failure)?;
     let empty: bool = sqlx::query_scalar(
@@ -278,10 +448,10 @@ pub async fn upgrade(pool: &SqlitePool, path: &Path) -> Result<(), AppError> {
     .await
     .map_err(failure)?;
     if empty {
-        sqlx::raw_sql(BASE)
-            .execute(&mut *tx)
-            .await
-            .map_err(failure)?;
+        initialize_final_schema(&mut tx).await?;
+        validate_schema(&mut tx, CURRENT_VERSION).await?;
+        check(&mut tx).await?;
+        return tx.commit().await.map_err(failure);
     }
     let version: String = sqlx::query_scalar(VERSION)
         .fetch_one(&mut *tx)
@@ -308,25 +478,21 @@ pub async fn upgrade(pool: &SqlitePool, path: &Path) -> Result<(), AppError> {
         backup(path, &destination).await?;
         tracing::info!(path = %destination.display(), "升级前数据库备份已校验");
     }
-    for (_, sql) in &MIGRATIONS[current_index + 1..] {
+    for (target, sql) in &MIGRATIONS[current_index + 1..] {
+        if *target == 25 {
+            check_legacy_media_table(&mut tx).await?;
+        }
         sqlx::raw_sql(sql)
             .execute(&mut *tx)
             .await
             .map_err(failure)?;
     }
-    for (migration, sql) in MIGRATIONS {
-        sqlx::query("INSERT OR IGNORE INTO schema_history(version, checksum) VALUES (?, ?)")
-            .bind(migration)
-            .bind(checksum(sql))
-            .execute(&mut *tx)
-            .await
-            .map_err(failure)?;
-    }
+    record_migrations(&mut tx).await?;
     if version == "13" {
         let counts: (i64, i64, i64) = sqlx::query_as(
-            "SELECT (SELECT COUNT(*) FROM collection_items),
+            "SELECT (SELECT COUNT(*) FROM schema_meta WHERE key GLOB 'legacy/album/*'),
                     (SELECT COUNT(*) FROM collection_assets),
-                    (SELECT COUNT(*) FROM migration_issues)",
+                    (SELECT COUNT(*) FROM schema_meta WHERE key GLOB 'issue/album/*')",
         )
         .fetch_one(&mut *tx)
         .await
@@ -380,6 +546,133 @@ mod tests {
         .await
         .unwrap();
         drop(db);
+    }
+
+    #[tokio::test]
+    async fn failed_consolidation_rolls_back_all_changes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("rdrive.db");
+        legacy_v13(&path).await;
+        let db = pool_at(&path).await;
+        sqlx::raw_sql(
+            "CREATE TABLE media_asset_files(unknown TEXT);
+                       INSERT INTO media_asset_files VALUES ('preserve');",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        assert!(upgrade(&db, &path).await.is_err());
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(VERSION)
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            "13"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT unknown FROM media_asset_files")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            "preserve"
+        );
+        verify(&path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn consolidates_populated_v24_with_snapshot_cascade_and_legacy_records() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("rdrive.db");
+        legacy_v13(&path).await;
+        let db = pool_at(&path).await;
+        for (_, sql) in &MIGRATIONS[1..12] {
+            sqlx::raw_sql(sql).execute(&db).await.unwrap();
+        }
+        for (version, sql) in &MIGRATIONS[..12] {
+            sqlx::query("INSERT INTO schema_history(version,checksum) VALUES (?,?)")
+                .bind(version)
+                .bind(checksum(sql))
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        sqlx::raw_sql(
+            "INSERT INTO sync_sequences VALUES ('legacy-user',81,17);
+             INSERT INTO devices(id,owner_id,name,platform,app_version,created_at)
+             VALUES ('d','legacy-user','phone','android','1',CURRENT_TIMESTAMP);
+             INSERT INTO sync_profiles VALUES ('p','d','legacy-user','camera','album',NULL,
+                 'upload','keep','skip',1,CURRENT_TIMESTAMP);
+             INSERT INTO sync_snapshots VALUES ('s','d',81,'2030-01-01T00:00:00Z');
+             INSERT INTO sync_snapshot_items VALUES ('s',0,'node','{}');
+             INSERT INTO sync_mutations VALUES ('d','same','{}',CURRENT_TIMESTAMP,NULL);
+             INSERT INTO imagebed_requests VALUES ('legacy-user','same','sha','{}','2030-01-01',CURRENT_TIMESTAMP);
+             INSERT INTO migration_issues VALUES ('old','missing','2020-01-01');
+             INSERT INTO user_avatars VALUES ('legacy-user','local','avatar','image/jpeg',51,CURRENT_TIMESTAMP);
+             INSERT INTO blobs(id,storage_key,size_bytes,checksum_sha256,created_at,owner_id)
+             VALUES ('b','key',1,'sha',CURRENT_TIMESTAMP,'legacy-user');
+             INSERT INTO files(id,owner_id,blob_id,size_bytes,name,created_at,updated_at)
+             VALUES ('f','legacy-user','b',1,'photo.jpg',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+             INSERT INTO nodes(id,owner_id,name,name_key,kind,created_at,updated_at,file_id)
+             VALUES ('n','legacy-user','photo.jpg','photo.jpg','file',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'f');
+             INSERT INTO node_versions(id,node_id,version,blob_id,created_at)
+             VALUES ('v','n',1,'b',CURRENT_TIMESTAMP);
+             INSERT INTO media_assets(id,owner_id,file_id,asset_kind,created_at)
+             VALUES ('a','legacy-user','f','image',CURRENT_TIMESTAMP);
+             INSERT INTO media_metadata(id,owner_id,asset_id,status,metadata_json,created_at,updated_at)
+             VALUES ('meta','legacy-user','a','ready','{}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+             INSERT INTO node_favorites VALUES ('legacy-user','n','2026-01-01');
+             INSERT INTO node_recent_access VALUES ('legacy-user','n','2026-01-02');
+             INSERT INTO collections(id,owner_id,name,created_at,updated_at)
+             VALUES ('c','legacy-user','album',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+             INSERT INTO collection_assets VALUES ('c','a','2026-01-01');
+             INSERT INTO collection_items VALUES ('c','n','2026-01-01');
+             CREATE TABLE media_asset_files(
+                 asset_id TEXT NOT NULL REFERENCES media_assets(id) ON DELETE CASCADE,
+                 node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                 role TEXT NOT NULL DEFAULT 'primary',
+                 PRIMARY KEY(asset_id,node_id));
+             INSERT INTO media_asset_files VALUES ('a','n','primary');",
+        )
+        .execute(&db).await.unwrap();
+        let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox_events")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        upgrade(&db, &path).await.unwrap();
+        let valid: bool = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%')=32
+              AND EXISTS(SELECT 1 FROM nodes WHERE id='n' AND favorited_at='2026-01-01' AND accessed_at='2026-01-02')
+              AND EXISTS(SELECT 1 FROM node_versions WHERE id='v' AND blob_id='b')
+              AND EXISTS(SELECT 1 FROM media_metadata WHERE id='meta' AND asset_id='a' AND status='ready')
+              AND EXISTS(SELECT 1 FROM collection_assets WHERE collection_id='c' AND asset_id='a')
+              AND EXISTS(SELECT 1 FROM schema_meta WHERE key GLOB 'legacy/album/*')
+              AND EXISTS(SELECT 1 FROM users WHERE current_seq=81 AND min_retained_seq=17 AND avatar_key='avatar')
+              AND EXISTS(SELECT 1 FROM sync_profiles WHERE id='p' AND device_id='d' AND name='camera')
+              AND EXISTS(SELECT 1 FROM sync_snapshots WHERE snapshot_id='s' AND position=0 AND payload='{}')
+              AND (SELECT COUNT(*) FROM request_results WHERE request_id='same')=2
+              AND EXISTS(SELECT 1 FROM schema_meta WHERE key GLOB 'issue/album/*')
+              AND EXISTS(SELECT 1 FROM schema_meta WHERE key GLOB 'legacy/media/*')",
+        ).fetch_one(&db).await.unwrap();
+        assert!(valid);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM outbox_events")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            before
+        );
+        sqlx::query("DELETE FROM sync_snapshots WHERE id='s'")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sync_snapshots")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            0
+        );
+        verify(&path).await.unwrap();
     }
 
     #[tokio::test]
@@ -453,6 +746,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(version, CURRENT_VERSION);
+        let mut db = SqliteConnection::connect_with(&connect_options(&path, true))
+            .await
+            .unwrap();
+        let table_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+        assert_eq!(table_count, 32);
+        let migration_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM schema_meta WHERE key GLOB 'migration/*'")
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+        assert_eq!(migration_count, MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn final_schema_has_one_sql_file_per_table() {
+        let mut names = std::collections::BTreeSet::new();
+        for (name, sql) in FINAL_SCHEMA {
+            assert!(names.insert(*name), "duplicate table file: {name}");
+            assert_eq!(
+                sql.matches("CREATE TABLE").count(),
+                1,
+                "{name}.sql must define exactly one table"
+            );
+            assert!(
+                sql.contains(&format!("CREATE TABLE {name}")),
+                "{name}.sql must define table {name}"
+            );
+        }
+        assert_eq!(names.len(), 32);
     }
 
     #[tokio::test]
@@ -915,7 +1243,7 @@ mod tests {
             .fetch_one(&mut db)
             .await
             .unwrap();
-        assert_eq!(version, "24");
+        assert_eq!(version, CURRENT_VERSION);
         let table: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master
              WHERE type = 'table' AND name = 'storage_gc_queue'",

@@ -116,7 +116,7 @@ impl SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(database_error)?;
-        sqlx::query("DELETE FROM imagebed_requests WHERE expires_at <= ?")
+        sqlx::query("DELETE FROM request_results WHERE expires_at <= ?")
             .bind(now)
             .execute(&mut *tx)
             .await
@@ -128,9 +128,9 @@ impl SqliteStore {
             .map_err(database_error)?
             .rows_affected();
         report.removed_sync_mutations = sqlx::query(
-            "DELETE FROM sync_mutations WHERE rowid IN (
-                 SELECT rowid FROM sync_mutations
-                 WHERE created_at < ? OR device_id IN (SELECT id FROM devices WHERE status <> 'active')
+            "DELETE FROM request_results WHERE rowid IN (
+                 SELECT rowid FROM request_results
+                 WHERE device_id IS NOT NULL AND (created_at < ? OR device_id IN (SELECT id FROM devices WHERE status <> 'active'))
                  LIMIT 5000
              )",
         )
@@ -231,7 +231,7 @@ impl SqliteStore {
             ));
         }
 
-        let owners: Vec<String> = sqlx::query_scalar("SELECT owner_id FROM sync_sequences")
+        let owners: Vec<String> = sqlx::query_scalar("SELECT id FROM users")
             .fetch_all(&mut *tx)
             .await
             .map_err(database_error)?;
@@ -262,7 +262,7 @@ impl SqliteStore {
                             .map_err(database_error)?
                             .rows_affected();
                     sqlx::query(
-                        "UPDATE sync_sequences SET min_retained_seq = MAX(min_retained_seq, ?) WHERE owner_id = ?",
+                        "UPDATE users SET min_retained_seq = MAX(min_retained_seq, ?) WHERE id = ?",
                     )
                     .bind(cutoff)
                     .bind(&owner_id)

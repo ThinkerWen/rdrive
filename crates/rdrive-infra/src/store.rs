@@ -2013,17 +2013,9 @@ async fn next_seq(
     owner_id: &str,
     _now: DateTime<Utc>,
 ) -> Result<i64, AppError> {
-    sqlx::query(
-        "INSERT INTO sync_sequences(owner_id, current_seq, min_retained_seq)
-         VALUES (?, 0, 0) ON CONFLICT(owner_id) DO NOTHING",
-    )
-    .bind(owner_id)
-    .execute(&mut **tx)
-    .await
-    .map_err(database_error)?;
     sqlx::query_scalar(
-        "UPDATE sync_sequences SET current_seq = current_seq + 1
-         WHERE owner_id = ? RETURNING current_seq",
+        "UPDATE users SET current_seq = current_seq + 1
+         WHERE id = ? RETURNING current_seq",
     )
     .bind(owner_id)
     .fetch_one(&mut **tx)
@@ -2972,7 +2964,7 @@ async fn change_membership(
 ) -> Result<(), AppError> {
     let removed = if add {
         sqlx::query(
-            "INSERT OR IGNORE INTO collection_assets(collection_id, asset_id, added_at)
+            "INSERT OR IGNORE INTO resource_links(collection_id, asset_id, added_at)
              VALUES (?, ?, ?)",
         )
         .bind(collection_id)
@@ -2983,7 +2975,7 @@ async fn change_membership(
         .map_err(database_error)?
         .rows_affected()
     } else {
-        sqlx::query("DELETE FROM collection_assets WHERE collection_id=? AND asset_id=?")
+        sqlx::query("DELETE FROM resource_links WHERE collection_id=? AND asset_id=?")
             .bind(collection_id)
             .bind(asset_id)
             .execute(&mut **tx)
@@ -3466,12 +3458,11 @@ mod tests {
                 .fetch_one(store.pool())
                 .await
                 .unwrap();
-        assert_eq!(version, "24");
+        assert_eq!(version, "25");
         for table in [
             "blobs",
             "media_derivatives",
             "upload_sessions",
-            "user_avatars",
             "storage_gc_queue",
         ] {
             let column: Option<String> = sqlx::query_scalar(&format!(
@@ -3482,7 +3473,14 @@ mod tests {
             .unwrap();
             assert_eq!(column.as_deref(), Some("storage_id"));
         }
-        for table in ["files", "live_photo_groups", "user_avatars"] {
+        let tables: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(tables, 32);
+        for table in ["files", "resource_links", "users", "node_versions"] {
             let exists: Option<String> = sqlx::query_scalar(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
             )
@@ -3500,7 +3498,7 @@ mod tests {
                 .fetch_one(reopened.pool())
                 .await
                 .unwrap();
-        assert_eq!(version, "24");
+        assert_eq!(version, "25");
         let violations = sqlx::query("PRAGMA foreign_key_check")
             .fetch_all(reopened.pool())
             .await

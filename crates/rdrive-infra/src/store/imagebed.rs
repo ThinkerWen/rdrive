@@ -122,9 +122,9 @@ impl SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<Option<StoredImagebedRequest>, AppError> {
         let row = sqlx::query(
-            "SELECT checksum_sha256, response_json
-             FROM imagebed_requests
-             WHERE owner_id = ? AND idempotency_key = ? AND expires_at > ?",
+            "SELECT request_hash AS checksum_sha256, result_json AS response_json
+             FROM request_results
+             WHERE owner_id = ? AND request_id = ? AND expires_at > ?",
         )
         .bind(owner_id)
         .bind(idempotency_key)
@@ -151,10 +151,10 @@ impl SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<bool, AppError> {
         let result = sqlx::query(
-            "INSERT INTO imagebed_requests(
-                owner_id, idempotency_key, checksum_sha256, response_json, expires_at, created_at
+            "INSERT INTO request_results(
+                owner_id, request_id, request_hash, result_json, expires_at, created_at
              ) VALUES (?, ?, ?, ?, ?, ?)
-             ON CONFLICT(owner_id, idempotency_key) DO NOTHING",
+             ON CONFLICT(owner_id, request_id) DO NOTHING",
         )
         .bind(owner_id)
         .bind(idempotency_key)

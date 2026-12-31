@@ -332,7 +332,7 @@ async fn backup_bundle_verifies_restores_and_rebuilds_media_indexes() {
         .fetch_one(&mut connection)
         .await
         .unwrap();
-        assert_eq!(version, "24", "restored schema version");
+        assert_eq!(version, "25", "restored schema version");
         assert_eq!(queue_tables, 1, "restored GC queue");
     }
     let restored_store = SqliteStore::connect(restored_directory.join("rdrive.db"))
@@ -633,7 +633,7 @@ async fn cleanup_prunes_expired_and_revoked_device_sync_mutations() {
         ("revoked-device", "revoked-mutation", recent.as_str()),
     ] {
         sqlx::query(
-            "INSERT INTO sync_mutations(device_id, mutation_id, result_json, created_at, request_hash)
+            "INSERT INTO request_results(device_id, request_id, result_json, created_at, request_hash)
              VALUES (?, ?, ?, ?, ?)",
         )
         .bind(device_id)
@@ -648,10 +648,11 @@ async fn cleanup_prunes_expired_and_revoked_device_sync_mutations() {
 
     let report = service.cleanup().await.unwrap();
     assert_eq!(report.removed_sync_mutations, 2);
-    let remaining: Vec<String> = sqlx::query_scalar("SELECT mutation_id FROM sync_mutations")
-        .fetch_all(store.pool())
-        .await
-        .unwrap();
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT request_id FROM request_results WHERE device_id IS NOT NULL")
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
     assert_eq!(remaining, vec!["new-mutation".to_string()]);
 }
 

@@ -77,7 +77,7 @@ impl SqliteStore {
         let mut tx = self.pool.begin().await.map_err(database_error)?;
         for node_id in node_ids {
             sqlx::query(
-                "INSERT OR IGNORE INTO share_link_targets(link_id, node_id, added_at)
+                "INSERT OR IGNORE INTO resource_links(link_id, node_id, added_at)
                  VALUES (?, ?, ?)",
             )
             .bind(link_id)

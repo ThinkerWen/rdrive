@@ -21,8 +21,8 @@ impl SqliteStore {
         settings: serde_json::Value,
         now: DateTime<Utc>,
     ) -> Result<(), AppError> {
-        sqlx::query("INSERT INTO app_settings(key, value, updated_at) VALUES ('site', ?, ?)
-            ON CONFLICT(key) DO UPDATE SET value = json_patch(app_settings.value, excluded.value), updated_at = excluded.updated_at")
+        sqlx::query("INSERT INTO schema_meta(key, value, updated_at) VALUES ('setting/site', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = json_patch(schema_meta.value, excluded.value), updated_at = excluded.updated_at")
             .bind(settings.to_string()).bind(now).execute(&self.pool).await.map_err(database_error)?;
         Ok(())
     }
@@ -61,8 +61,8 @@ impl SqliteStore {
         let value = serde_json::to_string(settings)
             .map_err(|error| AppError::Internal(format!("序列化存储配置失败: {error}")))?;
         sqlx::query(
-            "INSERT INTO app_settings(key, value, updated_at)
-             VALUES ('storage', ?, ?)
+            "INSERT INTO schema_meta(key, value, updated_at)
+             VALUES ('setting/storage', ?, ?)
              ON CONFLICT(key) DO UPDATE SET
                  value = excluded.value,
                  updated_at = excluded.updated_at",
@@ -120,8 +120,8 @@ impl SqliteStore {
     ) -> Result<(), AppError> {
         let value = serde_json::json!({ "enabled": enabled }).to_string();
         sqlx::query(
-            "INSERT INTO app_settings(key, value, updated_at)
-             VALUES ('imagebed', ?, ?)
+            "INSERT INTO schema_meta(key, value, updated_at)
+             VALUES ('setting/imagebed', ?, ?)
              ON CONFLICT(key) DO UPDATE SET
                  value = excluded.value,
                  updated_at = excluded.updated_at",
@@ -147,8 +147,8 @@ impl SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<(), AppError> {
         sqlx::query(
-            "INSERT INTO app_settings(key, value, updated_at)
-             VALUES ('instance_id', ?, ?)
+            "INSERT INTO schema_meta(key, value, updated_at)
+             VALUES ('setting/instance_id', ?, ?)
              ON CONFLICT(key) DO NOTHING",
         )
         .bind(instance_id)

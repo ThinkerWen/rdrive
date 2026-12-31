@@ -24,22 +24,13 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await
         .map_err(|error| map_write_error(error, "用户名已存在"))?;
-        sqlx::query(
-            "INSERT INTO sync_sequences(owner_id, current_seq, min_retained_seq) VALUES (?, 0, 0)",
-        )
-        .bind(&user.id)
-        .execute(&mut *tx)
-        .await
-        .map_err(database_error)?;
         tx.commit().await.map_err(database_error)?;
         Ok(user.clone())
     }
 
     pub(crate) async fn user_by_username(&self, username: &str) -> Result<Option<User>, AppError> {
         let row = sqlx::query(
-            "SELECT u.*,
-                    (SELECT a.updated_at FROM user_avatars a WHERE a.owner_id = u.id)
-                        AS avatar_updated_at
+            "SELECT u.id,u.username,u.password_hash,u.quota_bytes,u.used_bytes,u.reserved_bytes,u.created_at,u.avatar_updated_at
              FROM users u
              WHERE u.username = ?",
         )
@@ -55,9 +46,7 @@ impl SqliteStore {
 
     pub(crate) async fn user_by_id(&self, user_id: &str) -> Result<Option<User>, AppError> {
         let row = sqlx::query(
-            "SELECT u.*,
-                    (SELECT a.updated_at FROM user_avatars a WHERE a.owner_id = u.id)
-                        AS avatar_updated_at
+            "SELECT u.id,u.username,u.password_hash,u.quota_bytes,u.used_bytes,u.reserved_bytes,u.created_at,u.avatar_updated_at
              FROM users u
              WHERE u.id = ?",
         )
@@ -109,15 +98,8 @@ impl SqliteStore {
         .transpose()
         .map_err(database_error)?;
         sqlx::query(
-            "INSERT INTO user_avatars(
-                 owner_id, storage_id, storage_key, mime_type, size_bytes, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?)
-             ON CONFLICT(owner_id) DO UPDATE SET
-                 storage_id = excluded.storage_id,
-                 storage_key = excluded.storage_key,
-                 mime_type = excluded.mime_type,
-                 size_bytes = excluded.size_bytes,
-                 updated_at = excluded.updated_at",
+            "UPDATE users SET avatar_storage_id=?2, avatar_key=?3, avatar_mime_type=?4,
+                avatar_size=?5, avatar_updated_at=?6 WHERE id=?1",
         )
         .bind(&avatar.owner_id)
         .bind(&avatar.storage_id)
@@ -150,11 +132,14 @@ impl SqliteStore {
         .map(row_to_user_avatar)
         .transpose()
         .map_err(database_error)?;
-        sqlx::query("DELETE FROM user_avatars WHERE owner_id = ?")
-            .bind(owner_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(database_error)?;
+        sqlx::query(
+            "UPDATE users SET avatar_storage_id=NULL, avatar_key=NULL, avatar_mime_type=NULL,
+            avatar_size=NULL, avatar_updated_at=NULL WHERE id=?",
+        )
+        .bind(owner_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(database_error)?;
         tx.commit().await.map_err(database_error)?;
         Ok(previous)
     }
@@ -192,9 +177,7 @@ impl SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<Option<User>, AppError> {
         let row = sqlx::query(
-            "SELECT u.*,
-                    (SELECT a.updated_at FROM user_avatars a WHERE a.owner_id = u.id)
-                        AS avatar_updated_at
+            "SELECT u.id,u.username,u.password_hash,u.quota_bytes,u.used_bytes,u.reserved_bytes,u.created_at,u.avatar_updated_at
              FROM sessions s
              JOIN users u ON u.id = s.user_id
              WHERE s.token_hash = ? AND s.expires_at > ?",

@@ -800,9 +800,9 @@ impl SqliteStore {
                 changed
             }
             rdrive_application::StorageObjectKind::Avatar => sqlx::query(
-                "UPDATE user_avatars
-                 SET storage_id = ?, storage_key = ?, updated_at = ?
-                 WHERE owner_id = ? AND storage_id = ? AND storage_key = ?",
+                "UPDATE users
+                 SET avatar_storage_id = ?, avatar_key = ?, avatar_updated_at = ?
+                 WHERE id = ? AND avatar_storage_id = ? AND avatar_key = ?",
             )
             .bind(&target.storage_id)
             .bind(&target.key)
@@ -942,8 +942,8 @@ impl SqliteStore {
         let value = serde_json::to_string(settings)
             .map_err(|error| AppError::Internal(format!("序列化备份设置失败: {error}")))?;
         sqlx::query(
-            "INSERT INTO app_settings(key, value, updated_at)
-             VALUES ('backup_settings', ?, ?)
+            "INSERT INTO schema_meta(key, value, updated_at)
+             VALUES ('setting/backup_settings', ?, ?)
              ON CONFLICT(key) DO UPDATE SET
                 value = excluded.value,
                 updated_at = excluded.updated_at",
@@ -977,8 +977,8 @@ impl SqliteStore {
         let value = serde_json::to_string(state)
             .map_err(|error| AppError::Internal(format!("序列化备份状态失败: {error}")))?;
         sqlx::query(
-            "INSERT INTO app_settings(key, value, updated_at)
-             VALUES ('backup_state', ?, ?)
+            "INSERT INTO schema_meta(key, value, updated_at)
+             VALUES ('setting/backup_state', ?, ?)
              ON CONFLICT(key) DO UPDATE SET
                 value = excluded.value,
                 updated_at = excluded.updated_at",

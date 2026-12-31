@@ -9,18 +9,15 @@ impl SqliteStore {
         favorite: bool,
     ) -> Result<(), AppError> {
         if favorite {
-            sqlx::query(
-                "INSERT INTO node_favorites(owner_id, node_id, created_at) VALUES (?, ?, ?)
-                 ON CONFLICT(owner_id, node_id) DO UPDATE SET created_at = excluded.created_at",
-            )
-            .bind(owner_id)
-            .bind(node_id)
-            .bind(now)
-            .execute(&self.pool)
-            .await
-            .map_err(database_error)?;
+            sqlx::query("UPDATE nodes SET favorited_at=?3 WHERE owner_id=?1 AND id=?2")
+                .bind(owner_id)
+                .bind(node_id)
+                .bind(now)
+                .execute(&self.pool)
+                .await
+                .map_err(database_error)?;
         } else {
-            sqlx::query("DELETE FROM node_favorites WHERE owner_id = ? AND node_id = ?")
+            sqlx::query("UPDATE nodes SET favorited_at=NULL WHERE owner_id=? AND id=?")
                 .bind(owner_id)
                 .bind(node_id)
                 .execute(&self.pool)
@@ -36,7 +33,7 @@ impl SqliteStore {
         node_id: &str,
     ) -> Result<bool, AppError> {
         let found: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM node_favorites WHERE owner_id = ? AND node_id = ? LIMIT 1",
+            "SELECT 1 FROM nodes WHERE owner_id=? AND id=? AND favorited_at IS NOT NULL LIMIT 1",
         )
         .bind(owner_id)
         .bind(node_id)
@@ -53,9 +50,8 @@ impl SqliteStore {
         limit: i64,
     ) -> Result<Vec<Node>, AppError> {
         let rows = sqlx::query(
-            "SELECT n.* FROM node_favorites f
-             JOIN nodes n ON n.id = f.node_id AND n.owner_id = f.owner_id
-             WHERE f.owner_id = ? AND n.space = ? AND n.in_trash = 0
+            "SELECT n.* FROM nodes n
+             WHERE n.favorited_at IS NOT NULL AND n.owner_id = ? AND n.space = ? AND n.in_trash = 0
  AND NOT EXISTS (
               WITH RECURSIVE ancestors(id, parent_id, name) AS (
                   SELECT a0.id, a0.parent_id, a0.name FROM nodes a0 WHERE a0.id = n.id
@@ -65,7 +61,7 @@ impl SqliteStore {
               )
               SELECT 1 FROM ancestors WHERE id <> n.id AND substr(name, 1, 1) = '.'
             )
-             ORDER BY f.created_at DESC, n.id
+             ORDER BY n.favorited_at DESC, n.id
              LIMIT ?",
         )
         .bind(owner_id)
@@ -86,16 +82,13 @@ impl SqliteStore {
         node_id: &str,
         now: DateTime<Utc>,
     ) -> Result<(), AppError> {
-        sqlx::query(
-            "INSERT INTO node_recent_access(owner_id, node_id, accessed_at) VALUES (?, ?, ?)
-             ON CONFLICT(owner_id, node_id) DO UPDATE SET accessed_at = excluded.accessed_at",
-        )
-        .bind(owner_id)
-        .bind(node_id)
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .map_err(database_error)?;
+        sqlx::query("UPDATE nodes SET accessed_at=?3 WHERE owner_id=?1 AND id=?2")
+            .bind(owner_id)
+            .bind(node_id)
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .map_err(database_error)?;
         Ok(())
     }
 
@@ -106,9 +99,8 @@ impl SqliteStore {
         limit: i64,
     ) -> Result<Vec<Node>, AppError> {
         let rows = sqlx::query(
-            "SELECT n.* FROM node_recent_access r
-             JOIN nodes n ON n.id = r.node_id AND n.owner_id = r.owner_id
-             WHERE r.owner_id = ? AND n.space = ? AND n.in_trash = 0
+            "SELECT n.* FROM nodes n
+             WHERE n.accessed_at IS NOT NULL AND n.owner_id = ? AND n.space = ? AND n.in_trash = 0
  AND NOT EXISTS (
               WITH RECURSIVE ancestors(id, parent_id, name) AS (
                   SELECT a0.id, a0.parent_id, a0.name FROM nodes a0 WHERE a0.id = n.id
@@ -118,7 +110,7 @@ impl SqliteStore {
               )
               SELECT 1 FROM ancestors WHERE id <> n.id AND substr(name, 1, 1) = '.'
             )
-             ORDER BY r.accessed_at DESC, n.id
+             ORDER BY n.accessed_at DESC, n.id
              LIMIT ?",
         )
         .bind(owner_id)
@@ -230,10 +222,9 @@ impl SqliteStore {
             None => (None, None),
         };
         let rows = sqlx::query(
-            "SELECT n.*, f.created_at AS cursor_sort
-             FROM node_favorites f
-             JOIN nodes n ON n.id = f.node_id AND n.owner_id = f.owner_id
-             WHERE f.owner_id = ? AND n.space = ? AND n.in_trash = 0
+            "SELECT n.*, n.favorited_at AS cursor_sort
+             FROM nodes n
+             WHERE n.favorited_at IS NOT NULL AND n.owner_id = ? AND n.space = ? AND n.in_trash = 0
                AND NOT EXISTS (
                    WITH RECURSIVE ancestors(id, parent_id, name) AS (
                        SELECT a0.id, a0.parent_id, a0.name FROM nodes a0 WHERE a0.id = n.id
@@ -245,10 +236,10 @@ impl SqliteStore {
                    WHERE id <> n.id AND substr(name, 1, 1) = '.'
                )
                AND (
-                   ? IS NULL OR f.created_at < ?
-                   OR (f.created_at = ? AND n.id > ?)
+                   ? IS NULL OR n.favorited_at < ?
+                   OR (n.favorited_at = ? AND n.id > ?)
                )
-             ORDER BY f.created_at DESC, n.id
+             ORDER BY n.favorited_at DESC, n.id
              LIMIT ?",
         )
         .bind(owner_id)
@@ -283,10 +274,9 @@ impl SqliteStore {
             None => (None, None),
         };
         let rows = sqlx::query(
-            "SELECT n.*, r.accessed_at AS cursor_sort
-             FROM node_recent_access r
-             JOIN nodes n ON n.id = r.node_id AND n.owner_id = r.owner_id
-             WHERE r.owner_id = ? AND n.space = ? AND n.in_trash = 0
+            "SELECT n.*, n.accessed_at AS cursor_sort
+             FROM nodes n
+             WHERE n.accessed_at IS NOT NULL AND n.owner_id = ? AND n.space = ? AND n.in_trash = 0
                AND NOT EXISTS (
                    WITH RECURSIVE ancestors(id, parent_id, name) AS (
                        SELECT a0.id, a0.parent_id, a0.name FROM nodes a0 WHERE a0.id = n.id
@@ -298,10 +288,10 @@ impl SqliteStore {
                    WHERE id <> n.id AND substr(name, 1, 1) = '.'
                )
                AND (
-                   ? IS NULL OR r.accessed_at < ?
-                   OR (r.accessed_at = ? AND n.id > ?)
+                   ? IS NULL OR n.accessed_at < ?
+                   OR (n.accessed_at = ? AND n.id > ?)
                )
-             ORDER BY r.accessed_at DESC, n.id
+             ORDER BY n.accessed_at DESC, n.id
              LIMIT ?",
         )
         .bind(owner_id)

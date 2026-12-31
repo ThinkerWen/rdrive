@@ -63,11 +63,6 @@ impl SqliteStore {
             .execute(&mut *tx)
             .await
             .map_err(database_error)?;
-        sqlx::query("INSERT OR IGNORE INTO sync_sequences(owner_id, current_seq, min_retained_seq) VALUES (?, 0, 0)")
-            .bind(&owner_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(database_error)?;
         sqlx::query(
             "INSERT INTO devices(id, owner_id, name, platform, app_version, status, last_seen_at, created_at)
              VALUES (?, ?, ?, ?, ?, 'active', ?, ?)",
@@ -128,21 +123,13 @@ impl SqliteStore {
         &self,
         profile: &SyncProfile,
     ) -> Result<SyncProfile, AppError> {
-        sqlx::query(
-            "INSERT INTO sync_profiles(
-                id, device_id, owner_id, name, scope_type, scope_id, direction,
-                delete_policy, conflict_policy, enabled, created_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        let inserted = sqlx::query(
+            "UPDATE devices SET profiles=json_insert(profiles,'$[#]',json_object(
+                'id',?,'owner_id',owner_id,'name',?,'scope_type',?,'scope_id',?,'direction',?,
+                'delete_policy',?,'conflict_policy',?,'enabled',?,'created_at',?
+             )) WHERE id=?",
         )
         .bind(&profile.id)
-        .bind(&profile.device_id)
-        .bind(
-            sqlx::query_scalar::<_, String>("SELECT owner_id FROM devices WHERE id = ?")
-                .bind(&profile.device_id)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(database_error)?,
-        )
         .bind(&profile.name)
         .bind(&profile.scope_type)
         .bind(&profile.scope_id)
@@ -151,9 +138,13 @@ impl SqliteStore {
         .bind(&profile.conflict_policy)
         .bind(i64::from(profile.enabled))
         .bind(profile.created_at)
+        .bind(&profile.device_id)
         .execute(&self.pool)
         .await
         .map_err(|error| map_write_error(error, "同步配置无效"))?;
+        if inserted.rows_affected() == 0 {
+            return Err(AppError::NotFound("设备不存在".into()));
+        }
         Ok(profile.clone())
     }
 
@@ -211,13 +202,11 @@ impl SqliteStore {
     }
 
     pub(crate) async fn sync_high_water(&self, owner_id: &str) -> Result<(i64, i64), AppError> {
-        let row = sqlx::query(
-            "SELECT current_seq, min_retained_seq FROM sync_sequences WHERE owner_id = ?",
-        )
-        .bind(owner_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(database_error)?;
+        let row = sqlx::query("SELECT current_seq, min_retained_seq FROM users WHERE id = ?")
+            .bind(owner_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(database_error)?;
         Ok(row
             .map(|row| (row.get("current_seq"), row.get("min_retained_seq")))
             .unwrap_or((0, 0)))
@@ -228,13 +217,12 @@ impl SqliteStore {
         owner_id: &str,
     ) -> Result<(i64, Vec<Node>, Vec<Collection>), AppError> {
         let mut tx = self.pool.begin().await.map_err(database_error)?;
-        let cursor: i64 =
-            sqlx::query_scalar("SELECT current_seq FROM sync_sequences WHERE owner_id = ?")
-                .bind(owner_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(database_error)?
-                .unwrap_or(0);
+        let cursor: i64 = sqlx::query_scalar("SELECT current_seq FROM users WHERE id = ?")
+            .bind(owner_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(database_error)?
+            .unwrap_or(0);
         let node_rows = sqlx::query(
             "SELECT * FROM ordinary_nodes
              WHERE owner_id = ? AND space = 'default' AND in_trash = 0
@@ -279,13 +267,12 @@ impl SqliteStore {
         let limit = limit.clamp(1, 500);
         let Some(snapshot_id) = snapshot_id else {
             let mut tx = self.pool.begin().await.map_err(database_error)?;
-            let high_water: i64 =
-                sqlx::query_scalar("SELECT current_seq FROM sync_sequences WHERE owner_id = ?")
-                    .bind(owner_id)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(database_error)?
-                    .unwrap_or(0);
+            let high_water: i64 = sqlx::query_scalar("SELECT current_seq FROM users WHERE id = ?")
+                .bind(owner_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(database_error)?
+                .unwrap_or(0);
             let snapshot_id = uuid::Uuid::now_v7().to_string();
             let expires_at = now + chrono::Duration::minutes(30);
             let node_rows = sqlx::query(
@@ -374,14 +361,12 @@ impl SqliteStore {
                 .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map_err(database_error)?;
-            let floor: i64 = sqlx::query_scalar(
-                "SELECT min_retained_seq FROM sync_sequences WHERE owner_id = ?",
-            )
-            .bind(owner_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(database_error)?
-            .unwrap_or(0);
+            let floor: i64 = sqlx::query_scalar("SELECT min_retained_seq FROM users WHERE id = ?")
+                .bind(owner_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(database_error)?
+                .unwrap_or(0);
             let active: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM devices WHERE id = ? AND owner_id = ? AND status = 'active')",
             )
@@ -432,7 +417,7 @@ impl SqliteStore {
             const BATCH_SIZE: usize = 200;
             for (batch, chunk) in items.chunks(BATCH_SIZE).enumerate() {
                 let mut insert = QueryBuilder::<Sqlite>::new(
-                    "INSERT INTO sync_snapshot_items(snapshot_id, position, kind, payload) ",
+                    "INSERT INTO sync_snapshots(snapshot_id, position, kind, payload) ",
                 );
                 insert.push_values(
                     chunk.iter().enumerate(),
@@ -474,7 +459,7 @@ impl SqliteStore {
         }
         let after = snapshot_cursor_after(cursor, snapshot_id)?;
         let rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT kind, payload FROM sync_snapshot_items
+            "SELECT kind, payload FROM sync_snapshots
              WHERE snapshot_id = ? AND position >= ?
              ORDER BY position
              LIMIT ?",
@@ -503,14 +488,13 @@ impl SqliteStore {
         limit: i64,
     ) -> Result<Option<(Vec<SyncChange>, i64)>, AppError> {
         let mut tx = self.pool.begin().await.map_err(database_error)?;
-        let (current, min_retained): (i64, i64) = sqlx::query_as(
-            "SELECT current_seq,min_retained_seq FROM sync_sequences WHERE owner_id=?",
-        )
-        .bind(owner_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(database_error)?
-        .unwrap_or_default();
+        let (current, min_retained): (i64, i64) =
+            sqlx::query_as("SELECT current_seq,min_retained_seq FROM users WHERE id=?")
+                .bind(owner_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(database_error)?
+                .unwrap_or_default();
         if after < min_retained || after > current {
             return Ok(None);
         }
@@ -707,7 +691,7 @@ impl SqliteStore {
             serde_json::to_vec(mutation).map_err(|e| AppError::Internal(e.to_string()))?,
         ));
         let existing: Option<(String,Option<String>)> = sqlx::query_as(
-            "SELECT result_json,request_hash FROM sync_mutations WHERE device_id = ? AND mutation_id = ?",
+            "SELECT result_json,request_hash FROM request_results WHERE device_id = ? AND request_id = ?",
         )
         .bind(device_id)
         .bind(&mutation.mutation_id)
@@ -753,7 +737,7 @@ impl SqliteStore {
         let json = serde_json::to_string(&result)
             .map_err(|error| AppError::Internal(format!("同步结果序列化失败: {error}")))?;
         sqlx::query(
-            "INSERT INTO sync_mutations(device_id, mutation_id, result_json, created_at,request_hash)
+            "INSERT INTO request_results(device_id, request_id, result_json, created_at,request_hash)
              VALUES (?, ?, ?, ?,?)",
         )
         .bind(device_id)

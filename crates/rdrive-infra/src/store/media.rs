@@ -212,10 +212,10 @@ impl SqliteStore {
         let motion_file_id: String = motion.try_get("file_id").map_err(database_error)?;
         let mut tx = self.pool.begin().await.map_err(database_error)?;
         sqlx::query(
-            "INSERT INTO live_photo_groups(
-                owner_id, image_node_id, motion_node_id, created_at, updated_at
+            "INSERT INTO resource_links(
+                owner_id, image_node_id, motion_node_id, added_at, updated_at
              ) VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT(owner_id, image_node_id, motion_node_id) DO UPDATE SET
+             ON CONFLICT(owner_id, image_node_id, motion_node_id) WHERE image_node_id IS NOT NULL DO UPDATE SET
                 updated_at = excluded.updated_at",
         )
         .bind(owner_id)
@@ -477,11 +477,6 @@ impl SqliteStore {
         .execute(&mut *tx)
         .await
         .map_err(database_error)?;
-        sqlx::query("DELETE FROM media_metadata WHERE asset_id = ?")
-            .bind(&completed.asset_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(database_error)?;
         let metadata_json = serde_json::to_string(&completed.metadata)
             .map_err(|error| AppError::Internal(format!("序列化媒体元数据失败: {error}")))?;
         let metadata_error = completed
@@ -489,20 +484,19 @@ impl SqliteStore {
             .as_deref()
             .map(|message| message.chars().take(1000).collect::<String>());
         sqlx::query(
-            "INSERT INTO media_metadata(
-                id, owner_id, asset_id, status, error,
-                metadata_json, extracted_at, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "UPDATE media_assets SET metadata_id=?, metadata_status=?, metadata_error=?,
+                metadata_json=?, extracted_at=?, metadata_created_at=?, metadata_updated_at=?
+             WHERE id=? AND owner_id=?",
         )
         .bind(uuid::Uuid::now_v7().to_string())
-        .bind(&completed.owner_id)
-        .bind(&completed.asset_id)
         .bind(&completed.metadata_status)
         .bind(metadata_error)
         .bind(metadata_json)
         .bind(now)
         .bind(now)
         .bind(now)
+        .bind(&completed.asset_id)
+        .bind(&completed.owner_id)
         .execute(&mut *tx)
         .await
         .map_err(database_error)?;

@@ -196,6 +196,7 @@ pub async fn restore_bundle(source: &Path, destination: &Path) -> Result<BundleR
             object_rewrites.push((object, restored_key));
         }
 
+        crate::schema::upgrade_file(&restored_database).await?;
         rewrite_database(&restored_database, &object_rewrites).await?;
         crate::schema::verify(&restored_database).await?;
         tokio::fs::rename(&staging, destination)
@@ -287,9 +288,9 @@ async fn rewrite_database(
                 .map_err(database_error)?
                 .rows_affected(),
                 StorageObjectKind::Avatar => sqlx::query(
-                    "UPDATE user_avatars
-                     SET storage_id = 'local', storage_key = ?
-                     WHERE owner_id = ?",
+                    "UPDATE users
+                     SET avatar_storage_id = 'local', avatar_key = ?
+                     WHERE id = ? AND avatar_key IS NOT NULL",
                 )
                 .bind(key)
                 .bind(&object.id)
@@ -345,8 +346,8 @@ async fn rewrite_database(
         .await
         .map_err(database_error)?;
         sqlx::query(
-            "INSERT INTO app_settings(key, value, updated_at)
-             VALUES ('storage', '{\"backend\":\"local\",\"s3\":null}', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            "INSERT INTO schema_meta(key, value, updated_at)
+             VALUES ('setting/storage', '{\"backend\":\"local\",\"s3\":null}', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
              ON CONFLICT(key) DO UPDATE SET
                  value = excluded.value,
                  updated_at = excluded.updated_at",
@@ -354,7 +355,7 @@ async fn rewrite_database(
         .execute(&mut *tx)
         .await
         .map_err(database_error)?;
-        sqlx::query("DELETE FROM app_settings WHERE key IN ('backup_settings', 'backup_state')")
+        sqlx::query("DELETE FROM schema_meta WHERE key IN ('setting/backup_settings', 'setting/backup_state')")
             .execute(&mut *tx)
             .await
             .map_err(database_error)?;
@@ -367,7 +368,7 @@ async fn rewrite_database(
             .await
             .map_err(database_error)?;
         sqlx::query(
-            "UPDATE sync_sequences
+            "UPDATE users
              SET current_seq = CASE
                      WHEN current_seq < 1000000000000000 THEN 1000000000000001
                      ELSE current_seq + 1
