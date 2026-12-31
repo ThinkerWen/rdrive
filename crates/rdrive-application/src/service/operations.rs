@@ -676,7 +676,6 @@ impl DriveService {
                 format_version: BACKUP_FORMAT_VERSION,
                 id: id.clone(),
                 created_at: now,
-                schema_version: snapshot.schema_version,
                 instance_id: snapshot.instance_id,
                 database: crate::models::BackupDatabaseFile {
                     path: "rdrive.db".to_string(),

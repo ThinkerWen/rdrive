@@ -314,11 +314,6 @@ async fn backup_bundle_verifies_restores_and_rebuilds_media_indexes() {
         ))
         .await
         .unwrap();
-        let version: String =
-            sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = 'schema_version'")
-                .fetch_one(&mut connection)
-                .await
-                .unwrap();
         let old_settings: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM app_settings WHERE key IN ('backup_settings', 'backup_state')",
         )
@@ -332,7 +327,6 @@ async fn backup_bundle_verifies_restores_and_rebuilds_media_indexes() {
         .fetch_one(&mut connection)
         .await
         .unwrap();
-        assert_eq!(version, "25", "restored schema version");
         assert_eq!(queue_tables, 1, "restored GC queue");
     }
     let restored_store = SqliteStore::connect(restored_directory.join("rdrive.db"))

@@ -13,7 +13,6 @@ use tokio::io::AsyncReadExt;
 #[derive(Debug, Clone, Serialize)]
 pub struct BundleReport {
     pub id: String,
-    pub schema_version: String,
     pub object_count: i64,
     pub database_bytes: i64,
     pub object_bytes: i64,
@@ -196,7 +195,6 @@ pub async fn restore_bundle(source: &Path, destination: &Path) -> Result<BundleR
             object_rewrites.push((object, restored_key));
         }
 
-        crate::schema::upgrade_file(&restored_database).await?;
         rewrite_database(&restored_database, &object_rewrites).await?;
         crate::schema::verify(&restored_database).await?;
         tokio::fs::rename(&staging, destination)
@@ -337,10 +335,15 @@ async fn rewrite_database(
             .await
             .map_err(database_error)?;
         sqlx::query(
-            "UPDATE storage_migration_jobs
-             SET state = 'cancelled', cancel_requested = 1, finished_at = updated_at,
+            "UPDATE jobs
+             SET state = 'cancelled',
+                 payload = json_set(payload, '$.cancel_requested', 1),
+                 finished_at = updated_at,
+                 lease_token = NULL,
+                 lease_expires_at = NULL,
+                 locked_by = NULL,
                  last_error = '实例已从备份恢复，原迁移任务已终止'
-             WHERE state IN ('queued', 'running')",
+             WHERE kind = 'storage_migration' AND state IN ('queued', 'running')",
         )
         .execute(&mut *tx)
         .await
@@ -416,7 +419,6 @@ async fn rewrite_database(
 fn report(manifest: &BackupManifest) -> BundleReport {
     BundleReport {
         id: manifest.id.clone(),
-        schema_version: manifest.schema_version.clone(),
         object_count: manifest.object_count,
         database_bytes: manifest.database.size_bytes,
         object_bytes: manifest.object_bytes,

@@ -56,7 +56,7 @@ impl SqliteStore {
             .connect_with(options)
             .await
             .map_err(database_error)?;
-        crate::schema::upgrade(&pool, &path).await?;
+        crate::schema::ensure_schema(&pool).await?;
         Ok(Self { pool, path })
     }
 
@@ -1625,12 +1625,10 @@ impl DriveStore for SqliteStore {
         &self,
         code_hash: &str,
         device: &Device,
-        credential_id: &str,
         credential_hash: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<String>, AppError> {
-        SqliteStore::exchange_pairing(self, code_hash, device, credential_id, credential_hash, now)
-            .await
+        SqliteStore::exchange_pairing(self, code_hash, device, credential_hash, now).await
     }
 
     async fn device_by_credential(
@@ -3453,12 +3451,12 @@ mod tests {
         let path = directory.path().join("rdrive.db");
 
         let store = SqliteStore::connect(&path).await.unwrap();
-        let version: String =
-            sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+        let schema_version_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM schema_meta WHERE key = 'schema_version'")
                 .fetch_one(store.pool())
                 .await
                 .unwrap();
-        assert_eq!(version, "25");
+        assert_eq!(schema_version_rows, 0);
         for table in [
             "blobs",
             "media_derivatives",
@@ -3479,7 +3477,7 @@ mod tests {
         .fetch_one(store.pool())
         .await
         .unwrap();
-        assert_eq!(tables, 32);
+        assert_eq!(tables, 30);
         for table in ["files", "resource_links", "users", "node_versions"] {
             let exists: Option<String> = sqlx::query_scalar(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -3493,12 +3491,12 @@ mod tests {
         store.pool().close().await;
 
         let reopened = SqliteStore::connect(&path).await.unwrap();
-        let version: String =
-            sqlx::query_scalar("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+        let schema_version_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM schema_meta WHERE key = 'schema_version'")
                 .fetch_one(reopened.pool())
                 .await
                 .unwrap();
-        assert_eq!(version, "25");
+        assert_eq!(schema_version_rows, 0);
         let violations = sqlx::query("PRAGMA foreign_key_check")
             .fetch_all(reopened.pool())
             .await

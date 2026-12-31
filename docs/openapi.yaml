@@ -3624,7 +3624,6 @@ components:
         - object_count
         - object_bytes
         - total_bytes
-        - schema_version
       properties:
         id: { type: string }
         created_at: { type: string, format: date-time }
@@ -3632,7 +3631,6 @@ components:
         object_count: { type: integer }
         object_bytes: { type: integer }
         total_bytes: { type: integer }
-        schema_version: { type: string }
     BackupStatusView:
       type: object
       required: [settings, directory, default_directory, runtime, scan_error, backups]

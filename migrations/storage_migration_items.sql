@@ -1,5 +1,5 @@
 CREATE TABLE storage_migration_items (
-    job_id TEXT NOT NULL REFERENCES storage_migration_jobs(id) ON DELETE CASCADE,
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
     object_kind TEXT NOT NULL,
     object_id TEXT NOT NULL,
     storage_id TEXT NOT NULL,

@@ -190,7 +190,8 @@ impl SqliteStore {
     ) -> Result<Vec<JobRecord>, AppError> {
         let rows = match state {
             Some(state) => sqlx::query(
-                "SELECT * FROM jobs WHERE state = ?
+                "SELECT * FROM jobs
+                     WHERE state = ? AND kind <> 'storage_migration'
                      ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
             )
             .bind(state)
@@ -199,14 +200,16 @@ impl SqliteStore {
             .fetch_all(&self.pool)
             .await
             .map_err(database_error)?,
-            None => {
-                sqlx::query("SELECT * FROM jobs ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?")
-                    .bind(limit.clamp(1, 200))
-                    .bind(offset.max(0))
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(database_error)?
-            }
+            None => sqlx::query(
+                "SELECT * FROM jobs
+                     WHERE kind <> 'storage_migration'
+                     ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+            )
+            .bind(limit.clamp(1, 200))
+            .bind(offset.max(0))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(database_error)?,
         };
         Ok(rows
             .iter()
@@ -240,7 +243,8 @@ impl SqliteStore {
              SET state = 'queued', attempts = 0, progress = 0, run_after = ?, updated_at = ?,
                  lease_token = NULL, lease_expires_at = NULL, locked_by = NULL,
                  finished_at = NULL, last_error = NULL
-             WHERE id = ? AND state IN ('failed', 'cancelled')",
+             WHERE id = ? AND kind <> 'storage_migration'
+               AND state IN ('failed', 'cancelled')",
         )
         .bind(now)
         .bind(now)

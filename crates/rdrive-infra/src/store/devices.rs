@@ -39,7 +39,6 @@ impl SqliteStore {
         &self,
         code_hash: &str,
         device: &Device,
-        credential_id: &str,
         credential_hash: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<String>, AppError> {
@@ -64,8 +63,10 @@ impl SqliteStore {
             .await
             .map_err(database_error)?;
         sqlx::query(
-            "INSERT INTO devices(id, owner_id, name, platform, app_version, status, last_seen_at, created_at)
-             VALUES (?, ?, ?, ?, ?, 'active', ?, ?)",
+            "INSERT INTO devices(
+                id, owner_id, name, platform, app_version, status, last_seen_at,
+                created_at, credential_hash, credential_created_at
+             ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)",
         )
         .bind(&device.id)
         .bind(&owner_id)
@@ -74,15 +75,6 @@ impl SqliteStore {
         .bind(&device.app_version)
         .bind(now)
         .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(database_error)?;
-        sqlx::query(
-            "INSERT INTO device_credentials(id, device_id, token_hash, created_at)
-             VALUES (?, ?, ?, ?)",
-        )
-        .bind(credential_id)
-        .bind(&device.id)
         .bind(credential_hash)
         .bind(now)
         .execute(&mut *tx)
@@ -98,20 +90,23 @@ impl SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<Option<Device>, AppError> {
         let row = sqlx::query(
-            "SELECT d.* FROM device_credentials c JOIN devices d ON d.id = c.device_id
-             WHERE c.token_hash = ? AND c.revoked_at IS NULL AND d.status = 'active'",
+            "SELECT * FROM devices
+             WHERE credential_hash = ? AND credential_revoked_at IS NULL AND status = 'active'",
         )
         .bind(credential_hash)
         .fetch_optional(&self.pool)
         .await
         .map_err(database_error)?;
         if row.is_some() {
-            sqlx::query("UPDATE devices SET last_seen_at = ? WHERE id = (SELECT device_id FROM device_credentials WHERE token_hash = ?)")
-                .bind(now)
-                .bind(credential_hash)
-                .execute(&self.pool)
-                .await
-                .map_err(database_error)?;
+            sqlx::query(
+                "UPDATE devices SET last_seen_at = ?
+                 WHERE credential_hash = ? AND credential_revoked_at IS NULL AND status = 'active'",
+            )
+            .bind(now)
+            .bind(credential_hash)
+            .execute(&self.pool)
+            .await
+            .map_err(database_error)?;
         }
         row.as_ref()
             .map(row_to_device)
@@ -176,9 +171,13 @@ impl SqliteStore {
     ) -> Result<(), AppError> {
         let mut tx = self.pool.begin().await.map_err(database_error)?;
         let updated = sqlx::query(
-            "UPDATE devices SET status = 'revoked', last_seen_at = COALESCE(last_seen_at, ?)
+            "UPDATE devices
+             SET status = 'revoked',
+                 last_seen_at = COALESCE(last_seen_at, ?),
+                 credential_revoked_at = COALESCE(credential_revoked_at, ?)
              WHERE id = ? AND owner_id = ?",
         )
+        .bind(now)
         .bind(now)
         .bind(device_id)
         .bind(owner_id)
@@ -189,14 +188,6 @@ impl SqliteStore {
         if updated == 0 {
             return Err(AppError::NotFound("设备不存在".to_string()));
         }
-        sqlx::query(
-            "UPDATE device_credentials SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL",
-        )
-        .bind(now)
-        .bind(device_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(database_error)?;
         tx.commit().await.map_err(database_error)?;
         Ok(())
     }

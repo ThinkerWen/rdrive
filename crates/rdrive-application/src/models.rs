@@ -1062,7 +1062,6 @@ pub struct BackupManifest {
     pub format_version: u32,
     pub id: String,
     pub created_at: DateTime<Utc>,
-    pub schema_version: String,
     pub instance_id: Option<String>,
     pub database: BackupDatabaseFile,
     pub object_count: i64,
@@ -1075,7 +1074,6 @@ pub struct BackupManifest {
 #[derive(Debug, Clone)]
 pub struct DatabaseBackupSnapshot {
     pub objects: Vec<StorageObjectRecord>,
-    pub schema_version: String,
     pub instance_id: Option<String>,
     pub excluded_rebuildable_objects: i64,
     pub excluded_rebuildable_bytes: i64,
@@ -1089,7 +1087,6 @@ pub struct BackupSummary {
     pub object_count: i64,
     pub object_bytes: i64,
     pub total_bytes: i64,
-    pub schema_version: String,
 }
 
 impl From<&BackupManifest> for BackupSummary {
@@ -1101,7 +1098,6 @@ impl From<&BackupManifest> for BackupSummary {
             object_count: manifest.object_count,
             object_bytes: manifest.object_bytes,
             total_bytes: manifest.database.size_bytes + manifest.object_bytes,
-            schema_version: manifest.schema_version.clone(),
         }
     }
 }

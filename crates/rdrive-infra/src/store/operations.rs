@@ -211,9 +211,14 @@ impl SqliteStore {
     ) -> Result<StorageMigrationJob, AppError> {
         let objects = self.storage_objects().await?;
         let job_id = uuid::Uuid::now_v7().to_string();
-        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(database_error)?;
         let active: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM storage_migration_jobs WHERE state IN ('queued', 'running')",
+            "SELECT COUNT(*) FROM jobs
+             WHERE kind = 'storage_migration' AND state IN ('queued', 'running')",
         )
         .fetch_one(&mut *tx)
         .await
@@ -224,13 +229,23 @@ impl SqliteStore {
             ));
         }
         sqlx::query(
-            "INSERT INTO storage_migration_jobs(
-                id, target_storage_id, state, total_objects, created_at, updated_at
-             ) VALUES (?, ?, 'queued', ?, ?, ?)",
+            "INSERT INTO jobs(
+                id, kind, payload, state, attempts, run_after, created_at, updated_at,
+                dedupe_key, max_attempts, progress
+             ) VALUES (
+                ?, 'storage_migration', ?,
+                'queued', 0, ?, ?, ?, 'global', 1, 0
+             )",
         )
         .bind(&job_id)
-        .bind(target_storage_id)
-        .bind(objects.len() as i64)
+        .bind(
+            serde_json::json!({
+                "target_storage_id": target_storage_id,
+                "cancel_requested": 0
+            })
+            .to_string(),
+        )
+        .bind(now)
         .bind(now)
         .bind(now)
         .execute(&mut *tx)
@@ -265,7 +280,9 @@ impl SqliteStore {
         &self,
     ) -> Result<Option<StorageMigrationJob>, AppError> {
         let id: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM storage_migration_jobs ORDER BY created_at DESC, id DESC LIMIT 1",
+            "SELECT id FROM jobs
+             WHERE kind = 'storage_migration'
+             ORDER BY created_at DESC, id DESC LIMIT 1",
         )
         .fetch_optional(&self.pool)
         .await
@@ -282,12 +299,13 @@ impl SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<StorageMigrationJob, AppError> {
         sqlx::query(
-            "UPDATE storage_migration_jobs
-             SET cancel_requested = 1,
+            "UPDATE jobs
+             SET payload = json_set(payload, '$.cancel_requested', 1),
                  state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END,
                  finished_at = CASE WHEN state = 'queued' THEN ? ELSE finished_at END,
                  updated_at = ?
-             WHERE id = ? AND state IN ('queued', 'running')",
+             WHERE id = ? AND kind = 'storage_migration'
+               AND state IN ('queued', 'running')",
         )
         .bind(now)
         .bind(now)
@@ -306,10 +324,16 @@ impl SqliteStore {
         target_storage_id: &str,
         now: DateTime<Utc>,
     ) -> Result<StorageMigrationJob, AppError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(database_error)?;
         let active: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM storage_migration_jobs WHERE state IN ('queued', 'running')",
+            "SELECT COUNT(*) FROM jobs
+             WHERE kind = 'storage_migration' AND state IN ('queued', 'running')",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(database_error)?;
         if active > 0 {
@@ -318,7 +342,6 @@ impl SqliteStore {
             ));
         }
         let new_id = uuid::Uuid::now_v7().to_string();
-        let mut tx = self.pool.begin().await.map_err(database_error)?;
         let failed: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM storage_migration_items
              WHERE job_id = ? AND state = 'failed'",
@@ -331,13 +354,23 @@ impl SqliteStore {
             return Err(AppError::Conflict("该迁移任务没有失败项可重试".to_string()));
         }
         sqlx::query(
-            "INSERT INTO storage_migration_jobs(
-                id, target_storage_id, state, total_objects, created_at, updated_at
-             ) VALUES (?, ?, 'queued', ?, ?, ?)",
+            "INSERT INTO jobs(
+                id, kind, payload, state, attempts, run_after, created_at, updated_at,
+                dedupe_key, max_attempts, progress
+             ) VALUES (
+                ?, 'storage_migration', ?,
+                'queued', 0, ?, ?, ?, 'global', 1, 0
+             )",
         )
         .bind(&new_id)
-        .bind(target_storage_id)
-        .bind(failed)
+        .bind(
+            serde_json::json!({
+                "target_storage_id": target_storage_id,
+                "cancel_requested": 0
+            })
+            .to_string(),
+        )
+        .bind(now)
         .bind(now)
         .bind(now)
         .execute(&mut *tx)
@@ -369,21 +402,26 @@ impl SqliteStore {
         &self,
         now: DateTime<Utc>,
     ) -> Result<Option<StorageMigrationJob>, AppError> {
-        let stale = now - chrono::Duration::minutes(2);
-        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(database_error)?;
         sqlx::query(
-            "UPDATE storage_migration_jobs
-             SET state = 'queued', updated_at = ?
-             WHERE state = 'running' AND (heartbeat_at IS NULL OR heartbeat_at <= ?)",
+            "UPDATE jobs
+             SET state = 'queued', lease_expires_at = NULL, updated_at = ?
+             WHERE kind = 'storage_migration' AND state = 'running'
+               AND (lease_expires_at IS NULL OR lease_expires_at <= ?)",
         )
         .bind(now)
-        .bind(stale)
+        .bind(now)
         .execute(&mut *tx)
         .await
         .map_err(database_error)?;
         let job_id: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM storage_migration_jobs
-             WHERE state = 'queued' AND cancel_requested = 0
+            "SELECT id FROM jobs
+             WHERE kind = 'storage_migration' AND state = 'queued'
+               AND COALESCE(json_extract(payload, '$.cancel_requested'), 0) = 0
              ORDER BY created_at, id LIMIT 1",
         )
         .fetch_optional(&mut *tx)
@@ -394,13 +432,16 @@ impl SqliteStore {
             return Ok(None);
         };
         sqlx::query(
-            "UPDATE storage_migration_jobs
-             SET state = 'running', started_at = COALESCE(started_at, ?),
-                 heartbeat_at = ?, updated_at = ?
-             WHERE id = ?",
+            "UPDATE jobs
+             SET state = 'running',
+                 locked_at = COALESCE(locked_at, ?),
+                 lease_expires_at = ?,
+                 locked_by = 'storage-migration-worker',
+                 updated_at = ?
+             WHERE id = ? AND kind = 'storage_migration'",
         )
         .bind(now)
-        .bind(now)
+        .bind(now + chrono::Duration::minutes(2))
         .bind(now)
         .bind(&job_id)
         .execute(&mut *tx)
@@ -450,7 +491,7 @@ impl SqliteStore {
         item: &StorageMigrationItem,
         state: &str,
         message: Option<&str>,
-        migrated_bytes: i64,
+        _migrated_bytes: i64,
         now: DateTime<Utc>,
     ) -> Result<(), AppError> {
         let mut tx = self.pool.begin().await.map_err(database_error)?;
@@ -471,24 +512,25 @@ impl SqliteStore {
         .rows_affected();
         if changed == 1 {
             sqlx::query(
-                "UPDATE storage_migration_jobs
-                 SET processed_objects = processed_objects + 1,
-                     migrated_objects = migrated_objects + ?,
-                     migrated_bytes = migrated_bytes + ?,
-                     skipped_objects = skipped_objects + ?,
-                     failed_objects = failed_objects + ?,
-                     heartbeat_at = ?, updated_at = ?
-                 WHERE id = ?",
+                "UPDATE jobs
+                 SET progress = CASE
+                         WHEN (
+                             SELECT COUNT(*) FROM storage_migration_items
+                             WHERE job_id = jobs.id
+                         ) = 0 THEN 100
+                         ELSE (
+                             SELECT COUNT(*) * 100 / (
+                                 SELECT COUNT(*) FROM storage_migration_items
+                                 WHERE job_id = jobs.id
+                             )
+                             FROM storage_migration_items
+                             WHERE job_id = jobs.id AND state <> 'pending'
+                         )
+                     END,
+                     lease_expires_at = ?, updated_at = ?
+                 WHERE id = ? AND kind = 'storage_migration'",
             )
-            .bind(i64::from(state == "migrated"))
-            .bind(if state == "migrated" {
-                migrated_bytes
-            } else {
-                0
-            })
-            .bind(i64::from(state == "skipped"))
-            .bind(i64::from(state == "failed"))
-            .bind(now)
+            .bind(now + chrono::Duration::minutes(2))
             .bind(now)
             .bind(job_id)
             .execute(&mut *tx)
@@ -503,12 +545,14 @@ impl SqliteStore {
         &self,
         job_id: &str,
     ) -> Result<bool, AppError> {
-        let requested: Option<i64> =
-            sqlx::query_scalar("SELECT cancel_requested FROM storage_migration_jobs WHERE id = ?")
-                .bind(job_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(database_error)?;
+        let requested: Option<i64> = sqlx::query_scalar(
+            "SELECT COALESCE(json_extract(payload, '$.cancel_requested'), 0)
+             FROM jobs WHERE id = ? AND kind = 'storage_migration'",
+        )
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(database_error)?;
         Ok(requested.unwrap_or(0) != 0)
     }
 
@@ -520,13 +564,13 @@ impl SqliteStore {
         now: DateTime<Utc>,
     ) -> Result<(), AppError> {
         sqlx::query(
-            "UPDATE storage_migration_jobs
-             SET state = ?, last_error = ?, finished_at = ?, heartbeat_at = ?, updated_at = ?
-             WHERE id = ?",
+            "UPDATE jobs
+             SET state = ?, last_error = ?, finished_at = ?, updated_at = ?,
+                 lease_token = NULL, lease_expires_at = NULL, locked_by = NULL
+             WHERE id = ? AND kind = 'storage_migration'",
         )
         .bind(state)
         .bind(last_error)
-        .bind(now)
         .bind(now)
         .bind(now)
         .bind(job_id)
@@ -541,11 +585,33 @@ impl SqliteStore {
         job_id: &str,
     ) -> Result<Option<StorageMigrationJob>, AppError> {
         let row = sqlx::query(
-            "SELECT id, target_storage_id, state, total_objects, processed_objects,
-                    migrated_objects, migrated_bytes, skipped_objects, failed_objects,
-                    cancel_requested, last_error, created_at, started_at, finished_at,
-                    updated_at
-             FROM storage_migration_jobs WHERE id = ?",
+            "SELECT
+                 j.id,
+                 COALESCE(json_extract(j.payload, '$.target_storage_id'), '')
+                     AS target_storage_id,
+                 j.state,
+                 COUNT(i.object_id) AS total_objects,
+                 COALESCE(SUM(CASE WHEN i.state <> 'pending' THEN 1 ELSE 0 END), 0)
+                     AS processed_objects,
+                 COALESCE(SUM(CASE WHEN i.state = 'migrated' THEN 1 ELSE 0 END), 0)
+                     AS migrated_objects,
+                 COALESCE(SUM(CASE WHEN i.state = 'migrated' THEN i.size_bytes ELSE 0 END), 0)
+                     AS migrated_bytes,
+                 COALESCE(SUM(CASE WHEN i.state = 'skipped' THEN 1 ELSE 0 END), 0)
+                     AS skipped_objects,
+                 COALESCE(SUM(CASE WHEN i.state = 'failed' THEN 1 ELSE 0 END), 0)
+                     AS failed_objects,
+                 COALESCE(json_extract(j.payload, '$.cancel_requested'), 0)
+                     AS cancel_requested,
+                 j.last_error,
+                 j.created_at,
+                 j.locked_at AS started_at,
+                 j.finished_at,
+                 j.updated_at
+             FROM jobs j
+             LEFT JOIN storage_migration_items i ON i.job_id = j.id
+             WHERE j.id = ? AND j.kind = 'storage_migration'
+             GROUP BY j.id",
         )
         .bind(job_id)
         .fetch_optional(&self.pool)
@@ -885,12 +951,6 @@ impl SqliteStore {
                     objects.retain(|object| {
                         object.kind != rdrive_application::StorageObjectKind::Derivative
                     });
-                    let schema_version: String = sqlx::query_scalar(
-                        "SELECT value FROM schema_meta WHERE key = 'schema_version'",
-                    )
-                    .fetch_one(&pool)
-                    .await
-                    .map_err(database_error)?;
                     let instance_id: Option<String> = sqlx::query_scalar(
                         "SELECT value FROM app_settings WHERE key = 'instance_id'",
                     )
@@ -906,7 +966,6 @@ impl SqliteStore {
                         .map_err(database_error)?;
                     Ok(DatabaseBackupSnapshot {
                         objects,
-                        schema_version,
                         instance_id,
                         excluded_rebuildable_objects,
                         excluded_rebuildable_bytes,

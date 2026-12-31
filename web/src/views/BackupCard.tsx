@@ -60,7 +60,6 @@ interface BackupSummary {
   object_count: number
   object_bytes: number
   total_bytes: number
-  schema_version: string
 }
 
 interface BackupStatus {
@@ -466,7 +465,6 @@ export function BackupCard({ notify }: BackupCardProps) {
                           </div>
                           <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
                             <span>{formatBytes(backup.total_bytes)}</span>
-                            <span>schema {backup.schema_version}</span>
                             <code className="max-w-64 truncate">{backup.id}</code>
                           </div>
                           {verification?.message && (

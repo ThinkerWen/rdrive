@@ -37,7 +37,6 @@ impl DriveService {
             .exchange_pairing(
                 &token_hash(&input.code.trim().to_uppercase()),
                 &device,
-                &new_id(),
                 &token_hash(&token),
                 now,
             )

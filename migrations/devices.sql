@@ -8,9 +8,15 @@ CREATE TABLE devices (
     last_seen_at TEXT,
     created_at TEXT NOT NULL,
     profiles TEXT NOT NULL DEFAULT '[]'
-        CHECK (json_valid(profiles) AND json_type(profiles) = 'array')
+        CHECK (json_valid(profiles) AND json_type(profiles) = 'array'),
+    credential_hash TEXT,
+    credential_created_at TEXT,
+    credential_revoked_at TEXT
 );
 CREATE INDEX devices_owner_idx ON devices(owner_id, status);
+CREATE UNIQUE INDEX devices_credential_hash
+    ON devices(credential_hash)
+    WHERE credential_hash IS NOT NULL;
 CREATE VIEW sync_profiles AS
 SELECT
     j.value ->> '$.id' AS id,

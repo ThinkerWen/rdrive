@@ -961,7 +961,6 @@ pub trait DriveStore: Send + Sync {
         &self,
         code_hash: &str,
         device: &Device,
-        credential_id: &str,
         credential_hash: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<String>, AppError>;
